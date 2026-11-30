@@ -129,7 +129,7 @@ impl Module for Pike {
             "pike",
             "pike_check_req",
             |a: &[Arg]| want_args(a, 0),
-            move |ctx: &mut Ctx, _: &()| {
+            move |ctx: &mut Ctx, (): &()| {
                 let ip = ctx.src.addr.ip();
                 let (blocked, newly) = me.hit(ip);
                 if newly {
@@ -396,17 +396,16 @@ impl Module for RateLimit {
                 }
             },
             move |ctx: &mut Ctx, p: &Option<DynStr>| {
-                let id = match p {
-                    Some(p) => p.eval(ctx).into_owned(),
-                    None => {
-                        let m = match ctx.msg.first {
-                            sip_parser::FirstLine::Request { method_raw, .. } => String::from_utf8_lossy(method_raw).to_ascii_uppercase(),
-                            _ => return -1,
-                        };
-                        match lock(&me.queues).iter().find(|(_, q)| q == "*" || *q == m) {
-                            Some((id, _)) => id.clone(),
-                            None => return 1, // no queue for this method: not limited
-                        }
+                let id = if let Some(p) = p {
+                    p.eval(ctx).into_owned()
+                } else {
+                    let m = match ctx.msg.first {
+                        sip_parser::FirstLine::Request { method_raw, .. } => String::from_utf8_lossy(method_raw).to_ascii_uppercase(),
+                        sip_parser::FirstLine::Response { .. } => return -1,
+                    };
+                    match lock(&me.queues).iter().find(|(_, q)| q == "*" || *q == m) {
+                        Some((id, _)) => id.clone(),
+                        None => return 1, // no queue for this method: not limited
                     }
                 };
                 match me.pipe(&id) {
@@ -497,7 +496,7 @@ impl Module for PipeLimit {
             "reply_code" => {
                 let c = v.int()?;
                 lock(&self.reply).0 =
-                    u16::try_from(c).ok().filter(|c| (100..=699).contains(c)).ok_or_else(|| format!("pipelimit: reply_code must be 100..699, not {c}"))?
+                    u16::try_from(c).ok().filter(|c| (100..=699).contains(c)).ok_or_else(|| format!("pipelimit: reply_code must be 100..699, not {c}"))?;
             }
             "reply_reason" => lock(&self.reply).1 = v.str()?.into(),
             "hash_size" | "load_source" | "clean_unused" => {}
@@ -568,7 +567,7 @@ impl Module for PipeLimit {
                     [_, lo, hi] if hi >= lo => Some(lo.saturating_add_unsigned(rand().checked_rem(hi.abs_diff(lo).saturating_add(1)).unwrap_or(0))),
                     _ => None,
                 };
-                let extra = retry.map(|r| format!("Retry-After: {r}\r\n")).unwrap_or_default();
+                let extra = retry.map_or_default(|r| format!("Retry-After: {r}\r\n"));
                 rc(ctx.reply_with(code, &reason, extra.as_bytes()).is_ok())
             },
         );

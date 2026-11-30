@@ -74,7 +74,7 @@ fn be32(d: &[u8]) -> Option<u32> {
     d.first_chunk().copied().map(u32::from_be_bytes)
 }
 
-/// One AVP as Kamailio's ims_diameter_server writes it (`avp2json()`):
+/// One AVP as Kamailio's `ims_diameter_server` writes it (`avp2json()`):
 /// `avpCode`, `vendorId`, `DataType`, `Flags`, then the value. The base
 /// AVPs cdp types are `string`, `int32` or `address`; the others are
 /// octets: `data` (hex), plus `int32` for four octets, `string` for
@@ -173,7 +173,7 @@ fn json_avp(v: &Value) -> Option<Avp> {
     };
     let data = if let Some(x) = v.get("list") {
         let mut d = Vec::new();
-        for a in x.as_array().map(Vec::as_slice).unwrap_or_default().iter().filter_map(json_avp) {
+        for a in x.as_array().map_or_default(Vec::as_slice).iter().filter_map(json_avp) {
             a.encode(&mut d);
         }
         d
@@ -372,7 +372,10 @@ impl Module for DiameterServer {
     }
 
     fn functions(&self) -> Option<Vec<sip_core::sig::FnSig>> {
-        use sip_core::sig::{ArgTy::*, Param, Ret, arg, ctx, sig};
+        use sip_core::sig::{
+            ArgTy::{Int, Str},
+            Param, Ret, arg, ctx, sig,
+        };
         const REQ: &[Param] = &[arg("peer", Str), arg("application", Int), arg("command", Int), arg("message", Str)];
         Some(vec![
             sig(
@@ -395,6 +398,7 @@ impl Module for DiameterServer {
     }
 
     fn register(self: Arc<Self>, reg: &mut Registry) -> Result<(), String> {
+        type ReqArgs = (Option<DynStr>, sip_core::module::DynInt, sip_core::module::DynInt, DynStr);
         let peers = cdp(reg, "ims_diameter_server")?;
         let _ = self.peers.set(peers.clone());
         let _ = self.hub.set(reg.hub.clone());
@@ -421,7 +425,6 @@ impl Module for DiameterServer {
                 },
             ),
         );
-        type ReqArgs = (Option<DynStr>, sip_core::module::DynInt, sip_core::module::DynInt, DynStr);
         // ([peer,] appid, commandcode, message), as in Kamailio.
         let args = |a: &[Arg]| -> Result<ReqArgs, String> {
             match a {
@@ -433,7 +436,7 @@ impl Module for DiameterServer {
         for (name, is_async) in [("diameter_request", false), ("diameter_request_async", true)] {
             let me = self.clone();
             reg.export("ims_diameter_server", name, args, move |ctx: &mut Ctx, (peer, app, cmd, msg): &ReqArgs| {
-                let peer = peer.as_ref().map(|p| p.eval(ctx).into_owned()).unwrap_or_default();
+                let peer = peer.as_ref().map_or_default(|p| p.eval(ctx).into_owned());
                 let (Some(app), Some(cmd)) = (app.eval(ctx), cmd.eval(ctx)) else { return -1 };
                 let msg = msg.eval(ctx).into_owned();
                 let (Ok(app), Ok(cmd)) = (u32::try_from(app).map(AppId), u32::try_from(cmd).map(CmdCode)) else {
@@ -475,7 +478,7 @@ mod tests {
         let pi = crate::hex(b"sip:alice@ims.test");
         assert_eq!(v[2], json!({"avpCode": 601, "vendorId": 10415, "DataType": 0, "Flags": 192, "data": pi, "string": "sip:alice@ims.test"}));
         assert_eq!(v[3]["list"][0]["string"], json!("SIP Digest"));
-        assert_eq!(v[3]["list"][1]["int32"], json!(0x000102ff));
+        assert_eq!(v[3]["list"][1]["int32"], json!(0x0001_02ff));
         assert_eq!(v[3]["list"][1]["data"], json!("000102ff"));
         assert_eq!(v[4]["int64"], json!(1u64 << 40));
         assert_eq!(v[5], json!({"avpCode": 9999, "vendorId": 0, "DataType": 0, "Flags": 64, "data": "fffe"}), "{j}");
@@ -557,7 +560,7 @@ mod tests {
     }
 
     fn sh_request(with_sid: bool) -> Msg {
-        let mut m = Msg::request(CmdCode(306), AppId(16777217));
+        let mut m = Msg::request(CmdCode(306), AppId(16_777_217));
         if with_sid {
             m.add(Avp::str(SESSION_ID, None, "hss;1;2"));
         }
@@ -579,12 +582,15 @@ mod tests {
         assert_eq!((a.str(ORIGIN_HOST).as_deref(), a.str(ORIGIN_REALM).as_deref()), (Some("scscf.ims.test"), Some("ims.test")));
         assert!(a.get(AvpCode(9999), V).is_some());
         let (cmd, app, req) = lock(&seen)[0].clone();
-        assert_eq!((cmd, app), (306, 16777217));
+        assert_eq!((cmd, app), (306, 16_777_217));
         assert!(req.contains(r#""string":"sip:alice@ims.test""#), "{req}");
         // The script's own Result-Code, Origin-Host and Origin-Realm are kept.
         *lock(&answer) = Some(r#"[{"avpCode": 268, "int32": 5001}, {"avpCode": 264, "string": "as"}, {"avpCode": 296, "string": "as.realm"}]"#.into());
         let a = d.answer(&sh_request(false)).unwrap();
-        assert_eq!((a.result().map(|r| r.get()), a.str(ORIGIN_HOST).as_deref(), a.str(ORIGIN_REALM).as_deref()), (Some(5001), Some("as"), Some("as.realm")));
+        assert_eq!(
+            (a.result().map(sip_diameter::ResultCode::get), a.str(ORIGIN_HOST).as_deref(), a.str(ORIGIN_REALM).as_deref()),
+            (Some(5001), Some("as"), Some("as.realm"))
+        );
         assert_eq!(a.get_all(ORIGIN_HOST, None).len(), 1);
         assert!(a.get(SESSION_ID, None).is_none(), "no Session-Id to copy");
         // No $diameter_response, an empty one, or JSON that doesn't parse: no answer.
@@ -612,7 +618,7 @@ mod tests {
     fn requests_built_from_json() {
         let p = crate::testutil::peers();
         // The script's Session-Id is not doubled; a peer is the Destination-Host.
-        let (m, realm, host) = DiameterServer::build(&p, " hss.ims.test ", AppId(16777217), CmdCode(306), r#"[{"avpCode": 263, "string": "mine"}]"#).unwrap();
+        let (m, realm, host) = DiameterServer::build(&p, " hss.ims.test ", AppId(16_777_217), CmdCode(306), r#"[{"avpCode": 263, "string": "mine"}]"#).unwrap();
         assert_eq!(m.get_all(SESSION_ID, None).len(), 1);
         assert_eq!((realm.as_str(), host.as_deref()), ("ims.test", Some("hss.ims.test")));
         // The message's Destination-Realm / -Host win.
@@ -663,7 +669,7 @@ mod tests {
             let resp = pv("$diameter_response");
             resp.set(ctx, Val::Str("[1]".into())).unwrap();
             let after_set = resp.get(ctx);
-            let sent = call(&reg, ctx, "diameter_request", &[s("hss.ims.test"), Arg::Int(16777217), Arg::Int(306), s("[]")]);
+            let sent = call(&reg, ctx, "diameter_request", &[s("hss.ims.test"), Arg::Int(16_777_217), Arg::Int(306), s("[]")]);
             let after_fail = resp.get(ctx).is_null();
             resp.set(ctx, Val::Null).unwrap();
             (bad, bad_async, after_set, sent, after_fail, pv("$diameter_command").get(ctx).is_null())

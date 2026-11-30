@@ -40,7 +40,7 @@ impl Module for Shim {
             // In ferrosip ws:/wss: listeners do the upgrade before any route
             // runs, so here there is nothing to upgrade: the call fails and the
             // usual `if (ws_handle_handshake()) exit;` falls through.
-            reg.export("websocket", "ws_handle_handshake", |a: &[Arg]| want_args(a, 0), |_: &mut Ctx, _: &()| -1);
+            reg.export("websocket", "ws_handle_handshake", |a: &[Arg]| want_args(a, 0), |_: &mut Ctx, (): &()| -1);
             reg.export(
                 "websocket",
                 "ws_close",
@@ -50,7 +50,7 @@ impl Module for Shim {
                     }
                     Ok(())
                 },
-                |_: &mut Ctx, _: &()| -1,
+                |_: &mut Ctx, (): &()| -1,
             );
         }
         Ok(())

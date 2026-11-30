@@ -3,7 +3,7 @@
 //!   routes requests carrying them back over the client's connection.
 //!   Parameters: `flow_token_secret` (random), `force_outbound_flag`.
 //! * `tsilo` — transaction storage: `ts_store([uri])` after `t_relay()`
-//!   keeps an INVITE's transaction under the callee's AoR;
+//!   keeps an INVITE's transaction under the callee's `AoR`;
 //!   `ts_append(table, uri)` after `save()` adds a branch to the client
 //!   that just registered (its new contacts) while the call still rings.
 //! * `rtimer` — `modparam("rtimer", "timer", "name=t1;interval=10")` +
@@ -56,11 +56,14 @@ impl Module for Outbound {
     }
 
     fn register(self: Arc<Self>, _reg: &mut Registry) -> Result<(), String> {
-        let secret = lock(&self.secret).clone().map(String::into_bytes).unwrap_or_else(|| {
-            let mut s = vec![0u8; 32];
-            let _ = ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut s);
-            s
-        });
+        let secret = lock(&self.secret).clone().map_or_else(
+            || {
+                let mut s = vec![0u8; 32];
+                let _ = ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut s);
+                s
+            },
+            String::into_bytes,
+        );
         sip_core::flow::enable(&secret);
         let f = self.force_flag.load(std::sync::atomic::Ordering::Relaxed);
         sip_core::flow::set_force_flag(if f == 0 { -1 } else { f });
@@ -71,7 +74,7 @@ impl Module for Outbound {
 // ------------------------------------------------------------------- tsilo --
 
 pub struct Tsilo {
-    /// AoR → stored INVITE transactions.
+    /// `AoR` → stored INVITE transactions.
     store: ShardedMap<String, Vec<(TxnId, u64)>>,
     tm: OnceLock<Arc<Tm>>,
     ul: OnceLock<Arc<Usrloc>>,
@@ -97,7 +100,7 @@ impl Tsilo {
     fn ts_store(&self, ctx: &mut Ctx<'_, '_>, uri: Option<String>) -> i32 {
         let Some(tm) = self.tm.get() else { return -1 };
         let Some(id) = tm.txn_of(ctx) else { return -1 };
-        let uri = uri.map(String::into_bytes).unwrap_or_else(|| ctx.msg.ruri().unwrap_or_default().to_vec());
+        let uri = uri.map_or_else(|| ctx.msg.ruri().unwrap_or_default().to_vec(), String::into_bytes);
         let Some(k) = self.key(&uri) else { return -1 };
         let exp = unix_secs().saturating_add(180);
         self.store.alter(k, |cur| {
@@ -117,11 +120,11 @@ impl Tsilo {
             return -1;
         }
         let s = |b: &[u8]| b.to_vec();
-        let to = ctx.msg.get(HdrKind::To).map(|h| s(name_addr(h.body).0)).unwrap_or_default();
-        let uri = uri.map(String::into_bytes).unwrap_or(to);
+        let to = ctx.msg.get(HdrKind::To).map_or_default(|h| s(name_addr(h.body).0));
+        let uri = uri.map_or(to, String::into_bytes);
         let Some(k) = self.key(&uri) else { return -1 };
         let Some(txns) = self.store.get_cloned(&k) else { return -1 };
-        let callid = ctx.msg.get(HdrKind::CallId).map(|h| s(h.body)).unwrap_or_default();
+        let callid = ctx.msg.get(HdrKind::CallId).map_or_default(|h| s(h.body));
         let uris: Vec<Vec<u8>> =
             ctx.msg.headers.iter().filter(|h| h.kind == HdrKind::Contact).flat_map(|h| split_list(h.body)).map(|c| s(name_addr(c).0)).collect();
         let contacts: Vec<_> = ul.lookup(k.as_bytes()).into_iter().filter(|c| c.callid == callid && uris.contains(&c.uri)).collect();
@@ -157,7 +160,10 @@ impl Module for Tsilo {
     }
 
     fn functions(&self) -> Option<Vec<FnSig>> {
-        use sip_core::sig::{ArgTy::*, Ret, ctx, opt, opt_or, sig};
+        use sip_core::sig::{
+            ArgTy::{Str, Uri},
+            Ret, ctx, opt, opt_or, sig,
+        };
         const STORE: &[Param] = &[opt("uri", Uri)];
         const APPEND: &[Param] = &[opt_or("table", Str, "location").lit(), opt("uri", Uri)];
         Some(vec![

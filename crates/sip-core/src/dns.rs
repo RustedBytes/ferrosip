@@ -290,8 +290,8 @@ pub fn resolver() -> &'static Resolver {
 }
 
 /// A target without a port: 5061 over TLS (and WSS), else 5060, as
-/// `pvcore::dest_from_uri` does (Kamailio's resolve.c: SIPS_PORT for TLS,
-/// SIP_PORT otherwise).
+/// `pvcore::dest_from_uri` does (Kamailio's resolve.c: `SIPS_PORT` for TLS,
+/// `SIP_PORT` otherwise).
 fn default_port(p: Proto) -> u16 {
     if p.is_tls() { 5061 } else { 5060 }
 }
@@ -408,7 +408,7 @@ impl Resolver {
                 return v;
             }
         }
-        let mut v: Vec<IpAddr> = (lower.as_str(), 0).to_socket_addrs().map(|it| it.map(|a| a.ip()).collect()).unwrap_or_default();
+        let mut v: Vec<IpAddr> = (lower.as_str(), 0).to_socket_addrs().map_or_default(|it| it.map(|a| a.ip()).collect());
         v.sort_by_key(|a| !a.is_ipv4()); // listeners are usually v4
         v.dedup();
         v

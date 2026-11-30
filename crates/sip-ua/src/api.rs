@@ -343,7 +343,7 @@ pub struct InfoEvent {
     pub rtp_dtmf_negotiated: bool,
 }
 
-/// An operation (Negotiate, SendInfo) finished.
+/// An operation (Negotiate, `SendInfo`) finished.
 #[derive(Clone, Debug)]
 #[cfg_attr(feature = "recovery", derive(serde::Serialize, serde::Deserialize))]
 pub struct CompletedEvent {

@@ -83,7 +83,7 @@ pub(crate) fn kv_list(s: &str) -> Vec<(String, String)> {
 
 /// R-URI user (or "").
 pub(crate) fn ruri_user(ctx: &Ctx<'_, '_>) -> String {
-    sip_parser::parse_uri(ctx.ruri()).and_then(|u| u.user).map(|u| String::from_utf8_lossy(u).into_owned()).unwrap_or_default()
+    sip_parser::parse_uri(ctx.ruri()).and_then(|u| u.user).map_or_default(|u| String::from_utf8_lossy(u).into_owned())
 }
 
 /// Exactly `N` arguments, as an array to destructure.

@@ -29,7 +29,7 @@
 //!
 //! Return codes (Kamailio's): 1 ok, -1 error (malformed, wrong URI, bad
 //! nonce), -2 wrong password, -3 unknown user, -4 stale nonce, -5 no
-//! credentials, -6 nonce reused (one_time_nonce), -8 user mismatch. `realm` may be a literal or `$td` / `$fd` / `$rd` (To / From
+//! credentials, -6 nonce reused (`one_time_nonce`), -8 user mismatch. `realm` may be a literal or `$td` / `$fd` / `$rd` (To / From
 //! / R-URI domain).
 //!
 //! Nonces are stateless (Kamailio style): hex(expiry ms ‖ index ‖ HMAC-SHA256
@@ -50,7 +50,7 @@
 //! `auth_db` module is loaded (Kamailio's `auth_db`): the `table` argument
 //! of `www_authorize(realm, table)` & co. names the table (`subscriber`),
 //! read through sip-db (`db_url` = `text:///dir` or `sqlite:///file`).
-//! auth_db parameters: `db_url`, `calculate_ha1` (0: use the `ha1` column;
+//! `auth_db` parameters: `db_url`, `calculate_ha1` (0: use the `ha1` column;
 //! 1: compute it from `password`), `use_domain` (match `domain` = realm),
 //! `user_column`, `domain_column`, `password_column`, `load_credentials`
 //! (`"rpid;email"`: columns copied into `$avp(name)` after a successful check).
@@ -70,8 +70,16 @@ use sip_parser::uri::name_addr;
 use sip_parser::util::trim;
 use sip_parser::{HdrFlags, HdrKind, Method, parse_uri};
 use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+mod ephemeral;
+#[cfg(test)]
+use ephemeral::*;
+mod auth_db;
+mod digest;
+mod exports;
+use digest::*;
 
 // Kamailio's auth API codes (`auth_cfg_result_t`).
 pub const OK: i32 = 1;
@@ -94,115 +102,12 @@ pub enum Alg {
     Sha512_256,
 }
 
-impl Alg {
-    fn parse(s: &[u8]) -> Option<Self> {
-        if s.eq_ignore_ascii_case(b"MD5") {
-            Some(Alg::Md5)
-        } else if s.eq_ignore_ascii_case(b"SHA-256") {
-            Some(Alg::Sha256)
-        } else if s.eq_ignore_ascii_case(b"SHA-512") {
-            Some(Alg::Sha512)
-        } else if s.eq_ignore_ascii_case(b"SHA-512-256") {
-            Some(Alg::Sha512_256)
-        } else {
-            None
-        }
-    }
-    /// Lower-case hex digest of `parts` joined by ':'.
-    fn h(self, parts: &[&[u8]]) -> String {
-        let mut buf = Vec::with_capacity(128);
-        for (i, p) in parts.iter().enumerate() {
-            if i > 0 {
-                buf.push(b':');
-            }
-            buf.extend_from_slice(p);
-        }
-        match self {
-            Alg::Md5 => hex(&Md5::digest(&buf)),
-            Alg::Sha256 => hex(digest(&SHA256, &buf).as_ref()),
-            Alg::Sha512 => hex(digest(&SHA512, &buf).as_ref()),
-            Alg::Sha512_256 => hex(digest(&SHA512_256, &buf).as_ref()),
-        }
-    }
-    /// The algorithm of a stored HA1, by its length (64 hex digits:
-    /// SHA-256 or SHA-512-256, 128: SHA-512).
-    fn of_ha1(h: &str) -> Self {
-        match h.len() {
-            128 => Alg::Sha512,
-            64 => Alg::Sha256,
-            _ => Alg::Md5,
-        }
-    }
-    /// Length of the hex digest.
-    fn hex_len(self) -> usize {
-        match self {
-            Alg::Md5 => 32,
-            Alg::Sha256 | Alg::Sha512_256 => 64,
-            Alg::Sha512 => 128,
-        }
-    }
-}
-
 /// A digest algorithm (RFC 7616 §3.3): the hash, and whether it is the
 /// `-sess` variant, whose HA1 is H(H(user:realm:password):nonce:cnonce).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct DigestAlg {
     pub hash: Alg,
     pub sess: bool,
-}
-
-impl DigestAlg {
-    const MD5: DigestAlg = DigestAlg { hash: Alg::Md5, sess: false };
-
-    fn name(self) -> &'static str {
-        match (self.hash, self.sess) {
-            (Alg::Md5, false) => "MD5",
-            (Alg::Md5, true) => "MD5-sess",
-            (Alg::Sha256, false) => "SHA-256",
-            (Alg::Sha256, true) => "SHA-256-sess",
-            (Alg::Sha512, false) => "SHA-512",
-            (Alg::Sha512, true) => "SHA-512-sess",
-            (Alg::Sha512_256, false) => "SHA-512-256",
-            (Alg::Sha512_256, true) => "SHA-512-256-sess",
-        }
-    }
-    fn parse(s: &[u8]) -> Option<Self> {
-        let (base, sess) = match s.len().checked_sub(5).and_then(|i| s.split_at_checked(i)) {
-            Some((base, suffix)) if suffix.eq_ignore_ascii_case(b"-sess") => (base, true),
-            _ => (s, false),
-        };
-        Some(DigestAlg { hash: Alg::parse(base)?, sess })
-    }
-    /// HA1 from the user's H(user:realm:password).
-    fn ha1(self, base: String, nonce: &[u8], cnonce: &[u8]) -> String {
-        if self.sess { self.hash.h(&[base.as_bytes(), nonce, cnonce]) } else { base }
-    }
-}
-
-/// `qop` parameter → challenge flag bits (1 auth, 2 auth-int).
-fn parse_qop(s: &str) -> Result<u32, String> {
-    s.split(',').map(str::trim).filter(|q| !q.is_empty()).try_fold(0, |acc, q| match q.to_ascii_lowercase().as_str() {
-        "auth" => Ok(acc | 1),
-        "auth-int" => Ok(acc | 2),
-        _ => Err(format!("auth: unknown qop {q:?} (auth, auth-int)")),
-    })
-}
-
-fn hex(b: &[u8]) -> String {
-    b.iter().map(|x| format!("{x:02x}")).collect()
-}
-
-fn unhex(s: &[u8]) -> Option<Vec<u8>> {
-    // from_str_radix alone would take a sign ("+f").
-    if !s.len().is_multiple_of(2) || !s.iter().all(u8::is_ascii_hexdigit) {
-        return None;
-    }
-    s.chunks(2).map(|c| u8::from_str_radix(std::str::from_utf8(c).ok()?, 16).ok()).collect()
-}
-
-/// Constant-time comparison (no early exit on the first differing byte).
-fn ct_eq(a: &[u8], b: &[u8]) -> bool {
-    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
 #[derive(Clone, Debug)]
@@ -249,7 +154,7 @@ struct AuthState {
     /// (nonce index, nc) already accepted for this request: checking the
     /// same credentials again (another auth.check) isn't a replay.
     nc_ok: Option<(u32, u32)>,
-    /// Authentication-Info was added to the reply (add_authinfo_hdr).
+    /// Authentication-Info was added to the reply (`add_authinfo_hdr`).
     authinfo: bool,
 }
 
@@ -274,7 +179,7 @@ type SecretLookup<'a> = dyn Fn(&mut Ctx<'_, '_>, &str, &[u8]) -> Result<Option<F
 /// A user's secret plus extra columns to load as AVPs.
 type Found = (Secret, Vec<(String, String)>);
 
-/// Database credentials (auth_db).
+/// Database credentials (`auth_db`).
 #[derive(Clone, Debug)]
 pub struct DbCreds {
     url: String,
@@ -307,12 +212,12 @@ pub struct Auth {
     /// Stripped from a realm taken from the To/From URI.
     realm_prefix: Mutex<String>,
     add_authinfo_hdr: AtomicBool,
-    /// `username_spec` / `password_spec`, resolved in register().
+    /// `username_spec` / `password_spec`, resolved in `register()`.
     pv_names: Mutex<(Option<String>, Option<String>)>,
     pv_specs: OnceLock<(PvRef, PvRef)>,
     /// `password_spec` holds the plain password (else the HA1).
     calculate_ha1: AtomicBool,
-    /// pv_auth_check(): the identity check compares hosts too.
+    /// `pv_auth_check()`: the identity check compares hosts too.
     use_domain: AtomicBool,
 }
 
@@ -359,60 +264,6 @@ struct Creds<'a> {
     cnonce: Option<&'a [u8]>,
     qop: Option<&'a [u8]>,
     nc: Option<&'a [u8]>,
-}
-
-/// The value of the header at `off..off + len` of `buf` (after its `Name:`).
-fn header_value(buf: &[u8], off: usize, len: usize) -> &[u8] {
-    let header = off.checked_add(len).and_then(|end| buf.get(off..end)).unwrap_or_default();
-    header.splitn(2, |&b| b == b':').nth(1).unwrap_or_default()
-}
-
-/// The comma-separated `k=v` items of credentials; a comma or a `\"`
-/// inside a quoted-string (RFC 2617 quoted-pair) doesn't end it.
-fn split_params(s: &[u8]) -> Vec<&[u8]> {
-    let (mut out, mut rest, mut quoted, mut escaped) = (Vec::new(), s, false, false);
-    while let Some(i) = rest.iter().position(|&c| {
-        let end = c == b',' && !quoted;
-        match c {
-            _ if escaped => escaped = false,
-            b'\\' if quoted => escaped = true,
-            b'"' => quoted = !quoted,
-            _ => {}
-        }
-        end
-    }) {
-        let (item, tail) = rest.split_at(i);
-        out.push(trim(item));
-        rest = tail.get(1..).unwrap_or_default();
-    }
-    out.push(trim(rest));
-    out
-}
-
-fn parse_creds(body: &[u8]) -> Option<Creds<'_>> {
-    let (scheme, params) = trim(body).split_at_checked(7)?;
-    if !scheme.eq_ignore_ascii_case(b"Digest ") {
-        return None;
-    }
-    let mut c = Creds::default();
-    for p in split_params(params) {
-        let mut kv = p.splitn(2, |&x| x == b'=');
-        let (k, v) = (trim(kv.next()?), trim(kv.next()?));
-        let v = v.strip_prefix(b"\"").and_then(|v| v.strip_suffix(b"\"")).unwrap_or(v);
-        match k.to_ascii_lowercase().as_slice() {
-            b"username" => c.username = v,
-            b"realm" => c.realm = v,
-            b"nonce" => c.nonce = v,
-            b"uri" => c.uri = v,
-            b"response" => c.response = v,
-            b"algorithm" => c.algorithm = Some(v),
-            b"cnonce" => c.cnonce = Some(v),
-            b"qop" => c.qop = Some(v),
-            b"nc" => c.nc = Some(v),
-            _ => {}
-        }
-    }
-    (!c.username.is_empty() && !c.nonce.is_empty() && !c.response.is_empty()).then_some(c)
 }
 
 impl Auth {
@@ -489,12 +340,14 @@ impl Auth {
     /// challenges for (`strip_realm()` in api.c and challenge.c).
     fn realm(&self, spec: &Realm, ctx: &mut Ctx<'_, '_>, kind: Kind) -> Vec<u8> {
         let r = spec.eval(ctx).into_owned();
-        let mut realm = if !r.is_empty() {
-            if spec.is_static() { r.into_bytes() } else { r.to_ascii_lowercase().into_bytes() }
-        } else {
+        let mut realm = if r.is_empty() {
             let hk = if kind == Kind::Www && ctx.msg.method() == Some(Method::Register) { HdrKind::To } else { HdrKind::From };
             let _ = ctx.msg.parse_headers(HdrFlags::of(hk));
-            ctx.msg.get(hk).and_then(|h| parse_uri(name_addr(h.body).0)).map(|u| u.host.to_ascii_lowercase()).unwrap_or_default()
+            ctx.msg.get(hk).and_then(|h| parse_uri(name_addr(h.body).0)).map_or_default(|u| u.host.to_ascii_lowercase())
+        } else if spec.is_static() {
+            r.into_bytes()
+        } else {
+            r.to_ascii_lowercase().into_bytes()
         };
         let prefix = lock(&self.realm_prefix);
         if !prefix.is_empty() && realm.starts_with(prefix.as_bytes()) {
@@ -531,7 +384,7 @@ impl Auth {
         self.authorize_with(ctx, realm, kind, &|_, user, realm| self.secret(user, realm, table))
     }
 
-    /// pv_www_authorize / pv_proxy_authorize: the secret is in the
+    /// `pv_www_authorize` / `pv_proxy_authorize`: the secret is in the
     /// `password_spec` variable, for the user in `username_spec`.
     fn pv_authorize(&self, ctx: &mut Ctx<'_, '_>, realm: &Realm, kind: Kind) -> i32 {
         let Some((user_pv, pass_pv)) = self.pv_specs.get() else {
@@ -577,14 +430,8 @@ impl Auth {
                 _ => Err(()),
             }
         });
-        if ret < 0 && flags & 14 != 0 {
-            let qop = if flags & 8 != 0 {
-                2
-            } else if flags & 4 != 0 {
-                1
-            } else {
-                0
-            };
+        if ret < 0 && flags & 0b1110 != 0 {
+            let qop = if flags & 8 != 0 { 2 } else { i64::from(flags & 4 != 0) };
             let realm = self.realm(realm, ctx, kind);
             let stale = ctx.ext::<AuthState>().is_some_and(|s| s.stale);
             let hname = if kind == Kind::Proxy { "Proxy-Authenticate" } else { "WWW-Authenticate" };
@@ -595,7 +442,7 @@ impl Auth {
     }
 
     /// Kamailio's `pv_auth_check(realm, passwd, flags, checks)`
-    /// (auth_mod.c pv_auth_check() / w_pv_auth_check()): ACK and CANCEL
+    /// (`auth_mod.c` `pv_auth_check()` / `w_pv_auth_check())`: ACK and CANCEL
     /// pass; REGISTER is checked against Authorization, anything else
     /// against Proxy-Authorization, as pv_*_authenticate with `flags`.
     /// `checks` & 1: the credentials' user must be the From user (To for
@@ -621,7 +468,7 @@ impl Auth {
         let Some((off, len)) = ctx.ext::<AuthState>().and_then(|s| s.used) else { return ERROR };
         // digest.username.user: the user name before an '@'.
         let creds_user =
-            parse_creds(header_value(ctx.msg.buf, off, len)).map(|c| c.username.split(|&b| b == b'@').next().unwrap_or_default().to_vec()).unwrap_or_default();
+            parse_creds(header_value(ctx.msg.buf, off, len)).map_or_default(|c| c.username.split(|&b| b == b'@').next().unwrap_or_default().to_vec());
         let publish = matches!(&ctx.msg.first, sip_parser::FirstLine::Request { method_raw, .. } if method_raw.eq_ignore_ascii_case(b"PUBLISH"));
         let uri_of = |ctx: &mut Ctx<'_, '_>, hk: HdrKind| -> Option<(Vec<u8>, Vec<u8>)> {
             let _ = ctx.msg.parse_headers(HdrFlags::of(hk));
@@ -648,7 +495,7 @@ impl Auth {
         OK
     }
 
-    /// Kamailio's `auth_algorithm(alg)` (auth_mod.c ki_auth_algorithm()):
+    /// Kamailio's `auth_algorithm(alg)` (`auth_mod.c` `ki_auth_algorithm())`:
     /// the algorithm of the challenges and of credentials without
     /// `algorithm=` from now on: "MD5" ("" too), "SHA-256", "SHA-512" or
     /// "SHA-512-256" (exact case); anything else is -1.
@@ -667,7 +514,7 @@ impl Auth {
         OK
     }
 
-    /// has_credentials: Authorization or Proxy-Authorization for the realm.
+    /// `has_credentials`: Authorization or Proxy-Authorization for the realm.
     fn has_credentials(&self, ctx: &mut Ctx<'_, '_>, realm: &Realm) -> i32 {
         if ctx.msg.parse_headers(HdrFlags::EOH).is_err() {
             return -1;
@@ -819,7 +666,7 @@ impl Auth {
             return r;
         }
         let Some((off, len)) = ctx.ext::<AuthState>().and_then(|s| s.used) else { return ERROR };
-        let user = parse_creds(header_value(ctx.msg.buf, off, len)).map(|c| c.username.to_vec()).unwrap_or_default();
+        let user = parse_creds(header_value(ctx.msg.buf, off, len)).map_or_default(|c| c.username.to_vec());
         let hk = if ctx.msg.method() == Some(Method::Register) { HdrKind::To } else { HdrKind::From };
         let id_user = ctx.msg.get(hk).and_then(|h| parse_uri(name_addr(h.body).0)).and_then(|u| u.user).map(<[u8]>::to_vec);
         if id_user.as_deref() == Some(user.as_slice()) { OK } else { USER_MISMATCH }
@@ -827,7 +674,7 @@ impl Auth {
 
     /// The challenge header lines, one per algorithm, preferred first (RFC
     /// 8760 §2.4). `flags`: 1 qop=auth, 2 qop=auth-int (which wins over
-    /// 1, as in Kamailio's auth_challenge_helper()), 16 stale=true, 32 no
+    /// 1, as in Kamailio's `auth_challenge_helper()`), 16 stale=true, 32 no
     /// `algorithm=` for MD5. Only the flags choose the qop (the `qop`
     /// parameter does not).
     fn challenge_hdrs(&self, realm: &[u8], hname: &str, flags: i64, stale: bool) -> String {
@@ -836,14 +683,14 @@ impl Auth {
         let stale = stale || flags & 16 != 0;
         let mut out = String::new();
         for alg in lock(&self.algorithms).iter() {
-            out.push_str(&format!("{hname}: Digest realm=\"{realm_s}\", nonce=\"{}\"", self.new_nonce(realm)));
+            let _ = write!(out, "{hname}: Digest realm=\"{realm_s}\", nonce=\"{}\"", self.new_nonce(realm));
             match qop {
                 1 => out.push_str(", qop=\"auth\""),
                 2 => out.push_str(", qop=\"auth-int\""),
                 _ => {}
             }
             if !(flags & 32 != 0 && *alg == DigestAlg::MD5) {
-                out.push_str(&format!(", algorithm={}", alg.name()));
+                let _ = write!(out, ", algorithm={}", alg.name());
             }
             if stale {
                 out.push_str(", stale=true");
@@ -874,12 +721,12 @@ impl Auth {
             }
             let mut it = line.split_whitespace();
             let (Some(user), Some(cred), None) = (it.next(), it.next(), it.next()) else {
-                return Err(format!("{path}:{}: expected `user password` or `user md5:|sha256:<HA1>`", n));
+                return Err(format!("{path}:{n}: expected `user password` or `user md5:|sha256:<HA1>`"));
             };
             let secret = match cred.split_once(':') {
                 Some(("md5", h)) if h.len() == 32 && unhex(h.as_bytes()).is_some() => Secret::Ha1(Alg::Md5, h.to_ascii_lowercase()),
                 Some(("sha256", h)) if h.len() == 64 && unhex(h.as_bytes()).is_some() => Secret::Ha1(Alg::Sha256, h.to_ascii_lowercase()),
-                Some(("md5" | "sha256", _)) => return Err(format!("{path}:{}: malformed HA1", n)),
+                Some(("md5" | "sha256", _)) => return Err(format!("{path}:{n}: malformed HA1")),
                 _ => Secret::Password(cred.to_string()),
             };
             users.insert(user.to_string(), secret);
@@ -888,404 +735,9 @@ impl Auth {
     }
 }
 
-impl Module for Auth {
-    fn params(&self) -> Option<Vec<ParamSpec>> {
-        Some(vec![
-            p("users_file", Ty::Str, "", "File of `user password` (or `user md5:HA1` / `user sha256:HA1`) lines, instead of a database"),
-            p("nonce_expire", Ty::Duration(Unit::Sec), "5m", "Nonce lifetime"),
-            p("secret", Ty::Str, "random", "Nonce secret (set it to share nonces between servers)"),
-            p("algorithm", Ty::Str, "MD5", "Digest algorithms offered, comma-separated (MD5, SHA-256, SHA-512, SHA-512-256, each also -sess)"),
-            p("qop", Ty::Str, "", "Accepted for Kamailio configs (auth, auth-int); challenges take their qop from the flags"),
-            p("nonce_count", Ty::Bool, "true", "Track each nonce's nonce-count: a repeated or lower nc makes the nonce stale (-4)"),
-            p("one_time_nonce", Ty::Bool, "false", "Accept each nonce once (every request needs a new challenge)"),
-            p("realm_prefix", Ty::Str, "", "Prefix stripped from every realm checked or challenged for"),
-            p("add_authinfo_hdr", Ty::Bool, "false", "Add Authentication-Info (rspauth) to the reply of a request authenticated with qop"),
-            p("username_spec", Ty::Str, "", "Variable with the user name for pv_www_authorize / pv_proxy_authorize (e.g. $avp(user))"),
-            p("password_spec", Ty::Str, "", "Variable with the password, or the HA1 without calculate_ha1, for pv_*_authorize"),
-        ])
-    }
-
-    fn name(&self) -> &'static str {
-        "auth"
-    }
-
-    fn functions(&self) -> Option<Vec<FnSig>> {
-        use sip_core::sig::{ArgTy::*, Ret, arg, ctx, opt, opt_or, sig};
-        const AUTHORIZE: &[Param] = &[arg("realm", Str).eg("\"example.com\""), opt_or("table", Str, "subscriber").lit()];
-        const CHECK: &[Param] = &[arg("realm", Str).eg("\"example.com\""), opt_or("table", Str, "subscriber").lit(), opt_or("flags", Int, "1").lit()];
-        const CHALLENGE: &[Param] = &[arg("realm", Str).eg("\"example.com\""), opt_or("qop", Int, "0").lit()];
-        const REALM: &[Param] = &[arg("realm", Str).eg("\"example.com\"")];
-        const PV_AUTH: &[Param] = &[arg("realm", Str).eg("\"example.com\""), opt("passwd", Str), opt("flags", Int)];
-        const PV_AUTHENTICATE: &[Param] = &[arg("realm", Str).eg("\"example.com\""), arg("passwd", Str), arg("flags", Int), opt("method", Str)];
-        const PV_AUTHENTICATE3: &[Param] = &[arg("realm", Str).eg("\"example.com\""), arg("passwd", Str), arg("flags", Int)];
-        const PV_CHECK: &[Param] = &[arg("realm", Str).eg("\"example.com\""), arg("passwd", Str), arg("flags", Int), arg("checks", Int)];
-        const ALG: &[Param] = &[arg("alg", Str).eg("\"SHA-256\"")];
-        const GET_WWW: &[Param] = &[arg("realm", Str).eg("\"example.com\""), arg("flags", Int), arg("out", Var)];
-        Some(vec![
-            sig("www_authorize", "www_authorize", AUTHORIZE, Ret::Bool, "The Authorization credentials are valid for the realm (\"\": the To host)")
-                .allowed(ctx::REQUEST),
-            sig(
-                "proxy_authorize",
-                "proxy_authorize",
-                AUTHORIZE,
-                Ret::Bool,
-                "The Proxy-Authorization credentials are valid for the realm (\"\": the From host)",
-            )
-            .allowed(ctx::REQUEST),
-            sig("auth_check", "check", CHECK, Ret::Bool, "Valid credentials (WWW for REGISTER, else Proxy); flags 1: the user must be the To/From user")
-                .allowed(ctx::REQUEST),
-            sig(
-                "pv_www_authorize",
-                "pv_www_authorize",
-                PV_AUTH,
-                Ret::Bool,
-                "The Authorization credentials match `passwd` (an HA1 with flags 1); with the realm alone, the user and password in the username_spec / password_spec variables",
-            )
-            .allowed(ctx::REQUEST),
-            sig(
-                "pv_proxy_authorize",
-                "pv_proxy_authorize",
-                PV_AUTH,
-                Ret::Bool,
-                "The Proxy-Authorization credentials match `passwd` (an HA1 with flags 1); with the realm alone, the user and password in the username_spec / password_spec variables",
-            )
-            .allowed(ctx::REQUEST),
-            sig(
-                "pv_www_authenticate",
-                "pv_www_authenticate",
-                PV_AUTHENTICATE,
-                Ret::Bool,
-                "The Authorization credentials match `passwd` (an HA1 with flags 1; `method` for HA2 instead of the request's); flags 2/4/8 put a challenge in $avp(digest_challenge) on failure",
-            )
-            .allowed(ctx::REQUEST),
-            sig(
-                "pv_proxy_authenticate",
-                "pv_proxy_authenticate",
-                PV_AUTHENTICATE3,
-                Ret::Bool,
-                "The Proxy-Authorization credentials match `passwd` (an HA1 with flags 1); flags 2/4/8 put a challenge in $avp(digest_challenge) on failure",
-            )
-            .allowed(ctx::REQUEST),
-            sig(
-                "pv_auth_check",
-                "pv_check",
-                PV_CHECK,
-                Ret::Bool,
-                "Credentials (WWW for REGISTER, else Proxy) match `passwd` (flags as pv_www_authenticate); checks 1: the user must be the From user (To for REGISTER / PUBLISH)",
-            )
-            .allowed(ctx::REQUEST),
-            sig(
-                "auth_algorithm",
-                "set_algorithm",
-                ALG,
-                Ret::Bool,
-                "The digest algorithm of challenges and of credentials without one from now on: MD5, SHA-256, SHA-512 or SHA-512-256",
-            )
-            .allowed(ctx::REQUEST),
-            sig("has_credentials", "has_credentials", REALM, Ret::Bool, "The request has Authorization or Proxy-Authorization credentials for the realm")
-                .allowed(ctx::REQUEST),
-            sig(
-                "auth_get_www_authenticate",
-                "get_www_authenticate",
-                GET_WWW,
-                Ret::Bool,
-                "A WWW-Authenticate challenge (header lines with CRLF) into `out`; flags as for www_challenge",
-            )
-            .allowed(ctx::ANY),
-            sig("www_challenge", "www_challenge", CHALLENGE, Ret::Action, "Answer 401 with a digest challenge (qop: 1 auth, 2 auth-int, 3 both)")
-                .allowed(ctx::REQUEST),
-            sig("proxy_challenge", "proxy_challenge", CHALLENGE, Ret::Action, "Answer 407 with a digest challenge (qop: 1 auth, 2 auth-int, 3 both)")
-                .allowed(ctx::REQUEST),
-            sig(
-                "auth_challenge",
-                "challenge",
-                CHALLENGE,
-                Ret::Action,
-                "Answer 401 (REGISTER) or 407 with a digest challenge (qop: 1 auth, 2 auth-int, 3 both)",
-            )
-            .allowed(ctx::REQUEST),
-            sig("consume_credentials", "consume_credentials", &[], Ret::Bool, "Remove the checked credentials header before relaying").allowed(ctx::REQUEST),
-        ])
-    }
-
-    fn set_param(&self, name: &str, v: &Arg) -> Result<(), String> {
-        match name {
-            "users_file" => *lock(&self.users_file) = Some(v.str()?.to_string()),
-            "nonce_expire" => self.nonce_expire.store(u64::try_from(v.int()?).unwrap_or(0).max(1), Ordering::Relaxed),
-            "secret" => *lock(&self.secret) = Some(v.str()?.as_bytes().to_vec()),
-            "algorithm" => {
-                let algs = v
-                    .str()?
-                    .split(',')
-                    .map(|a| {
-                        DigestAlg::parse(a.trim().as_bytes())
-                            .ok_or_else(|| format!("auth: unknown algorithm {a:?} (MD5, SHA-256, SHA-512, SHA-512-256, each also -sess)"))
-                    })
-                    .collect::<Result<Vec<_>, _>>()?;
-                if algs.is_empty() {
-                    return Err("auth: algorithm list is empty".into());
-                }
-                *lock(&self.algorithms) = algs;
-            }
-            "qop" => self.qop.store(parse_qop(v.str()?)?, Ordering::Relaxed),
-            "nonce_count" => self.nonce_count.store(v.int()? != 0, Ordering::Relaxed),
-            "one_time_nonce" => self.one_time_nonce.store(v.int()? != 0, Ordering::Relaxed),
-            "realm_prefix" => *lock(&self.realm_prefix) = v.str()?.to_string(),
-            "add_authinfo_hdr" => self.add_authinfo_hdr.store(v.int()? != 0, Ordering::Relaxed),
-            // Not in the schema: in ferrosip.toml `use_domain` is auth_db's.
-            "use_domain" => self.use_domain.store(v.int()? != 0, Ordering::Relaxed),
-            "username_spec" => lock(&self.pv_names).0 = Some(v.str()?.to_string()).filter(|s| !s.is_empty()),
-            "password_spec" => lock(&self.pv_names).1 = Some(v.str()?.to_string()).filter(|s| !s.is_empty()),
-            // Not in the schema: in ferrosip.toml `calculate_ha1` is auth_db's.
-            "calculate_ha1" => self.calculate_ha1.store(v.int()? != 0, Ordering::Relaxed),
-            _ => return Err(format!("auth: unknown parameter {name:?}")),
-        }
-        Ok(())
-    }
-
-    fn register(self: Arc<Self>, reg: &mut Registry) -> Result<(), String> {
-        // Credentials: users_file, or the auth_db module (loaded after auth).
-        if let Some(path) = lock(&self.users_file).clone() {
-            *write(&self.users) = Some(Arc::new(Self::load_users(&path)?));
-            let me = self.clone();
-            reg.rpc.add("auth.reload", "Re-read users_file", move |_| {
-                let users = Self::load_users(&path)?;
-                let n = users.len();
-                *write(&me.users) = Some(Arc::new(users));
-                Ok(sip_core::serde_json::json!(n))
-            });
-        }
-        reg.provide(self.clone());
-        let names = lock(&self.pv_names).clone();
-        match names {
-            (Some(u), Some(pw)) => {
-                let up = parse_pv(&u, reg.pvs()).map_err(|e| format!("auth: username_spec {u:?}: {e}"))?;
-                let pp = parse_pv(&pw, reg.pvs()).map_err(|e| format!("auth: password_spec {pw:?}: {e}"))?;
-                let _ = self.pv_specs.set((up, pp));
-            }
-            (None, None) => {}
-            _ => return Err("auth: set both username_spec and password_spec".into()),
-        }
-        let secret = match lock(&self.secret).clone() {
-            Some(s) => s,
-            None => {
-                let mut s = vec![0u8; 32];
-                SystemRandom::new().fill(&mut s).map_err(|_| "auth: no randomness")?;
-                s
-            }
-        };
-        let _ = self.key.set(hmac::Key::new(hmac::HMAC_SHA256, &secret));
-        // Nonce indices start at a random point so restarts don't reuse them.
-        let mut r = [0u8; 4];
-        let _ = SystemRandom::new().fill(&mut r);
-        self.next_index.store(u32::from_be_bytes(r) | 1, Ordering::Relaxed);
-
-        let two = |a: &[Arg]| -> Result<(Realm, String), String> {
-            let [realm, table] = fixed_args(a)?;
-            Ok((realm_spec(realm)?, table.str()?.to_string()))
-        };
-        let realm_flags = |a: &[Arg]| -> Result<(Realm, i64), String> {
-            let [realm, flags] = fixed_args(a)?;
-            Ok((realm_spec(realm)?, flags.int()?))
-        };
-        let me = self.clone();
-        reg.export("auth", "www_authorize", two, move |ctx: &mut Ctx, (r, t): &(Realm, String)| me.authorize(ctx, r, t, Kind::Www));
-        let me = self.clone();
-        reg.export("auth", "proxy_authorize", two, move |ctx: &mut Ctx, (r, t): &(Realm, String)| me.authorize(ctx, r, t, Kind::Proxy));
-        let me = self.clone();
-        reg.export(
-            "auth",
-            "auth_check",
-            |a: &[Arg]| {
-                let [realm, table, flags] = fixed_args(a)?;
-                Ok((realm_spec(realm)?, table.str()?.to_string(), flags.int()?))
-            },
-            move |ctx: &mut Ctx, (r, t, flags): &(Realm, String, i64)| {
-                let kind = if ctx.msg.method() == Some(Method::Register) { Kind::Www } else { Kind::Proxy };
-                me.check_identity(ctx, r, t, kind, flags & 1 != 0)
-            },
-        );
-        let one = |a: &[Arg]| {
-            let [realm] = fixed_args(a)?;
-            realm_spec(realm)
-        };
-        // pv_*_authorize: Kamailio's (realm, passwd, flags), the names it
-        // keeps for pv_*_authenticate; one argument is the older API with
-        // username_spec / password_spec.
-        enum PvAuth {
-            Old(Realm),
-            New(PvAuthArgs),
-        }
-        let pv_args = |max: usize| {
-            move |a: &[Arg]| -> Result<PvAuth, String> {
-                match a {
-                    [realm] => Ok(PvAuth::Old(realm_spec(realm)?)),
-                    [realm, passwd, flags, method @ ..] if a.len() <= max => Ok(PvAuth::New(PvAuthArgs {
-                        realm: realm_spec(realm)?,
-                        passwd: passwd.dyn_str()?,
-                        flags: flags.dyn_int()?,
-                        method: method.first().map(Arg::dyn_str).transpose()?,
-                    })),
-                    _ => Err(format!("expected realm, passwd, flags (got {} arguments)", a.len())),
-                }
-            }
-        };
-        for (name, kind, old, max) in [
-            ("pv_www_authorize", Kind::Www, true, 3),
-            ("pv_proxy_authorize", Kind::Proxy, true, 3),
-            ("pv_www_authenticate", Kind::Www, false, 4),
-            ("pv_proxy_authenticate", Kind::Proxy, false, 3),
-        ] {
-            let me = self.clone();
-            let parse = pv_args(max);
-            reg.export(
-                "auth",
-                name,
-                move |a: &[Arg]| match parse(a)? {
-                    PvAuth::Old(_) if !old => Err(format!("{name}: expected realm, passwd, flags")),
-                    x => Ok(x),
-                },
-                move |ctx: &mut Ctx, a: &PvAuth| match a {
-                    PvAuth::Old(r) => me.pv_authorize(ctx, r, kind),
-                    PvAuth::New(a) => me.pv_authenticate(ctx, a, kind),
-                },
-            );
-        }
-        let me = self.clone();
-        reg.export(
-            "auth",
-            "pv_auth_check",
-            |a: &[Arg]| {
-                let [realm, passwd, flags, checks] = fixed_args(a)?;
-                Ok(PvCheckArgs { realm: realm_spec(realm)?, passwd: passwd.dyn_str()?, flags: flags.dyn_int()?, checks: checks.dyn_int()? })
-            },
-            move |ctx: &mut Ctx, a: &PvCheckArgs| me.pv_auth_check(ctx, a),
-        );
-        let me = self.clone();
-        reg.export(
-            "auth",
-            "auth_algorithm",
-            |a: &[Arg]| {
-                let [alg] = fixed_args(a)?;
-                alg.dyn_str()
-            },
-            move |ctx: &mut Ctx, alg: &DynStr| {
-                let alg = alg.eval(ctx).into_owned();
-                me.set_algorithm(&alg)
-            },
-        );
-        let me = self.clone();
-        reg.export("auth", "has_credentials", one, move |ctx: &mut Ctx, r: &Realm| me.has_credentials(ctx, r));
-        let me = self.clone();
-        reg.export(
-            "auth",
-            "auth_get_www_authenticate",
-            |a: &[Arg]| {
-                let [realm, flags, out] = fixed_args(a)?;
-                let out = match out {
-                    Arg::Fmt(f) => f.single_pv().cloned().filter(PvRef::settable).ok_or("expected a writable variable")?,
-                    _ => return Err("expected a writable variable".into()),
-                };
-                Ok((realm_spec(realm)?, flags.dyn_int()?, out))
-            },
-            move |ctx: &mut Ctx, (r, f, out): &(Realm, DynInt, PvRef)| {
-                let realm = me.realm(r, ctx, Kind::Www);
-                let flags = f.eval(ctx).unwrap_or(0);
-                let h = me.challenge_hdrs(&realm, "WWW-Authenticate", flags, false);
-                if out.set(ctx, Val::Str(h)).is_ok() { 1 } else { -1 }
-            },
-        );
-        let me = self.clone();
-        reg.export("auth", "www_challenge", realm_flags, move |ctx: &mut Ctx, (r, f): &(Realm, i64)| me.challenge(ctx, r, Kind::Www, *f));
-        let me = self.clone();
-        reg.export("auth", "proxy_challenge", realm_flags, move |ctx: &mut Ctx, (r, f): &(Realm, i64)| me.challenge(ctx, r, Kind::Proxy, *f));
-        let me = self.clone();
-        reg.export("auth", "auth_challenge", realm_flags, move |ctx: &mut Ctx, (r, f): &(Realm, i64)| {
-            let kind = if ctx.msg.method() == Some(Method::Register) { Kind::Www } else { Kind::Proxy };
-            me.challenge(ctx, r, kind, *f)
-        });
-        reg.export(
-            "auth",
-            "consume_credentials",
-            |a: &[Arg]| want_args(a, 0),
-            |ctx: &mut Ctx, _: &()| match ctx.ext::<AuthState>().and_then(|s| s.used) {
-                Some((off, len)) => {
-                    ctx.lumps.delete(off, len);
-                    1
-                }
-                None => -1,
-            },
-        );
-        Ok(())
-    }
-}
-
 /// `auth_db`: credentials from a database table for the auth functions.
 pub struct AuthDb {
     cfg: Mutex<DbCreds>,
-}
-
-impl Default for AuthDb {
-    fn default() -> Self {
-        Self {
-            cfg: Mutex::new(DbCreds {
-                url: String::new(),
-                user_col: "username".into(),
-                domain_col: "domain".into(),
-                password_col: "password".into(),
-                ha1_col: "ha1".into(),
-                calculate_ha1: false,
-                use_domain: false,
-                load: vec![],
-            }),
-        }
-    }
-}
-
-impl Module for AuthDb {
-    fn params(&self) -> Option<Vec<ParamSpec>> {
-        Some(vec![
-            p("db_url", Ty::Str, "", "Credentials database"),
-            p("user_column", Ty::Str, "username", "Column with the user name"),
-            p("domain_column", Ty::Str, "domain", "Column with the domain"),
-            p("password_column", Ty::Str, "password", "Column with the plain password (read with calculate_ha1)"),
-            p("password_column_2", Ty::Str, "ha1", "Column with the HA1 (read without calculate_ha1): MD5, or SHA-256 when 64 hex digits"),
-            p("calculate_ha1", Ty::Bool, "false", "The column holds plain passwords"),
-            p("use_domain", Ty::Bool, "false", "Match the domain too"),
-            p("load_credentials", Ty::Str, "", "Extra columns to load into AVPs, ';'-separated"),
-        ])
-    }
-
-    fn name(&self) -> &'static str {
-        "auth_db"
-    }
-
-    fn set_param(&self, name: &str, v: &Arg) -> Result<(), String> {
-        let mut c = lock(&self.cfg);
-        match name {
-            "db_url" => c.url = v.str()?.into(),
-            "user_column" => c.user_col = v.str()?.into(),
-            "domain_column" => c.domain_col = v.str()?.into(),
-            "password_column" => c.password_col = v.str()?.into(),
-            "password_column_2" => c.ha1_col = v.str()?.into(),
-            "calculate_ha1" => c.calculate_ha1 = v.int()? != 0,
-            "use_domain" => c.use_domain = v.int()? != 0,
-            "load_credentials" => c.load = v.str()?.split(';').map(str::trim).filter(|s| !s.is_empty()).map(String::from).collect(),
-            "version_table" | "force_default_realm" => {}
-            _ => return Err(format!("auth_db: unknown parameter {name:?}")),
-        }
-        Ok(())
-    }
-
-    fn register(self: Arc<Self>, reg: &mut Registry) -> Result<(), String> {
-        let auth = reg.api::<Auth>().ok_or("auth_db needs auth: put loadmodule \"auth\" before \"auth_db\"")?;
-        let c = lock(&self.cfg).clone();
-        if c.url.is_empty() {
-            return Err("auth_db: modparam(\"auth_db\", \"db_url\", …) is required".into());
-        }
-        sip_db::connect(&c.url)?;
-        auth.db.set(c).map_err(|_| "auth_db loaded twice".to_string())
-    }
 }
 
 // --------------------------------------------------------- auth_ephemeral --
@@ -1305,686 +757,5 @@ pub struct AuthEphemeral {
     auth: OnceLock<Arc<Auth>>,
 }
 
-impl Default for AuthEphemeral {
-    fn default() -> Self {
-        Self { secrets: Mutex::new(Vec::new()), ts_first: std::sync::atomic::AtomicBool::new(true), alg: AtomicU32::new(0), auth: OnceLock::new() }
-    }
-}
-
-fn base64(data: &[u8]) -> String {
-    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut o = String::new();
-    for c in data.chunks(3) {
-        let [b0, b1, b2] = [0, 1, 2].map(|i| c.get(i).map_or(0, |&x| u32::from(x)));
-        let n = b0 << 16 | b1 << 8 | b2;
-        // The first c.len() + 1 sextets carry data, the rest is padding.
-        for (i, shift) in [18, 12, 6, 0].into_iter().enumerate() {
-            match T.get((n >> shift & 63) as usize) {
-                Some(&x) if i <= c.len() => o.push(char::from(x)),
-                _ => o.push('='),
-            }
-        }
-    }
-    o
-}
-
-impl AuthEphemeral {
-    fn password(&self, secret: &str, username: &str) -> String {
-        let alg = match self.alg.load(Ordering::Relaxed) {
-            1 => hmac::HMAC_SHA256,
-            2 => hmac::HMAC_SHA384,
-            3 => hmac::HMAC_SHA512,
-            _ => hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY,
-        };
-        base64(hmac::sign(&hmac::Key::new(alg, secret.as_bytes()), username.as_bytes()).as_ref())
-    }
-
-    /// The username hasn't expired yet.
-    fn valid(&self, username: &str) -> bool {
-        let ts = if self.ts_first.load(Ordering::Relaxed) { username.split(':').next() } else { username.rsplit(':').next() };
-        ts.and_then(|t| t.parse::<u64>().ok()).is_some_and(|t| t >= unix_ms() / 1000)
-    }
-
-    fn check(&self, ctx: &mut Ctx<'_, '_>, realm: &Realm, kind: Kind) -> i32 {
-        let Some(auth) = self.auth.get() else { return ERROR };
-        let secrets = lock(&self.secrets).clone();
-        let mut last = INVALID_PASSWORD;
-        for secret in &secrets {
-            let r = auth.authorize_with(ctx, realm, kind, &|_, user, _| {
-                if !self.valid(user) {
-                    return Err(()); // Kamailio: AUTH_ERROR for an expired username
-                }
-                Ok(Some((Secret::Password(self.password(secret, user)), vec![])))
-            });
-            if r != INVALID_PASSWORD {
-                return r;
-            }
-            last = r;
-        }
-        last
-    }
-}
-
-impl Module for AuthEphemeral {
-    fn params(&self) -> Option<Vec<ParamSpec>> {
-        Some(vec![
-            p("secret", Ty::List(&Ty::Str), "", "Shared secrets for the ephemeral passwords; any one may match (one per entry)"),
-            p(
-                "username_format",
-                Ty::Enum(&[("username-timestamp", "0"), ("timestamp-username", "1")]),
-                "timestamp-username",
-                "Where the expiry timestamp is in the username",
-            ),
-            p("sha_algorithm", Ty::Enum(&[("sha1", "0"), ("sha256", "1"), ("sha384", "2"), ("sha512", "3")]), "sha1", "HMAC algorithm for the passwords"),
-        ])
-    }
-
-    fn name(&self) -> &'static str {
-        "auth_ephemeral"
-    }
-
-    fn functions(&self) -> Option<Vec<FnSig>> {
-        use sip_core::sig::{ArgTy::*, Ret, arg, ctx, sig};
-        const REALM: &[Param] = &[arg("realm", Str).eg("\"example.com\"")];
-        const USER_PASS: &[Param] = &[arg("user", Str).eg("\"1700000000:alice\""), arg("password", Str)];
-        Some(vec![
-            sig("autheph_check", "check", REALM, Ret::Bool, "Valid ephemeral (time-limited) credentials, WWW for REGISTER, else Proxy").allowed(ctx::REQUEST),
-            sig("autheph_www", "check_www", REALM, Ret::Bool, "Valid ephemeral credentials in Authorization").allowed(ctx::REQUEST),
-            sig("autheph_proxy", "check_proxy", REALM, Ret::Bool, "Valid ephemeral credentials in Proxy-Authorization").allowed(ctx::REQUEST),
-            sig("autheph_authenticate", "authenticate", USER_PASS, Ret::Bool, "This ephemeral user name and password are valid and not expired")
-                .allowed(ctx::ANY),
-        ])
-    }
-
-    fn set_param(&self, name: &str, v: &Arg) -> Result<(), String> {
-        match name {
-            "secret" => lock(&self.secrets).push(v.str()?.to_string()),
-            "username_format" => self.ts_first.store(v.int()? != 0, Ordering::Relaxed),
-            "sha_algorithm" => self.alg.store(u32::try_from(v.int()?.clamp(0, 3)).unwrap_or(0), Ordering::Relaxed),
-            "username_delimiter" if v.str()? == ":" => {}
-            _ => return Err(format!("auth_ephemeral: unknown parameter {name:?}")),
-        }
-        Ok(())
-    }
-
-    fn register(self: Arc<Self>, reg: &mut Registry) -> Result<(), String> {
-        let auth = reg.api::<Auth>().ok_or("auth_ephemeral needs auth: put loadmodule \"auth\" before \"auth_ephemeral\"")?;
-        let _ = self.auth.set(auth);
-        if lock(&self.secrets).is_empty() {
-            return Err("auth_ephemeral: modparam(\"auth_ephemeral\", \"secret\", …) is required".into());
-        }
-        let one = |a: &[Arg]| {
-            let [realm] = fixed_args(a)?;
-            realm_spec(realm)
-        };
-        let me = self.clone();
-        reg.export("auth_ephemeral", "autheph_check", one, move |ctx: &mut Ctx, r: &Realm| {
-            let kind = if ctx.msg.method() == Some(Method::Register) { Kind::Www } else { Kind::Proxy };
-            me.check(ctx, r, kind)
-        });
-        let me = self.clone();
-        reg.export("auth_ephemeral", "autheph_www", one, move |ctx: &mut Ctx, r: &Realm| me.check(ctx, r, Kind::Www));
-        let me = self.clone();
-        reg.export("auth_ephemeral", "autheph_proxy", one, move |ctx: &mut Ctx, r: &Realm| me.check(ctx, r, Kind::Proxy));
-        let me = self.clone();
-        reg.export(
-            "auth_ephemeral",
-            "autheph_authenticate",
-            |a: &[Arg]| {
-                let [user, passwd] = fixed_args(a)?;
-                Ok((user.dyn_str()?, passwd.dyn_str()?))
-            },
-            move |ctx: &mut Ctx, (u, p): &(DynStr, DynStr)| {
-                let (u, p) = (u.eval(ctx).into_owned(), p.eval(ctx).into_owned());
-                if !me.valid(&u) {
-                    return ERROR;
-                }
-                let ok = lock(&me.secrets).iter().any(|s| ct_eq(me.password(s, &u).as_bytes(), p.as_bytes()));
-                if ok { OK } else { INVALID_PASSWORD }
-            },
-        );
-        Ok(())
-    }
-}
-
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn auth() -> Auth {
-        let a = Auth::default();
-        let _ = a.key.set(hmac::Key::new(hmac::HMAC_SHA256, b"k"));
-        a
-    }
-
-    #[test]
-    fn rfc2617_vector() {
-        // RFC 2617 §3.5 example (HTTP, qop=auth).
-        let ha1 = Alg::Md5.h(&[b"Mufasa", b"testrealm@host.com", b"Circle Of Life"]);
-        let ha2 = Alg::Md5.h(&[b"GET", b"/dir/index.html"]);
-        let r = Alg::Md5.h(&[ha1.as_bytes(), b"dcd98b7102dd2f0e8b11d0f600bfb0c093", b"00000001", b"0a4f113b", b"auth", ha2.as_bytes()]);
-        assert_eq!(r, "6629fae49393a05397450978507c4ef1");
-    }
-
-    #[test]
-    fn rfc7616_vectors() {
-        // RFC 7616 §3.9.1 (MD5 and SHA-256, qop=auth).
-        let nonce = b"7ypf/xlj9XXwfDPEoM4URrv/xwf94BcCAzFZH4GiTo0v";
-        let cnonce = b"f2/wE4q74E6zIJEtWaHKaf5wv/H5QzzpXusqGemxURZJ";
-        let resp = |alg: DigestAlg| {
-            let base = alg.hash.h(&[b"Mufasa", b"http-auth@example.org", b"Circle of Life"]);
-            let ha1 = alg.ha1(base, nonce, cnonce);
-            let ha2 = alg.hash.h(&[b"GET", b"/dir/index.html"]);
-            alg.hash.h(&[ha1.as_bytes(), nonce, b"00000001", cnonce, b"auth", ha2.as_bytes()])
-        };
-        let alg = |s: &str| DigestAlg::parse(s.as_bytes()).unwrap();
-        assert_eq!(resp(alg("MD5")), "8ca523f5e9506fed4657c9700eebdbec");
-        assert_eq!(resp(alg("SHA-256")), "753927fa0e85d155564e2e272a28d1802ca10daf4496794697cf8db5856cb6c1");
-        // -sess: HA1 = H(H(user:realm:password):nonce:cnonce), same inputs
-        // (values from Python's hashlib).
-        let md5s = alg("md5-SESS");
-        assert_eq!(md5s, DigestAlg { hash: Alg::Md5, sess: true });
-        assert_eq!(md5s.ha1(Alg::Md5.h(&[b"Mufasa", b"http-auth@example.org", b"Circle of Life"]), nonce, cnonce), "2b3d906f52651c3136e1502b3d6f38ee");
-        assert_eq!(resp(md5s), "e783283f46242139c486a698fec7211d");
-        assert_eq!(resp(alg("SHA-256-sess")), "2fd51b3a77ad75bad6afad6003e818d767133c46d9e2749e7f5232ae1ea3efd7");
-        assert_eq!(alg("SHA-256-sess").name(), "SHA-256-sess");
-        assert!(DigestAlg::parse(b"SHA-512-256").is_some() && DigestAlg::parse(b"SHA-1").is_none() && DigestAlg::parse(b"-sess").is_none());
-    }
-
-    #[test]
-    fn auth_algorithm() {
-        let a = auth();
-        assert_eq!(a.set_algorithm("SHA-512-256"), OK);
-        let h = a.challenge_hdrs(b"ex.com", "WWW-Authenticate", 0, false);
-        assert!(h.ends_with(", algorithm=SHA-512-256\r\n") && h.matches("WWW-Authenticate").count() == 1, "{h}");
-        assert_eq!(a.set_algorithm("sha-256"), ERROR, "names are case-sensitive, as in Kamailio");
-        assert_eq!(a.set_algorithm(""), OK);
-        assert!(a.challenge_hdrs(b"ex.com", "X", 0, false).ends_with(", algorithm=MD5\r\n"));
-        // SHA-512 / SHA-512-256 digests (values from Python's hashlib).
-        assert_eq!(Alg::Sha512.h(&[b"a", b"b"]).len(), 128);
-        assert_eq!(Alg::Sha512_256.h(&[b"abc"]), "53048e2681941ef99b2e29b76b4c7dabe4c2d0c634fc6d46e0e2f13107e7af23");
-        assert_eq!(Alg::of_ha1(&"0".repeat(128)), Alg::Sha512);
-    }
-
-    #[test]
-    fn qop_param() {
-        assert_eq!(parse_qop(""), Ok(0));
-        assert_eq!(parse_qop("auth"), Ok(1));
-        assert_eq!(parse_qop("auth-int, auth"), Ok(3));
-        assert!(parse_qop("bogus").is_err());
-    }
-
-    #[test]
-    fn challenge_flags() {
-        let a = auth();
-        let h = a.challenge_hdrs(b"ex.com", "WWW-Authenticate", 0, false);
-        assert!(h.starts_with("WWW-Authenticate: Digest realm=\"ex.com\", nonce=\"") && h.ends_with(", algorithm=MD5\r\n") && !h.contains("qop"), "{h}");
-        // The qop parameter doesn't change challenges (Kamailio: flags only).
-        a.qop.store(1, Ordering::Relaxed);
-        assert!(!a.challenge_hdrs(b"ex.com", "WWW-Authenticate", 0, false).contains("qop"));
-        let h = a.challenge_hdrs(b"ex.com", "WWW-Authenticate", 1 | 16 | 32, false);
-        assert!(h.contains("qop=\"auth\"") && h.contains("stale=true") && !h.contains("algorithm"), "{h}");
-        assert!(a.challenge_hdrs(b"ex.com", "X", 2, false).contains("qop=\"auth-int\""));
-        assert!(a.challenge_hdrs(b"ex.com", "X", 3, false).contains("qop=\"auth-int\","));
-    }
-
-    #[test]
-    fn nonce_lifecycle() {
-        let a = auth();
-        let n = a.new_nonce(b"r");
-        let NonceCheck::Valid(i) = a.check_nonce(n.as_bytes(), b"r") else { panic!() };
-        assert!(matches!(a.check_nonce(n.as_bytes(), b"other"), NonceCheck::Invalid), "bound to realm");
-        let mut forged = n.clone().into_bytes();
-        forged[50] = if forged[50] == b'0' { b'1' } else { b'0' }; // inside the MAC
-        assert!(matches!(a.check_nonce(&forged, b"r"), NonceCheck::Invalid));
-        assert!(a.accept_nc(i, 1) && a.accept_nc(i, 2));
-        assert!(!a.accept_nc(i, 2) && !a.accept_nc(i, 1), "replay rejected");
-        a.nonce_expire.store(0, Ordering::Relaxed);
-        let n = a.new_nonce(b"r");
-        std::thread::sleep(std::time::Duration::from_millis(1100));
-        assert!(matches!(a.check_nonce(n.as_bytes(), b"r"), NonceCheck::Expired));
-    }
-
-    #[test]
-    fn huge_nonce_expire_does_not_wrap() {
-        let a = auth();
-        a.set_param("nonce_expire", &Arg::Int(i64::MAX)).unwrap();
-        let n = a.new_nonce(b"r");
-        assert!(matches!(a.check_nonce(n.as_bytes(), b"r"), NonceCheck::Valid(_)));
-    }
-
-    #[test]
-    fn credentials_parsing() {
-        let c = parse_creds(
-            br#"Digest username="bob", realm="ex.com",nonce="abc", uri="sip:ex.com", response="f00", algorithm=SHA-256, qop=auth, nc=00000001, cnonce="x,y""#,
-        )
-        .unwrap();
-        assert_eq!((c.username, c.realm, c.uri), (&b"bob"[..], &b"ex.com"[..], &b"sip:ex.com"[..]));
-        assert_eq!((c.algorithm, c.nc, c.cnonce), (Some(&b"SHA-256"[..]), Some(&b"00000001"[..]), Some(&b"x,y"[..])));
-        assert!(parse_creds(b"Basic Zm9v").is_none());
-        assert!(parse_creds(b"Dig").is_none());
-        assert!(parse_creds(br#"Digest username="bob", nonce="abc", response="f00", stray"#).is_none());
-        assert_eq!(DigestAlg::parse(b"md5-SESS"), Some(DigestAlg { hash: Alg::Md5, sess: true }));
-        assert_eq!(DigestAlg::parse(b"MD5"), Some(DigestAlg::MD5));
-        assert_eq!(header_value(b"X: y\r\nAuthorization: Digest a=b\r\n", 6, 25), b" Digest a=b");
-        assert_eq!(header_value(b"short", 3, usize::MAX), b"");
-    }
-
-    #[test]
-    fn ephemeral_base64() {
-        assert_eq!(base64(b"hello world!?"), "aGVsbG8gd29ybGQhPw==");
-        assert_eq!(base64(b"ab"), "YWI=");
-        assert_eq!(base64(b"abc"), "YWJj");
-    }
-    struct NoNet;
-
-    impl sip_core::Outbound for NoNet {
-        fn send(&self, _: &sip_core::Dest, _: &[u8]) -> std::io::Result<()> {
-            Ok(())
-        }
-        fn advertise(&self, _: sip_core::Proto) -> Option<std::net::SocketAddr> {
-            None
-        }
-    }
-
-    /// Runs `f` on a context for the request (`\n` → CRLF, Content-Length added).
-    fn with_req<R>(method: &str, ruri: &str, hdrs: &str, body: &str, f: impl FnOnce(&mut Ctx<'_, '_>) -> R) -> R {
-        let raw = format!(
-            "{method} {ruri} SIP/2.0\nVia: SIP/2.0/UDP 192.0.2.1;branch=z9hG4bKa\nFrom: <sip:alice@ex.com>;tag=1\nTo: <sip:alice@ex.com>\n\
-             Call-ID: c1\nCSeq: 1 {method}\n{hdrs}Content-Length: {}\n\n",
-            body.len()
-        )
-        .replace('\n', "\r\n")
-            + body;
-        let arena = bumpalo::Bump::new();
-        let mut m = sip_parser::Msg::parse(raw.as_bytes(), &arena).unwrap();
-        let (mut lumps, mut out) = (sip_core::Lumps::default(), Vec::new());
-        let dest = sip_core::Dest::new(sip_core::Proto::Udp, std::net::SocketAddr::from(([127, 0, 0, 1], 5060)));
-        let mut ctx = Ctx::new(&mut m, &mut lumps, &mut out, &NoNet, None, dest, 0);
-        f(&mut ctx)
-    }
-
-    fn lit(s: &str) -> Realm {
-        DynStr::Static(s.into())
-    }
-
-    /// An Auth with users alice (password "secret") and bob (MD5 HA1 of "pw").
-    fn auth_with_users() -> Auth {
-        let a = auth();
-        let mut users = HashMap::new();
-        users.insert("alice".to_string(), Secret::Password("secret".into()));
-        users.insert("bob".to_string(), Secret::Ha1(Alg::Md5, Alg::Md5.h(&[b"bob", b"ex.com", b"pw"])));
-        *write(&a.users) = Some(Arc::new(users));
-        a
-    }
-
-    /// The digest credentials a client would send.
-    struct Client<'a> {
-        user: &'a str,
-        realm: &'a str,
-        password: &'a str,
-        method: &'a str,
-        uri: &'a str,
-        alg: DigestAlg,
-        /// (qop, nc, cnonce)
-        qop: Option<(&'a str, &'a str, &'a str)>,
-        body: &'a str,
-        alg_param: bool,
-    }
-
-    impl Client<'_> {
-        fn header(&self, name: &str, nonce: &str) -> String {
-            let h = self.alg.hash;
-            let base = h.h(&[self.user.as_bytes(), self.realm.as_bytes(), self.password.as_bytes()]);
-            let cnonce = self.qop.map_or("", |q| q.2);
-            let ha1 = self.alg.ha1(base, nonce.as_bytes(), cnonce.as_bytes());
-            let ha2 = match self.qop {
-                Some(("auth-int", ..)) => h.h(&[self.method.as_bytes(), self.uri.as_bytes(), h.h(&[self.body.as_bytes()]).as_bytes()]),
-                _ => h.h(&[self.method.as_bytes(), self.uri.as_bytes()]),
-            };
-            let (resp, extra) = match self.qop {
-                Some((q, nc, cn)) => (
-                    h.h(&[ha1.as_bytes(), nonce.as_bytes(), nc.as_bytes(), cn.as_bytes(), q.as_bytes(), ha2.as_bytes()]),
-                    format!(", qop={q}, nc={nc}, cnonce=\"{cn}\""),
-                ),
-                None => (h.h(&[ha1.as_bytes(), nonce.as_bytes(), ha2.as_bytes()]), String::new()),
-            };
-            let alg = if self.alg_param { format!(", algorithm={}", self.alg.name()) } else { String::new() };
-            format!(
-                "{name}: Digest username=\"{}\", realm=\"{}\", nonce=\"{nonce}\", uri=\"{}\", response=\"{resp}\"{alg}{extra}\n",
-                self.user, self.realm, self.uri
-            )
-        }
-    }
-
-    fn alice() -> Client<'static> {
-        Client {
-            user: "alice",
-            realm: "ex.com",
-            password: "secret",
-            method: "REGISTER",
-            uri: "sip:ex.com",
-            alg: DigestAlg::MD5,
-            qop: None,
-            body: "",
-            alg_param: false,
-        }
-    }
-
-    /// www_authorize("ex.com") on a REGISTER carrying `hdr`.
-    fn www(a: &Auth, hdr: &str, body: &str) -> i32 {
-        with_req("REGISTER", "sip:ex.com", hdr, body, |ctx| a.authorize(ctx, &lit("ex.com"), "", Kind::Www))
-    }
-
-    #[test]
-    fn authorize_return_codes() {
-        let a = auth_with_users();
-        let n = a.new_nonce(b"ex.com");
-        let ok = alice().header("Authorization", &n);
-        assert_eq!(www(&a, &ok, ""), OK);
-        // One hex digit of the MAC changed.
-        let mut forged = n.clone().into_bytes();
-        forged[40] = if forged[40] == b'0' { b'1' } else { b'0' };
-        let forged = String::from_utf8(forged).unwrap();
-        // (what, header, expected)
-        let cases = [
-            ("wrong password", Client { password: "nope", ..alice() }.header("Authorization", &n), INVALID_PASSWORD),
-            ("unknown user", Client { user: "carol", ..alice() }.header("Authorization", &n), USER_UNKNOWN),
-            ("no credentials", String::new(), NO_CREDENTIALS),
-            ("credentials for another realm", Client { realm: "other.com", ..alice() }.header("Authorization", &n), NO_CREDENTIALS),
-            ("Proxy-Authorization for www_authorize", alice().header("Proxy-Authorization", &n), NO_CREDENTIALS),
-            ("uri is not the R-URI", Client { uri: "sip:other.com", ..alice() }.header("Authorization", &n), ERROR),
-            ("forged nonce", alice().header("Authorization", &forged), ERROR),
-            ("nonce for another realm", alice().header("Authorization", &a.new_nonce(b"other.com")), ERROR),
-            (
-                "algorithm not offered",
-                Client { alg: DigestAlg { hash: Alg::Sha256, sess: false }, alg_param: true, ..alice() }.header("Authorization", &n),
-                ERROR,
-            ),
-            ("unknown qop", Client { qop: Some(("bogus", "00000001", "c")), ..alice() }.header("Authorization", &n), ERROR),
-            ("qop without nc", alice().header("Authorization", &n).replace("\"\n", "\", qop=auth, cnonce=\"c\"\n"), ERROR),
-            ("-sess without cnonce", Client { alg: DigestAlg { hash: Alg::Md5, sess: true }, alg_param: true, ..alice() }.header("Authorization", &n), ERROR),
-        ];
-        for (what, hdr, want) in cases {
-            assert_eq!(www(&a, &hdr, ""), want, "{what}: {hdr}");
-        }
-        // The stored HA1 (bob) works; a response in upper case hex too.
-        assert_eq!(www(&a, &Client { user: "bob", password: "pw", ..alice() }.header("Authorization", &n), ""), OK);
-        let upper = {
-            let h = alice().header("Authorization", &n);
-            let (pre, rest) = h.split_once("response=\"").unwrap();
-            let (resp, post) = rest.split_once('"').unwrap();
-            format!("{pre}response=\"{}\"{post}", resp.to_ascii_uppercase())
-        };
-        assert_eq!(www(&a, &upper, ""), OK);
-    }
-
-    #[test]
-    fn several_credentials_pick_the_realm() {
-        let a = auth_with_users();
-        let n = a.new_nonce(b"ex.com");
-        let hdrs = Client { realm: "other.com", password: "x", ..alice() }.header("Authorization", &n) + &alice().header("Authorization", &n);
-        assert_eq!(www(&a, &hdrs, ""), OK);
-    }
-
-    #[test]
-    fn expired_nonce_is_stale_and_challenged_stale() {
-        let a = auth_with_users();
-        // An expired nonce with a valid MAC (expiry 1 ms after the epoch).
-        let mut raw = Vec::new();
-        raw.extend_from_slice(&1u64.to_be_bytes());
-        raw.extend_from_slice(&7u32.to_be_bytes());
-        raw.extend_from_slice(&a.nonce_mac(1, 7, b"ex.com"));
-        let n = hex(&raw);
-        let hdr = alice().header("Authorization", &n);
-        with_req("REGISTER", "sip:ex.com", &hdr, "", |ctx| {
-            assert_eq!(a.authorize(ctx, &lit("ex.com"), "", Kind::Www), STALE_NONCE);
-            assert!(ctx.ext::<AuthState>().is_some_and(|s| s.stale));
-        });
-    }
-
-    #[test]
-    fn nonce_count_must_grow_with_qop() {
-        let a = auth_with_users();
-        let n = a.new_nonce(b"ex.com");
-        let with_nc = |nc| Client { qop: Some(("auth", nc, "0a4f113b")), ..alice() }.header("Authorization", &n);
-        assert_eq!(www(&a, &with_nc("00000001"), ""), OK);
-        assert_eq!(www(&a, &with_nc("00000001"), ""), STALE_NONCE, "replayed nc");
-        assert_eq!(www(&a, &with_nc("00000003"), ""), OK, "nc may skip");
-        assert_eq!(www(&a, &with_nc("00000002"), ""), STALE_NONCE, "lower nc");
-        assert_eq!(www(&a, &with_nc("0000000a"), ""), OK, "nc is hex");
-        // Checking the same credentials twice in one request is no replay.
-        let hdr = with_nc("0000000b");
-        with_req("REGISTER", "sip:ex.com", &hdr, "", |ctx| {
-            assert_eq!(a.authorize(ctx, &lit("ex.com"), "", Kind::Www), OK);
-            assert_eq!(a.authorize(ctx, &lit("ex.com"), "", Kind::Www), OK);
-        });
-        // Without nonce_count, the same nc is accepted again.
-        a.nonce_count.store(false, Ordering::Relaxed);
-        assert_eq!(www(&a, &with_nc("00000001"), ""), OK);
-        // Without qop the nonce-count isn't tracked.
-        a.nonce_count.store(true, Ordering::Relaxed);
-        let plain = alice().header("Authorization", &n);
-        assert_eq!((www(&a, &plain, ""), www(&a, &plain, "")), (OK, OK));
-    }
-
-    #[test]
-    fn one_time_nonce_is_taken_once() {
-        let a = auth_with_users();
-        a.one_time_nonce.store(true, Ordering::Relaxed);
-        let n = a.new_nonce(b"ex.com");
-        let hdr = alice().header("Authorization", &n);
-        assert_eq!(www(&a, &hdr, ""), OK);
-        assert_eq!(www(&a, &hdr, ""), NONCE_REUSED);
-    }
-
-    #[test]
-    fn nonce_count_slot_reused_by_a_newer_nonce_rejects_the_old_one() {
-        let a = auth();
-        let n = a.new_nonce(b"r");
-        let NonceCheck::Valid(i) = a.check_nonce(n.as_bytes(), b"r") else { panic!("{n}") };
-        // The index NC_POOL later lands in the same slot.
-        a.next_index.store(i.wrapping_add(u32::try_from(NC_POOL).unwrap()), Ordering::Relaxed);
-        let _newer = a.new_nonce(b"r");
-        assert!(!a.accept_nc(i, 1), "evicted");
-        assert!(a.accept_nc(i.wrapping_add(u32::try_from(NC_POOL).unwrap()), 1));
-        assert!(!a.accept_nc(i.wrapping_add(1), 1), "a slot never handed out");
-    }
-
-    #[test]
-    fn auth_int_sess_and_sha256() {
-        let a = auth_with_users();
-        *lock(&a.algorithms) = vec![DigestAlg { hash: Alg::Sha256, sess: false }, DigestAlg::MD5];
-        let n = a.new_nonce(b"ex.com");
-        let body = "v=0\r\no=- 1 1 IN IP4 192.0.2.1\r\n";
-        let int = Client { qop: Some(("auth-int", "00000001", "cn")), body, ..alice() };
-        assert_eq!(www(&a, &int.header("Authorization", &n), body), OK);
-        // The body is part of HA2.
-        let other = Client { qop: Some(("auth-int", "00000002", "cn")), body, ..alice() };
-        assert_eq!(www(&a, &other.header("Authorization", &n), "v=1\r\n"), INVALID_PASSWORD);
-        let sha = Client { alg: DigestAlg { hash: Alg::Sha256, sess: false }, alg_param: true, ..alice() };
-        assert_eq!(www(&a, &sha.header("Authorization", &n), ""), OK);
-        let sha_sess = Client { alg: DigestAlg { hash: Alg::Sha256, sess: true }, alg_param: true, qop: Some(("auth", "00000003", "cn")), ..alice() };
-        assert_eq!(www(&a, &sha_sess.header("Authorization", &n), ""), OK);
-        let md5_sess = Client { alg: DigestAlg { hash: Alg::Md5, sess: true }, alg_param: true, qop: Some(("auth", "00000004", "cn")), ..alice() };
-        assert_eq!(www(&a, &md5_sess.header("Authorization", &n), ""), OK);
-        // Without algorithm=: MD5 when offered.
-        assert_eq!(www(&a, &alice().header("Authorization", &n), ""), OK);
-        // bob's HA1 is MD5: not usable for a SHA-256 response.
-        let bob = Client { user: "bob", password: "pw", alg: DigestAlg { hash: Alg::Sha256, sess: false }, alg_param: true, ..alice() };
-        assert_eq!(www(&a, &bob.header("Authorization", &n), ""), INVALID_PASSWORD);
-        // SHA-256 only: credentials without algorithm= are SHA-256.
-        *lock(&a.algorithms) = vec![DigestAlg { hash: Alg::Sha256, sess: false }];
-        assert_eq!(www(&a, &Client { alg: DigestAlg { hash: Alg::Sha256, sess: false }, ..alice() }.header("Authorization", &n), ""), OK);
-        assert_eq!(www(&a, &alice().header("Authorization", &n), ""), INVALID_PASSWORD);
-    }
-
-    #[test]
-    fn authentication_info_carries_rspauth() {
-        let a = auth_with_users();
-        a.add_authinfo_hdr.store(true, Ordering::Relaxed);
-        let n = a.new_nonce(b"ex.com");
-        let c = Client { qop: Some(("auth", "00000001", "0a4f113b")), ..alice() };
-        let hdr = c.header("Authorization", &n);
-        let extra = with_req("REGISTER", "sip:ex.com", &hdr, "", |ctx| {
-            assert_eq!(a.authorize(ctx, &lit("ex.com"), "", Kind::Www), OK);
-            String::from_utf8(ctx.ext::<ReplyExtra>().unwrap().headers.clone()).unwrap()
-        });
-        let ha1 = Alg::Md5.h(&[b"alice", b"ex.com", b"secret"]);
-        let ha2 = Alg::Md5.h(&[b"", b"sip:ex.com"]);
-        let rspauth = Alg::Md5.h(&[ha1.as_bytes(), n.as_bytes(), b"00000001", b"0a4f113b", b"auth", ha2.as_bytes()]);
-        assert_eq!(extra, format!("Authentication-Info: qop=auth, rspauth=\"{rspauth}\", cnonce=\"0a4f113b\", nc=00000001\r\n"));
-    }
-
-    #[test]
-    fn realm_from_to_or_from_and_realm_prefix() {
-        let a = auth();
-        let realm = |method: &str, kind: Kind| {
-            with_req(method, "sip:ex.com", "", "", |ctx| {
-                let _ = ctx.msg.parse_headers(HdrFlags::EOH);
-                a.realm(&lit(""), ctx, kind)
-            })
-        };
-        assert_eq!(realm("REGISTER", Kind::Www), b"ex.com");
-        assert_eq!(realm("INVITE", Kind::Proxy), b"ex.com");
-        *lock(&a.realm_prefix) = "e".into();
-        assert_eq!(realm("REGISTER", Kind::Www), b"x.com");
-        assert_eq!(with_req("INVITE", "sip:x", "", "", |ctx| a.realm(&lit("ex.org"), ctx, Kind::Proxy)), b"x.org");
-        assert_eq!(with_req("INVITE", "sip:x", "", "", |ctx| a.realm(&lit("Ab.org"), ctx, Kind::Proxy)), b"Ab.org", "a literal keeps its case");
-    }
-
-    #[test]
-    fn has_credentials_looks_at_both_headers() {
-        let a = auth();
-        let hdr = |name: &str, realm: &str| format!("{name}: Digest username=\"u\", realm=\"{realm}\", nonce=\"n\", uri=\"sip:x\", response=\"r\"\n");
-        let cases = [
-            (hdr("Authorization", "ex.com"), 1),
-            (hdr("Proxy-Authorization", "ex.com"), 1),
-            (hdr("Authorization", "other.com"), -1),
-            (hdr("Authorization", "other.com") + &hdr("Proxy-Authorization", "ex.com"), 1),
-            ("Authorization: Basic Zm9v\n".to_string(), -1),
-            (String::new(), -1),
-        ];
-        for (h, want) in cases {
-            assert_eq!(with_req("INVITE", "sip:x", &h, "", |ctx| a.has_credentials(ctx, &lit("ex.com"))), want, "{h}");
-        }
-    }
-
-    #[test]
-    fn the_checked_credentials_header_is_the_whole_line() {
-        let a = auth_with_users();
-        let n = a.new_nonce(b"ex.com");
-        let hdr = format!("X-Before: 1\n{}X-After: 2\n", alice().header("Proxy-Authorization", &n));
-        let out = with_req("INVITE", "sip:ex.com", &hdr, "", |ctx| {
-            assert_eq!(a.authorize(ctx, &lit("ex.com"), "", Kind::Proxy), INVALID_PASSWORD, "HA2 uses INVITE");
-            let (off, len) = ctx.ext::<AuthState>().unwrap().used.unwrap();
-            // What consume_credentials() removes.
-            ctx.lumps.delete(off, len);
-            let mut out = Vec::new();
-            ctx.lumps.apply(ctx.msg.buf, &mut out);
-            String::from_utf8(out).unwrap()
-        });
-        assert!(out.contains("X-Before: 1\r\nX-After: 2\r\n") && !out.contains("Proxy-Authorization"), "{out}");
-    }
-
-    #[test]
-    fn check_identity_compares_the_to_or_from_user() {
-        let a = auth_with_users();
-        let n = a.new_nonce(b"ex.com");
-        assert_eq!(
-            with_req("REGISTER", "sip:ex.com", &alice().header("Authorization", &n), "", |ctx| a.check_identity(ctx, &lit("ex.com"), "", Kind::Www, true)),
-            OK
-        );
-        let bob = Client { user: "bob", password: "pw", ..alice() };
-        assert_eq!(
-            with_req("REGISTER", "sip:ex.com", &bob.header("Authorization", &n), "", |ctx| a.check_identity(ctx, &lit("ex.com"), "", Kind::Www, true)),
-            USER_MISMATCH
-        );
-        assert_eq!(
-            with_req("REGISTER", "sip:ex.com", &bob.header("Authorization", &n), "", |ctx| a.check_identity(ctx, &lit("ex.com"), "", Kind::Www, false)),
-            OK
-        );
-    }
-
-    #[test]
-    fn credentials_with_spacing_and_unquoted_values() {
-        let c = parse_creds(b"  digest   username=bob ,realm = \"r\" , nonce=n,uri=\"sip:x\",response=abc  ").unwrap();
-        assert_eq!((c.username, c.realm, c.nonce, c.response), (&b"bob"[..], &b"r"[..], &b"n"[..], &b"abc"[..]));
-        // Escaped quotes stay as sent (Kamailio hashes the raw value).
-        let c = parse_creds(br#"Digest username="a\"b", nonce="n", response="r""#).unwrap();
-        assert_eq!(c.username, br#"a\"b"#);
-        // username, nonce and response are required.
-        for missing in ["username", "nonce", "response"] {
-            let all = [("username", "u"), ("nonce", "n"), ("response", "r")];
-            let s = all.iter().filter(|(k, _)| *k != missing).map(|(k, v)| format!("{k}=\"{v}\"")).collect::<Vec<_>>().join(", ");
-            assert!(parse_creds(format!("Digest {s}").as_bytes()).is_none(), "without {missing}");
-        }
-    }
-
-    #[test]
-    fn users_file_lines() {
-        let path = std::env::temp_dir().join(format!("mod-auth-users-{}.txt", std::process::id()));
-        let ha1 = "0123456789ABCDEF0123456789abcdef";
-        std::fs::write(&path, format!("# comment\n\nalice secret\nbob md5:{ha1}\ncarol sha256:{}\n", "a".repeat(64))).unwrap();
-        let u = Auth::load_users(path.to_str().unwrap()).unwrap();
-        assert!(matches!(u.get("alice"), Some(Secret::Password(p)) if p == "secret"));
-        assert!(matches!(u.get("bob"), Some(Secret::Ha1(Alg::Md5, h)) if *h == ha1.to_ascii_lowercase()));
-        assert!(matches!(u.get("carol"), Some(Secret::Ha1(Alg::Sha256, _))));
-        for bad in ["alice", "alice a b", "bob md5:abc", "bob sha256:zz", &format!("bob md5:{}", "g".repeat(32))] {
-            std::fs::write(&path, bad).unwrap();
-            assert!(Auth::load_users(path.to_str().unwrap()).is_err(), "{bad:?}");
-        }
-        // Other prefixes are passwords.
-        std::fs::write(&path, "dave sha1:xyz").unwrap();
-        assert!(matches!(Auth::load_users(path.to_str().unwrap()).unwrap().get("dave"), Some(Secret::Password(p)) if p == "sha1:xyz"));
-        std::fs::remove_file(&path).unwrap();
-    }
-
-    #[test]
-    fn set_param_values() {
-        let a = auth();
-        assert!(a.set_param("algorithm", &Arg::Str("SHA-256, md5-sess".into())).is_ok());
-        assert_eq!(*lock(&a.algorithms), [DigestAlg { hash: Alg::Sha256, sess: false }, DigestAlg { hash: Alg::Md5, sess: true }]);
-        assert!(a.set_param("algorithm", &Arg::Str("SHA-1".into())).is_err());
-        assert!(a.set_param("qop", &Arg::Str("auth,bogus".into())).is_err());
-        a.set_param("nonce_expire", &Arg::Int(-5)).unwrap();
-        assert_eq!(a.nonce_expire.load(Ordering::Relaxed), 1, "at least 1 s");
-        assert!(a.set_param("nope", &Arg::Int(1)).is_err());
-        // Challenges list the algorithms in order.
-        let h = a.challenge_hdrs(b"r", "WWW-Authenticate", 0, true);
-        let lines: Vec<&str> = h.lines().collect();
-        assert_eq!(lines.len(), 2);
-        assert!(lines[0].ends_with("algorithm=SHA-256, stale=true") && lines[1].ends_with("algorithm=MD5-sess, stale=true"), "{h}");
-    }
-
-    #[test]
-    fn hex_helpers() {
-        assert_eq!(unhex(b"00ff7A"), Some(vec![0, 255, 0x7a]));
-        assert_eq!(unhex(b"abc"), None);
-        assert_eq!(unhex(b"zz"), None);
-        assert_eq!(unhex(b"+1"), None, "a sign is not a hex digit");
-        assert!(ct_eq(b"ab", b"ab") && !ct_eq(b"ab", b"ac") && !ct_eq(b"ab", b"abc"));
-        assert_eq!(Alg::of_ha1(&"0".repeat(32)), Alg::Md5);
-        assert_eq!(Alg::of_ha1(&"0".repeat(64)), Alg::Sha256);
-    }
-
-    #[test]
-    fn ephemeral_usernames_and_passwords() {
-        let e = AuthEphemeral::default();
-        // (username, valid with the timestamp first)
-        for (u, want) in [("1:alice", false), ("99999999999:alice", true), ("alice", false), (":alice", false), ("99999999999", true)] {
-            assert_eq!(e.valid(u), want, "{u}");
-        }
-        e.ts_first.store(false, Ordering::Relaxed);
-        for (u, want) in [("alice:99999999999", true), ("alice:1", false), ("99999999999:alice", false)] {
-            assert_eq!(e.valid(u), want, "{u}");
-        }
-        // base64(HMAC-SHA1("secret", "1600000000:alice")), as Python's hmac computes it.
-        assert_eq!(e.password("secret", "1600000000:alice"), "UQpbzqLy8wUgAxlVOh3KKXno2lk=");
-        e.alg.store(1, Ordering::Relaxed);
-        assert_eq!(e.password("secret", "1600000000:alice"), "BqL6QJxyGm5j9spoWvF0N8jdWyaGUqkDxlNUk8NKYBs=");
-        assert_eq!(base64(b""), "");
-        assert_eq!(base64(b"f"), "Zg==");
-        assert_eq!(base64(&[0xff, 0xfe, 0xfd]), "//79");
-    }
-}
+mod tests;

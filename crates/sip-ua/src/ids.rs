@@ -158,15 +158,12 @@ impl Default for SystemEntropy {
 impl Entropy for SystemEntropy {
     fn next_u64(&mut self) -> u64 {
         let mut b = [0u8; 8];
-        match ring::rand::SecureRandom::fill(&self.rng, &mut b) {
-            Ok(()) => u64::from_le_bytes(b),
-            // The OS generator failing is not recoverable for security; keep
-            // ids unique at least.
-            Err(_) => {
-                let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.subsec_nanos());
-                self.fallback = splitmix(self.fallback ^ u64::from(nanos));
-                self.fallback
-            }
+        if let Ok(()) = ring::rand::SecureRandom::fill(&self.rng, &mut b) {
+            u64::from_le_bytes(b)
+        } else {
+            let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.subsec_nanos());
+            self.fallback = splitmix(self.fallback ^ u64::from(nanos));
+            self.fallback
         }
     }
 }

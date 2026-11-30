@@ -68,7 +68,7 @@ pub fn module(name: &str) -> Option<Arc<dyn Module>> {
 }
 
 pub(crate) fn hex(b: &[u8]) -> String {
-    b.iter().map(|x| format!("{x:02x}")).collect()
+    sip_core::hex::lower(b)
 }
 
 pub(crate) fn b64(data: &[u8]) -> String {

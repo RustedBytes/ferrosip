@@ -13,7 +13,7 @@ const A: usize = 0;
 const B: usize = 1;
 
 fn pair(a: Option<&[&str]>, b: Option<&[&str]>) -> Net {
-    let list = |l: Option<&[&str]>| l.map(|v| v.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+    let list = |l: Option<&[&str]>| l.map(|v| v.iter().map(std::string::ToString::to_string).collect::<Vec<_>>());
     let (la, lb) = (list(a), list(b));
     let mut net = Net::new();
     net.add_with("10.0.0.1:5060", 1, move |c| UaConfig { recv_info: la, ..c });

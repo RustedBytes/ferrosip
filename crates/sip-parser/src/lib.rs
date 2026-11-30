@@ -1,6 +1,6 @@
 //! Zero-copy, lazy SIP parser.
 //!
-//! Design points borrowed from Kamailio (src/core/parser/msg_parser.c):
+//! Design points borrowed from Kamailio (`src/core/parser/msg_parser.c)`:
 //! * Every parsed field is a slice into the receive buffer – nothing is copied.
 //! * `parse_headers(flags)` parses only until the requested headers are found.
 //!   A message that is merely relayed never has its body or tail parsed.
@@ -86,10 +86,10 @@ impl Method {
         }
     }
 
-    /// The method named in a CSeq header body (`1 INVITE`); `Other` when
+    /// The method named in a `CSeq` header body (`1 INVITE`); `Other` when
     /// unknown or missing.
     pub fn from_cseq(body: &[u8]) -> Self {
-        body.split(|c| c.is_ascii_whitespace()).filter(|x| !x.is_empty()).nth(1).map_or(Self::Other, Self::from_bytes)
+        body.split(u8::is_ascii_whitespace).filter(|x| !x.is_empty()).nth(1).map_or(Self::Other, Self::from_bytes)
     }
 
     /// The method's name; `"OTHER"` for `Other` (whose real name is only in
@@ -190,20 +190,20 @@ impl<'a> Msg<'a> {
     pub fn method(&self) -> Option<Method> {
         match self.first {
             FirstLine::Request { method, .. } => Some(method),
-            _ => None,
+            FirstLine::Response { .. } => None,
         }
     }
     #[inline]
     pub fn status(&self) -> Option<u16> {
         match self.first {
             FirstLine::Response { code, .. } => Some(code),
-            _ => None,
+            FirstLine::Request { .. } => None,
         }
     }
     pub fn ruri(&self) -> Option<&'a [u8]> {
         match self.first {
             FirstLine::Request { uri, .. } => Some(uri),
-            _ => None,
+            FirstLine::Response { .. } => None,
         }
     }
     /// The user part of the Request-URI (`sip:alice@host` -> `alice`).
@@ -416,7 +416,7 @@ pub enum Frame {
     Error(&'static str),
 }
 
-/// Stream framing (Kamailio's tcp_read.c): on TCP/TLS the message boundary is
+/// Stream framing (Kamailio's `tcp_read.c)`: on TCP/TLS the message boundary is
 /// end-of-headers + Content-Length, which is mandatory there (RFC 3261 §18.3).
 pub fn stream_frame(buf: &[u8], max_len: usize) -> Frame {
     let lead = buf.iter().take_while(|c| matches!(c, b'\r' | b'\n')).count();
@@ -502,7 +502,7 @@ mod msg_tests {
     }
 
     /// A line starting with whitespace right after the start line has no
-    /// header to continue. Kamailio is lenient there too: parse_hname2.c
+    /// header to continue. Kamailio is lenient there too: `parse_hname2.c`
     /// takes `" X-A: 1"` as a header (its name starts at the space), so
     /// the message is accepted rather than refused.
     #[test]
@@ -515,9 +515,9 @@ mod msg_tests {
 
     #[test]
     fn first_line_requests_and_responses() {
-        let a = Bump::new();
         // (first line, method, method_raw, uri)
         type Request<'a> = (&'a [u8], Method, &'a [u8], &'a [u8]);
+        let a = Bump::new();
         let requests: &[Request] = &[
             (b"INVITE sip:a@h SIP/2.0\r\n", Method::Invite, b"INVITE", b"sip:a@h"),
             (b"REGISTER sip:h SIP/2.0\n", Method::Register, b"REGISTER", b"sip:h"),
@@ -686,7 +686,7 @@ mod msg_tests {
         m.parse_headers(HdrFlags::EOH).unwrap();
         let lines: Vec<_> = m.headers.iter().map(|h| (&buf[h.start..h.end], h.name, h.body)).collect();
         assert_eq!(lines, [(&b"A:1\r\n"[..], &b"A"[..], &b"1"[..]), (b"Bb : two \r\n folded\r\n", b"Bb", b"two \r\n folded"), (b"C:\r\n", b"C", b"")]);
-        for h in m.headers.iter() {
+        for h in &m.headers {
             let off = m.offset_of(h.body);
             assert_eq!(&buf[off..off + h.body.len()], h.body);
         }

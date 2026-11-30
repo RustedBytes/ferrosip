@@ -80,10 +80,7 @@ impl RpcTable {
                 let me = me.clone();
                 let spawned = thread::Builder::new().name("rpc-conn".into()).spawn(move || {
                     crate::panic::expendable();
-                    let mut w = match conn.try_clone() {
-                        Ok(w) => w,
-                        Err(_) => return,
-                    };
+                    let Ok(mut w) = conn.try_clone() else { return };
                     for line in BufReader::new(conn).lines() {
                         let Ok(line) = line else { return };
                         if line.trim().is_empty() {

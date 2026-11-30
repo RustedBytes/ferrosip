@@ -120,7 +120,7 @@ use std::cell::Cell;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-/// Kamailio's `max_while_loops`-style guard, and a recursion limit for route().
+/// Kamailio's `max_while_loops`-style guard, and a recursion limit for `route()`.
 const MAX_LOOPS: usize = 10_000;
 const MAX_DEPTH: usize = 100;
 
@@ -192,6 +192,7 @@ struct SFrame {
 }
 
 impl Susp {
+    #[allow(clippy::unnecessary_box_returns, reason = "Flow::Suspend carries it boxed")]
     fn at(at: usize) -> Box<Susp> {
         Box::new(Susp { frames: vec![SFrame { root: None, path: Vec::new(), at }], sealed: false })
     }
@@ -1003,7 +1004,6 @@ thread_local! {
 
 /// Run `f` on `e`, with `e` as this thread's running engine.
 fn running<R>(e: Arc<Engine>, f: impl FnOnce(&Engine) -> R) -> R {
-    let prev = RUNNING.with(|r| r.replace(Some(e.clone())));
     struct Restore(Option<Arc<Engine>>);
     impl Drop for Restore {
         fn drop(&mut self) {
@@ -1011,16 +1011,17 @@ fn running<R>(e: Arc<Engine>, f: impl FnOnce(&Engine) -> R) -> R {
             RUNNING.with(|r| *r.borrow_mut() = p);
         }
     }
+    let prev = RUNNING.with(|r| r.replace(Some(e.clone())));
     let _restore = Restore(prev);
     f(&e)
 }
 
 impl Handler for Live {
     fn handle(&self, ctx: &mut Ctx<'_, '_>) {
-        running(self.cur.load_full(), |e| e.handle(ctx))
+        running(self.cur.load_full(), |e| e.handle(ctx));
     }
     fn transport_event(&self, ev: &TransportEvent) {
-        self.cur.load().transport_event(ev)
+        self.cur.load().transport_event(ev);
     }
     fn ws_handshake(&self, net: &dyn sip_core::Outbound, req: &[u8], src: sip_core::Dest) -> bool {
         self.cur.load().ws_handshake(net, req, src)
@@ -1029,7 +1030,7 @@ impl Handler for Live {
 
 impl RouteRunner for Live {
     fn run_failure(&self, idx: usize, ctx: &mut Ctx<'_, '_>) {
-        running(self.cur.load_full(), |e| e.run_failure(idx, ctx))
+        running(self.cur.load_full(), |e| e.run_failure(idx, ctx));
     }
     fn run_onreply(&self, idx: usize, ctx: &mut Ctx<'_, '_>) -> bool {
         running(self.cur.load_full(), |e| e.run_onreply(idx, ctx))
@@ -1061,7 +1062,7 @@ impl RouteRunner for Live {
 }
 
 /// The method a `$rm == "X"` test compares: the request's, or for a reply
-/// its CSeq method (as `$rm` gives in reply routes).
+/// its `CSeq` method (as `$rm` gives in reply routes).
 fn msg_method(ctx: &mut Ctx<'_, '_>) -> Option<Method> {
     if let Some(m) = ctx.msg.method() {
         return Some(m);
@@ -1090,8 +1091,8 @@ mod tests {
 
     use super::*;
 
-    /// Kamailio's parser refuses sl_send_reply / sl_reply_error in a
-    /// failure_route block (sl.c:103-111, cfg.y:4056-4061); from a route[]
+    /// Kamailio's parser refuses `sl_send_reply` / `sl_reply_error` in a
+    /// `failure_route` block (sl.c:103-111, cfg.y:4056-4061); from a route[]
     /// a failure route calls they are accepted.
     #[test]
     fn sl_functions_not_in_a_failure_route_block() {

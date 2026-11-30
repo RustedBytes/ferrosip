@@ -183,7 +183,7 @@ impl Lcr {
         )?;
         let mut v = Vec::new();
         for r in gws.rows {
-            let txt = |i: usize| r.get(i).map(sip_db::DbVal::text).unwrap_or_default();
+            let txt = |i: usize| r.get(i).map_or_default(sip_db::DbVal::text);
             let int = |i: usize| r.get(i).and_then(sip_db::DbVal::int);
             let id = int(0).unwrap_or(0);
             let ip = Some(txt(3)).filter(|s| !s.is_empty()).map(|s| s.parse::<IpAddr>().map_err(|_| format!("lcr gw {id}: bad ip_addr {s:?}"))).transpose()?;
@@ -195,13 +195,14 @@ impl Lcr {
             let defunct = int(13).and_then(|d| u64::try_from(d).ok()).filter(|d| *d > 0);
             let port = match int(5).filter(|p| *p > 0) {
                 None => None,
-                Some(p) => match u16::try_from(p) {
-                    Ok(p) => Some(p),
-                    Err(_) => {
+                Some(p) => {
+                    if let Ok(p) = u16::try_from(p) {
+                        Some(p)
+                    } else {
                         sip_core::log::log(sip_core::log::L_ERR, &format!("lcr gw {id}: port {p} out of range, gateway skipped"));
                         continue;
                     }
-                },
+                }
             };
             v.push(Arc::new(Gw {
                 id,
@@ -230,7 +231,7 @@ impl Lcr {
         }
         let mut rv = Vec::new();
         for r in rules.rows {
-            let txt = |i: usize| r.get(i).map(sip_db::DbVal::text).unwrap_or_default();
+            let txt = |i: usize| r.get(i).map_or_default(sip_db::DbVal::text);
             let int = |i: usize| r.get(i).and_then(sip_db::DbVal::int).unwrap_or(0);
             if r.get(6).and_then(sip_db::DbVal::int) == Some(0) {
                 continue; // disabled
@@ -251,7 +252,7 @@ impl Lcr {
         Ok(n)
     }
 
-    /// Ordered gateway candidates for (lcr_id, user, caller URI, R-URI).
+    /// Ordered gateway candidates for (`lcr_id`, user, caller URI, R-URI).
     fn select(&self, lcr_id: i64, user: &str, caller: &str, ruri: &str) -> Vec<Pick> {
         let d = self.data();
         let t = unix_secs();
@@ -305,7 +306,7 @@ impl Lcr {
 
     fn load_gws(&self, ctx: &mut Ctx<'_, '_>, lcr_id: i64, user: Option<String>, caller: Option<String>) -> i32 {
         let ruri = String::from_utf8_lossy(ctx.ruri()).into_owned();
-        let user = user.unwrap_or_else(|| parse_uri(ruri.as_bytes()).and_then(|u| u.user).map(|u| String::from_utf8_lossy(u).into_owned()).unwrap_or_default());
+        let user = user.unwrap_or_else(|| parse_uri(ruri.as_bytes()).and_then(|u| u.user).map_or_default(|u| String::from_utf8_lossy(u).into_owned()));
         let picks = self.select(lcr_id, &user, caller.as_deref().unwrap_or(""), &ruri);
         let items = picks
             .iter()
@@ -332,13 +333,12 @@ impl Lcr {
         let Some(gw) = d.gws.iter().find(|g| g.id == gw_id).cloned() else { return self.next_gw(ctx) };
         let ruri = ctx.ruri().to_vec();
         let saved = ctx.ext::<TxnVars>().and_then(|t| t.avps.get(RUSER)).and_then(|v| v.last()).map(|v| v.as_str().into_owned());
-        let user = match saved {
-            Some(u) => u,
-            None => {
-                let u = parse_uri(&ruri).and_then(|u| u.user).map(|u| String::from_utf8_lossy(u).into_owned()).unwrap_or_default();
-                ctx.ext_mut::<TxnVars>().avps.insert(RUSER.into(), vec![Val::str(&u)]);
-                u
-            }
+        let user = if let Some(u) = saved {
+            u
+        } else {
+            let u = parse_uri(&ruri).and_then(|u| u.user).map_or_default(|u| String::from_utf8_lossy(u).into_owned());
+            ctx.ext_mut::<TxnVars>().avps.insert(RUSER.into(), vec![Val::str(&u)]);
+            u
         };
         let no_strip = lock(&self.dont_strip_flag).is_some_and(|f| ctx.ext::<TxnVars>().is_some_and(|t| t.flags & (1 << f) != 0));
         let user = if no_strip { user } else { format!("{}{}", gw.prefix, user.get(gw.strip.min(user.len())..).unwrap_or("")) };
@@ -352,7 +352,7 @@ impl Lcr {
         };
         let at = if user.is_empty() { String::new() } else { format!("{user}@") };
         let params = if gw.params.is_empty() || gw.params.starts_with(';') { gw.params.clone() } else { format!(";{}", gw.params) };
-        let port = gw.port.map(|p| format!(":{p}")).unwrap_or_default();
+        let port = gw.port.map_or_default(|p| format!(":{p}"));
         let ip = gw.ip.map(|ip| if ip.is_ipv6() { format!("[{ip}]") } else { ip.to_string() });
         match (&gw.hostname, &ip) {
             (Some(h), Some(ip)) => {
@@ -441,7 +441,7 @@ impl Lcr {
         let from = lock(&self.ping_from).clone();
         for g in self.data().gws.iter().filter(|g| g.defunct_until.load(Ordering::Relaxed) == u64::MAX) {
             let host = g.ip.map(|i| i.to_string()).or_else(|| g.hostname.clone()).unwrap_or_default();
-            let port = g.port.map(|p| format!(":{p}")).unwrap_or_default();
+            let port = g.port.map_or_default(|p| format!(":{p}"));
             let tp = match g.transport {
                 2 => ";transport=tcp",
                 3 => ";transport=tls",
@@ -476,7 +476,10 @@ type AddrArgs = Vec<DynStr>;
 
 impl Module for Lcr {
     fn functions(&self) -> Option<Vec<FnSig>> {
-        use sip_core::sig::{ArgTy::*, Ret, arg, opt, sig};
+        use sip_core::sig::{
+            ArgTy::{Duration, Enum, Int, Str, Uri},
+            Ret, arg, opt, sig,
+        };
         const PROTO: ArgTy = Enum(&["udp", "tcp", "tls"]);
         const LOAD: &[Param] = &[arg("lcr_id", Int), opt("user", Str), opt("caller", Uri)];
         const FROM_AT: &[Param] = &[arg("lcr_id", Int), arg("ip", Str).eg("\"192.0.2.1\""), arg("proto", PROTO), opt("port", Int)];
@@ -605,7 +608,7 @@ impl Module for Lcr {
             },
         );
         let me = self.clone();
-        reg.export(m, "next_gw", |a: &[Arg]| sip_core::want_args(a, 0), move |ctx: &mut Ctx, _: &()| me.next_gw(ctx));
+        reg.export(m, "next_gw", |a: &[Arg]| sip_core::want_args(a, 0), move |ctx: &mut Ctx, (): &()| me.next_gw(ctx));
         let me = self.clone();
         reg.export(
             m,
@@ -625,7 +628,7 @@ impl Module for Lcr {
             m,
             "inactivate_gw",
             |a: &[Arg]| sip_core::want_args(a, 0),
-            move |ctx: &mut Ctx, _: &()| match me.current_gw(ctx) {
+            move |ctx: &mut Ctx, (): &()| match me.current_gw(ctx) {
                 Some(gw) => {
                     gw.defunct_until.store(u64::MAX, Ordering::Relaxed);
                     1
@@ -759,7 +762,7 @@ impl Module for Lcr {
         self.stats.load(Ordering::Relaxed)
     }
 
-    /// lcr_stats: requests received from a gateway.
+    /// `lcr_stats`: requests received from a gateway.
     fn observe_request(&self, ctx: &mut Ctx<'_, '_>) {
         let Some(gw) = self.match_addr(None, ctx.src.addr.ip(), Some(ctx.src.proto), Some(ctx.src.addr.port())) else { return };
         gw.stats.reqs.fetch_add(1, Ordering::Relaxed);
@@ -779,7 +782,7 @@ impl Module for Lcr {
         }
     }
 
-    /// lcr_stats: replies received from a gateway, by class.
+    /// `lcr_stats`: replies received from a gateway, by class.
     fn observe_reply(&self, ctx: &mut Ctx<'_, '_>) {
         let Some(code) = ctx.msg.status() else { return };
         let _ = ctx.msg.parse_headers(HdrFlags::EOH);
@@ -811,7 +814,7 @@ impl Module for Lcr {
     }
 }
 
-/// A gateway's lcr_id as a script return code (at least 1). An id beyond
+/// A gateway's `lcr_id` as a script return code (at least 1). An id beyond
 /// i32 is clamped: wrapped, 4294967296 would have become 0, which ends
 /// the script.
 fn lcr_rc(lcr_id: i64) -> i32 {
@@ -879,7 +882,7 @@ mod tests {
     use crate::testutil::{FakeNet, request, udp, with_ctx};
     use sip_core::Dest;
 
-    /// A gateway of lcr_id 1 at 10.0.0.<id>, otherwise empty.
+    /// A gateway of `lcr_id` 1 at 10.0.0.<id>, otherwise empty.
     fn gw(id: i64) -> Gw {
         Gw {
             id,
@@ -989,8 +992,8 @@ mod tests {
 
     type Steps = Vec<Option<(String, Option<Dest>)>>;
 
-    /// load_gws then next_gw `n` times on an INVITE to `ruri`; the
-    /// R-URIs and $du of each step (None once next_gw fails).
+    /// `load_gws` then `next_gw` `n` times on an INVITE to `ruri`; the
+    /// R-URIs and $du of each step (None once `next_gw` fails).
     fn route(l: &Lcr, ruri: &str, n: usize, flags: u64) -> (i32, Steps) {
         let net = FakeNet(None);
         with_ctx(&request("INVITE", ruri, ""), udp("192.0.2.1:5060"), &net, |ctx| {
@@ -1185,7 +1188,7 @@ uri_scheme(int,null) transport(int,null) strip(int,null) prefix(string) tag(stri
     const RULE_HDR: &str = "id(int) lcr_id(int) prefix(string) from_uri(string) request_uri(string) stopper(int) enabled(int,null)\n";
     const TARGET_HDR: &str = "lcr_id(int) rule_id(int) gw_id(int) priority(int) weight(int)\n";
 
-    /// lcr_gw rows: 1 (TCP, port 5070, tag t1, flags 5), 2 (hostname only,
+    /// `lcr_gw` rows: 1 (TCP, port 5070, tag t1, flags 5), 2 (hostname only,
     /// port 0), 3 (port out of range: skipped), 4 (defunct in the table),
     /// 5 (lcr 7). Rules: "49" → 1, 2, 4; a disabled one → 5; lcr 7 "" → 5.
     fn lcr_tables() -> TextDir {

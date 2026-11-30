@@ -33,7 +33,7 @@ The crate is `#![forbid(unsafe_code)]`.
 |---|---|
 | `src/lib.rs` | `Config`, `Listen`, `start()`, `Net` (implements `Outbound`), the shared `dispatch` (parses and runs the handler) and the `core:*` receive counters |
 | `src/udp.rs` | `bind_reuseport`, `run_workers`: one `SO_REUSEPORT` socket and one thread per UDP worker |
-| `src/tcp.rs` | `TcpOpts`, `TcpService`, `Conn`: the `tcp-main` accept thread, the `tcp-reader-N` epoll threads, the connection table, async connects and writes, WebSocket session handling |
+| `src/tcp.rs` | `TcpOpts`, `TcpService`, `Conn`: the connection table, async connects, accepting; `src/tcp/reader.rs`: the `tcp-main` accept thread, the `tcp-reader-N` epoll threads, framing and WebSocket session handling; `src/tcp/writing.rs`: writes (raw or as WebSocket frames) |
 | `src/tls.rs` | `TlsFiles`, `TlsConfig`, `load()`: rustls server and client configs, SNI certificates, profiles in the style of `tls.cfg`, session resumption |
 | `src/ws.rs` | A pure WebSocket codec: `server_handshake`, `client_request` / `client_handshake`, `parse_frame`, `frame_header`, `encode`, `apply_mask`, permessage-deflate (`negotiate_deflate`, `Inflater`, `with_deflated`) |
 

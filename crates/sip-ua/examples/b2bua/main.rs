@@ -16,8 +16,8 @@ mod rtpflux;
 
 use bridge::{Bridge, MediaAdapter, Passthrough};
 use sip_transport::{Config, Listen, TcpOpts, TlsFiles};
+use sip_ua::UaConfig;
 use sip_ua::runtime::{RuntimeConfig, SystemResolver, spawn_transport};
-use sip_ua::*;
 use std::time::Duration;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {

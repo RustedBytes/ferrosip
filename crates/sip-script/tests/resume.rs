@@ -43,7 +43,7 @@ fn engine(src: &str) -> (Engine, Marks, Slot) {
         "test",
         "susp",
         |_: &[Arg]| Ok(()),
-        move |ctx: &mut Ctx, _: &()| {
+        move |ctx: &mut Ctx, (): &()| {
             let sl = sl.clone();
             ctx.ext.push(Box::new(AsyncPending(Box::new(move |c| *sl.lock().unwrap() = Some(c)))));
             0

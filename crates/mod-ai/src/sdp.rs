@@ -118,9 +118,9 @@ mod tests {
 
     #[test]
     fn offer_cases() {
-        let v4 = |s: &str| -> SocketAddr { s.parse().unwrap() };
         // (SDP, expected (address, codecs, secure) or error)
         type Want = Result<(SocketAddr, Vec<Codec>, bool), &'static str>;
+        let v4 = |s: &str| -> SocketAddr { s.parse().unwrap() };
         let cases: Vec<(&str, Want)> = vec![
             ("c=IN IP4 1.2.3.4\r\nm=audio 4000 RTP/AVP 0 8\r\n", Ok((v4("1.2.3.4:4000"), vec![Codec::Pcmu, Codec::Pcma], false))),
             ("c=IN IP4 1.2.3.4\r\nm=audio 4000 RTP/AVP 8 0\r\n", Ok((v4("1.2.3.4:4000"), vec![Codec::Pcma, Codec::Pcmu], false))),

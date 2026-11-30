@@ -139,14 +139,14 @@ impl Module for CoreModule {
             "core",
             "force_rport",
             |a: &[Arg]| want_args(a, 0),
-            |ctx: &mut Ctx, _: &()| {
+            |ctx: &mut Ctx, (): &()| {
                 if ctx.ext::<crate::module::ForceRport>().is_none() {
                     ctx.ext.push(Box::new(crate::module::ForceRport));
                 }
                 1
             },
         );
-        reg.export("core", "add_rport", |a: &[Arg]| want_args(a, 0), |_: &mut Ctx, _: &()| 1);
+        reg.export("core", "add_rport", |a: &[Arg]| want_args(a, 0), |_: &mut Ctx, (): &()| 1);
         // set_reply_no_connect(): replies to this request (stateless and
         // through tm) use the connection it came on, or are dropped — never
         // a new outbound connection to a client behind NAT.
@@ -154,7 +154,7 @@ impl Module for CoreModule {
             "core",
             "set_reply_no_connect",
             |a: &[Arg]| want_args(a, 0),
-            |ctx: &mut Ctx, _: &()| {
+            |ctx: &mut Ctx, (): &()| {
                 ctx.src.no_connect = true;
                 1
             },
@@ -176,7 +176,7 @@ impl Module for CoreModule {
             "core",
             "set_forward_no_connect",
             |a: &[Arg]| want_args(a, 0),
-            |ctx: &mut Ctx, _: &()| {
+            |ctx: &mut Ctx, (): &()| {
                 if ctx.ext::<crate::module::ForwardNoConnect>().is_none() {
                     ctx.ext.push(Box::new(crate::module::ForwardNoConnect));
                 }
@@ -205,7 +205,7 @@ impl Module for CoreModule {
                     crate::elog!("ferrosip: note: {name}() has no effect (connections close on tcp_connection_lifetime or by the peer)");
                     Ok(())
                 },
-                |_: &mut Ctx, _: &()| 1,
+                |_: &mut Ctx, (): &()| 1,
             );
         }
         // reply(code, reason)
@@ -239,7 +239,7 @@ impl Module for CoreModule {
             "core",
             "sl_reply_error",
             |a: &[Arg]| want_args(a, 0),
-            |ctx: &mut Ctx, _: &()| {
+            |ctx: &mut Ctx, (): &()| {
                 // The failed function already answered (save's 423…): not twice.
                 if ctx.answered() {
                     return 1;
@@ -298,7 +298,7 @@ impl Module for CoreModule {
                     return -1;
                 }
                 let mut n = 0u32;
-                for h in ctx.msg.headers.iter() {
+                for h in &ctx.msg.headers {
                     let hit = match m {
                         HdrMatch::Kind(k) => h.kind == *k,
                         HdrMatch::Name(name) => h.name.eq_ignore_ascii_case(name),

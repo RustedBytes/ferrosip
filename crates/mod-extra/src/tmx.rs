@@ -3,9 +3,9 @@
 //! `t_precheck_trans()` (1 if the request already has a transaction —
 //! a retransmission), `t_flush_flags()` (flags are always carried, 1),
 //! `$T_req(pv)` (evaluate on the transaction's request) and `$T_rpl(pv)`
-//! (on the winning reply in failure_route, the reply in reply routes).
+//! (on the winning reply in `failure_route`, the reply in reply routes).
 //!
-//! `uac_redirect` — `get_redirects(max[, reason])` in a failure_route:
+//! `uac_redirect` — `get_redirects(max[, reason])` in a `failure_route`:
 //! the Contacts of the 3xx (by q) become new branches; `accept_filter` /
 //! `deny_filter` regexes (`default_filter` "accept"|"deny"). Returns how
 //! many were added (-1 if none).
@@ -64,15 +64,15 @@ impl Module for Tmx {
         let _ = self.tm.set(tm);
         let m = "tmx";
         let none = |a: &[Arg]| sip_core::want_args(a, 0);
-        reg.export(m, "t_is_failure_route", none, |ctx: &mut Ctx, _: &()| rc(Tm::in_failure_route(ctx)));
-        reg.export(m, "t_is_branch_route", none, |ctx: &mut Ctx, _: &()| rc(Tm::in_branch_route(ctx)));
-        reg.export(m, "t_is_reply_route", none, |ctx: &mut Ctx, _: &()| rc(!ctx.msg.is_request()));
-        reg.export(m, "t_is_request_route", none, |ctx: &mut Ctx, _: &()| {
+        reg.export(m, "t_is_failure_route", none, |ctx: &mut Ctx, (): &()| rc(Tm::in_failure_route(ctx)));
+        reg.export(m, "t_is_branch_route", none, |ctx: &mut Ctx, (): &()| rc(Tm::in_branch_route(ctx)));
+        reg.export(m, "t_is_reply_route", none, |ctx: &mut Ctx, (): &()| rc(!ctx.msg.is_request()));
+        reg.export(m, "t_is_request_route", none, |ctx: &mut Ctx, (): &()| {
             rc(ctx.msg.is_request() && !Tm::in_failure_route(ctx) && !Tm::in_branch_route(ctx) && ctx.ext::<sip_core::module::FakedMsg>().is_none())
         });
-        reg.export(m, "t_flush_flags", none, |_: &mut Ctx, _: &()| 1);
+        reg.export(m, "t_flush_flags", none, |_: &mut Ctx, (): &()| 1);
         let me = self.clone();
-        reg.export(m, "t_precheck_trans", none, move |ctx: &mut Ctx, _: &()| rc(me.tm.get().and_then(|t| t.txn_of(ctx)).is_some()));
+        reg.export(m, "t_precheck_trans", none, move |ctx: &mut Ctx, (): &()| rc(me.tm.get().and_then(|t| t.txn_of(ctx)).is_some()));
         // $T_req(pv) / $T_rpl(pv): the inner variable is parsed at startup.
         let inner = |p: &mut sip_core::pv::PvParam, t: &sip_core::pv::PvTable| -> Result<(), String> {
             p.fixed = Some(Arc::new(parse_pv(p.name.trim(), t)?));
@@ -185,7 +185,10 @@ impl Module for UacRedirect {
     }
 
     fn functions(&self) -> Option<Vec<FnSig>> {
-        use sip_core::sig::{ArgTy::*, Ret, ctx, opt, opt_or, sig};
+        use sip_core::sig::{
+            ArgTy::{Int, Str},
+            Ret, ctx, opt, opt_or, sig,
+        };
         const GET: &[Param] = &[opt_or("max", Int, "0"), opt("reason", Str)];
         Some(vec![
             sig("get_redirects", "add_branches", GET, Ret::Bool, "Turn the Contacts of the 3xx reply (by q, at most `max`, 0: all) into new branches")
@@ -284,7 +287,7 @@ mod tests {
     const MOVED: &[u8] = b"SIP/2.0 302 Moved\r\nVia: SIP/2.0/UDP 192.0.2.1;branch=z9hG4bKx\r\nCall-ID: c\r\nCSeq: 1 INVITE\r\n\
 Contact: <sip:low@x>;q=0.1, <sip:high@x>;q=0.9\r\nContact: <sip:mid@y>;q=0.5, <sip:none@deny.example>, <nonsense>\r\n\r\n";
 
-    /// get_redirects(args) on a request whose failure reply is `reply`:
+    /// `get_redirects(args)` on a request whose failure reply is `reply`:
     /// (return code, new R-URI, branch URIs).
     fn redirects(reg: &Registry, reply: &[u8], args: &[&str]) -> (i32, Option<String>, Vec<String>) {
         with_ctx(&invite(""), &FakeNet(None), |ctx| {

@@ -1,4 +1,4 @@
-//! Inputs the `sip_ua` fuzz target (fuzz/fuzz_targets/sip_ua.rs) once
+//! Inputs the `sip_ua` fuzz target (`fuzz/fuzz_targets/sip_ua.rs`) once
 //! failed on, kept as regression tests.
 
 #![allow(clippy::unwrap_used, clippy::panic, reason = "test helpers outside #[test] fns")]

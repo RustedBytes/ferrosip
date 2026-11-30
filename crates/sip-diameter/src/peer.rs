@@ -290,7 +290,7 @@ impl Peers {
                         Some(_) => "I_Open",
                         None => "Closed",
                     },
-                    origin_host: c.map(|c| c.origin_host.clone()).unwrap_or_default(),
+                    origin_host: c.map_or_default(|c| c.origin_host.clone()),
                     proto: p.proto,
                 }
             })
@@ -557,15 +557,15 @@ impl Peers {
                                 }
                                 let m = me.clone();
                                 let spawned = std::thread::Builder::new().name("diameter-in".into()).spawn(move || {
-                                    sip_core::panic::expendable();
                                     struct Done<'a>(&'a AtomicUsize);
                                     impl Drop for Done<'_> {
                                         fn drop(&mut self) {
                                             self.0.fetch_sub(1, Ordering::AcqRel);
                                         }
                                     }
+                                    sip_core::panic::expendable();
                                     let _done = Done(&m.inbound);
-                                    m.accept(proto, s)
+                                    m.accept(proto, s);
                                 });
                                 // The connection is dropped (closed).
                                 if let Err(e) = spawned {
@@ -696,12 +696,11 @@ impl Peers {
             lock(&self.pending).remove(&hbh);
             return Err(DiameterError::Send { peer: conn.name.clone(), err });
         }
-        match rx.recv_timeout(self.cfg.timeout) {
-            Ok(a) => Ok(a),
-            Err(_) => {
-                lock(&self.pending).remove(&hbh);
-                Err(DiameterError::Timeout { peer: Some(conn.name.clone()) })
-            }
+        if let Ok(a) = rx.recv_timeout(self.cfg.timeout) {
+            Ok(a)
+        } else {
+            lock(&self.pending).remove(&hbh);
+            Err(DiameterError::Timeout { peer: Some(conn.name.clone()) })
         }
     }
 
@@ -1209,6 +1208,8 @@ mod tests {
 
     #[test]
     fn common_applications() {
+        // (our auth, our acct, their AVPs, the common applications)
+        type Case = (Vec<u32>, Vec<u32>, Vec<Avp>, Vec<(AppKind, u32)>);
         let cfg = |auth: &[u32], acct: &[u32]| Config {
             auth_apps: auth.iter().map(|&a| (VENDOR_3GPP, AppId(a))).collect(),
             acct_apps: acct.iter().map(|&a| (VendorId(0), AppId(a))).collect(),
@@ -1220,8 +1221,6 @@ mod tests {
         let cer = |avps: Vec<Avp>| Msg { avps, ..Msg::request(CMD_CE, APP_COMMON) };
         let relay = APP_RELAY.get();
         let (cx, rx, cc) = (APP_CX.get(), APP_RX.get(), APP_CC.get());
-        // (our auth, our acct, their AVPs, the common applications)
-        type Case = (Vec<u32>, Vec<u32>, Vec<Avp>, Vec<(AppKind, u32)>);
         let cases: Vec<Case> = vec![
             (vec![cx], vec![], vec![auth(cx)], vec![(AppKind::Auth, cx)]),
             (vec![cx], vec![], vec![vsai(10415, auth(cx))], vec![(AppKind::Auth, cx)]),

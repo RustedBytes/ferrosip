@@ -1,19 +1,19 @@
 //! registrar — REGISTER processing and location lookup (Kamailio `registrar`).
 //!
 //! * `save("location")` — RFC 3261 §10.3: binds the Contacts of a REGISTER
-//!   to the To AoR in usrloc and answers it (200 with the current bindings,
+//!   to the To `AoR` in usrloc and answers it (200 with the current bindings,
 //!   or 400/423/500/503). Bindings are matched by `+sip.instance`/`reg-id`
 //!   (RFC 5626) when present, else by Contact URI. Each binding remembers
 //!   the transport, address and *connection* the REGISTER came from.
-//! * `lookup("location")` — R-URI AoR → best contact (highest q, then most
+//! * `lookup("location")` — R-URI `AoR` → best contact (highest q, then most
 //!   recent): rewrites the R-URI (`$ru`) and sets the next hop (`$du`) to the
 //!   address/connection the client registered from, so `t_relay()` reaches
 //!   clients behind NAT and on TCP/TLS/WebSocket connections.
 //! * `registered("location"[, uri[, match_option[, match_action]]])` — does
-//!   the R-URI (or `uri`) AoR have a binding?
+//!   the R-URI (or `uri`) `AoR` have a binding?
 //! * `save(table, flags, uri)`: flags 0x01 memory only, 0x02 no reply,
-//!   0x04 one contact per AoR (0x08 accepted, no effect); `uri` is the AoR
-//!   to save under. `lookup(table, uri)` looks up `uri`'s AoR.
+//!   0x04 one contact per `AoR` (0x08 accepted, no effect); `uri` is the `AoR`
+//!   to save under. `lookup(table, uri)` looks up `uri`'s `AoR`.
 //! * `lookup_branches`, `unregister(table, uri[, ruid])`,
 //!   `reg_fetch_contacts(table, uri, profile)` / `reg_free_contacts` and
 //!   `$ulc(profile=>attr)` (kept per message, like `$dbr`).
@@ -63,12 +63,12 @@ const SAVE_MEMORY_ONLY: u32 = 0x01;
 /// 0x02: no reply; the script answers (the 200's Contact lines are added to
 /// the next stateless reply).
 const SAVE_NO_REPLY: u32 = 0x02;
-/// 0x04: one contact per AoR: bindings this REGISTER doesn't add or
+/// 0x04: one contact per `AoR`: bindings this REGISTER doesn't add or
 /// refresh are removed.
 const SAVE_SINGLE: u32 = 0x04;
 /// 0x10: with 0x02, prepare the 200's header lines for the script's reply.
 const SAVE_PREPARE_REPLY: u32 = 0x10;
-/// Every flag Kamailio knows (0x08, "no expires_range", has no effect).
+/// Every flag Kamailio knows (0x08, "no `expires_range`", has no effect).
 const SAVE_ALL: u32 = 0x1f;
 
 pub struct Registrar {
@@ -83,9 +83,9 @@ pub struct Registrar {
     gruu_enabled: AtomicBool,
     outbound_mode: AtomicU32,
     /// xavp whose `match_callid` / `match_contact` / `match_received`
-    /// fields `registered()`'s match_option compares with.
+    /// fields `registered()`'s `match_option` compares with.
     xavp_cfg: Mutex<String>,
-    /// xavp `registered()`'s match_action 1 fills from the matched contact.
+    /// xavp `registered()`'s `match_action` 1 fills from the matched contact.
     xavp_rcd: Mutex<String>,
     ul: OnceLock<Arc<Usrloc>>,
 }
@@ -145,7 +145,7 @@ struct RegisterReq {
 
 enum Outcome {
     /// Saved; the 200's header lines (Contact for every current binding…)
-    /// and save()'s return code (Kamailio's: 1 inserted, 2 updated, 3
+    /// and `save()`'s return code (Kamailio's: 1 inserted, 2 updated, 3
     /// deleted, 4 a query).
     Ok(Vec<u8>, i32),
     Fail(u16, &'static str, String),
@@ -160,7 +160,7 @@ impl Registrar {
         self.ul.get().expect("usrloc bound in register()")
     }
 
-    /// `aor_uri`: the AoR to save under (save()'s uri argument) instead of
+    /// `aor_uri`: the `AoR` to save under (`save()`'s uri argument) instead of
     /// the To URI.
     fn parse_register(&self, ctx: &mut Ctx<'_, '_>, aor_uri: Option<&str>, flags: u32) -> Result<RegisterReq, &'static str> {
         let m = &mut *ctx.msg;
@@ -174,7 +174,7 @@ impl Registrar {
         let aor = self.ul().aor(user, to_uri.host);
         let callid = m.get(HdrKind::CallId).ok_or("Missing Call-ID")?.body.to_vec();
         let cseq = m.get(HdrKind::CSeq).ok_or("Missing CSeq")?.body;
-        let cseq = parse_u32(cseq.split(|c| c.is_ascii_whitespace()).next().unwrap_or(b"")).ok_or("Bad CSeq")?;
+        let cseq = parse_u32(cseq.split(u8::is_ascii_whitespace).next().unwrap_or(b"")).ok_or("Bad CSeq")?;
         let expires = match m.headers.iter().find(|h| h.name.eq_ignore_ascii_case(b"expires")) {
             Some(h) => Some(parse_u32(h.body).ok_or("Bad Expires")?),
             None => None,
@@ -384,13 +384,14 @@ impl Registrar {
             return -1;
         }
         let flags = match &a.flags {
-            Some(f) => match parse_flags(&f.eval(ctx)).filter(|&f| f <= SAVE_ALL) {
-                Some(f) => f,
-                None => {
+            Some(f) => {
+                if let Some(f) = parse_flags(&f.eval(ctx)).filter(|&f| f <= SAVE_ALL) {
+                    f
+                } else {
                     ctx.last_error = Some((500, "save(): bad flags"));
                     return -1;
                 }
-            },
+            }
             None => 0,
         };
         let uri = a.uri.as_ref().map(|u| u.eval(ctx).into_owned());
@@ -459,7 +460,7 @@ impl Registrar {
         }
     }
 
-    /// The AoR of a URI (a bare `user@host` is taken as `sip:user@host`).
+    /// The `AoR` of a URI (a bare `user@host` is taken as `sip:user@host`).
     fn uri_aor(&self, uri: &[u8]) -> Option<Box<[u8]>> {
         let with_scheme;
         let u = match parse_uri(uri) {
@@ -475,7 +476,7 @@ impl Registrar {
 
     /// The contacts `lookup()` gives for a URI, best first: highest q, then
     /// most recently refreshed. A GRUU gives only its instance's contact.
-    /// `None` when the URI has no AoR.
+    /// `None` when the URI has no `AoR`.
     fn contacts_for(&self, uri: &[u8]) -> Option<Vec<Contact>> {
         let gruu = parse_uri(uri).and_then(|u| {
             let gr = u.param(b"gr")?;
@@ -500,7 +501,7 @@ impl Registrar {
         Some(cs)
     }
 
-    /// Best contact of `uri`'s AoR → R-URI/$du; with `append_branches`
+    /// Best contact of `uri`'s `AoR` → R-URI/$du; with `append_branches`
     /// (default, as in Kamailio) every other contact becomes a fork branch
     /// for `t_relay()`.
     fn lookup(&self, ctx: &mut Ctx<'_, '_>, uri: &[u8]) -> i32 {
@@ -538,7 +539,7 @@ impl Registrar {
 
     /// `lookup_branches()` (Kamailio's lookup.c): `lookup()` for the R-URI,
     /// then for every branch without a destination or Path of its own: a
-    /// branch whose AoR has contacts becomes the best of them, the others
+    /// branch whose `AoR` has contacts becomes the best of them, the others
     /// (with `append_branches`) are added at the end; one without stays as
     /// it is. True when any lookup found contacts.
     fn lookup_branches(&self, ctx: &mut Ctx<'_, '_>) -> i32 {
@@ -607,7 +608,7 @@ impl Registrar {
         1
     }
 
-    /// Kamailio's xavp_rcd_helper(): the contact's `ruid`, `received`,
+    /// Kamailio's `xavp_rcd_helper()`: the contact's `ruid`, `received`,
     /// `contact`, `expires` (seconds left) and `path` into the `xavp_rcd`
     /// xavp (its first item, made when there is none).
     fn fill_rcd(&self, ctx: &mut Ctx<'_, '_>, c: &Contact) {
@@ -630,9 +631,9 @@ impl Registrar {
     }
 
     /// `unregister(table, uri[, ruid])` (Kamailio's save.c unregister()):
-    /// remove every binding of the AoR (1, also when it had none), or only
+    /// remove every binding of the `AoR` (1, also when it had none), or only
     /// the one with that record id (-3 when there is none). An empty `uri`
-    /// is the To URI, or with a `ruid` any AoR. -1 when the AoR cannot be
+    /// is the To URI, or with a `ruid` any `AoR`. -1 when the `AoR` cannot be
     /// taken from the URI.
     fn unregister(&self, ctx: &mut Ctx<'_, '_>, (uri, ruid): &(DynStr, Option<DynStr>)) -> i32 {
         let uri = uri.eval(ctx).into_owned();
@@ -667,7 +668,7 @@ impl Registrar {
         if ruid.is_some() && removed == 0 { -3 } else { 1 }
     }
 
-    /// `reg_fetch_contacts(table, uri, profile)`: keep a copy of the AoR's
+    /// `reg_fetch_contacts(table, uri, profile)`: keep a copy of the `AoR`'s
     /// contacts for `$ulc(profile=>…)`. False when it has none.
     fn fetch(&self, ctx: &mut Ctx<'_, '_>, (uri, profile): &(DynStr, String)) -> i32 {
         let uri = uri.eval(ctx).into_owned();
@@ -855,7 +856,7 @@ impl UlcAttr {
 /// (a new one per registration, decodable without state).
 fn temp_gruu(aor: &str, instance: &str, callid: &[u8]) -> String {
     let raw = format!("{aor}\0{instance}\0{:x}", sip_core::fx_hash(callid));
-    raw.bytes().map(|b| format!("{b:02x}")).collect()
+    sip_core::hex::lower(raw.as_bytes())
 }
 
 fn temp_gruu_decode(tok: &str) -> Option<(String, String)> {
@@ -934,7 +935,10 @@ impl Module for Registrar {
     }
 
     fn functions(&self) -> Option<Vec<FnSig>> {
-        use sip_core::sig::{ArgTy::*, Param, Ret, arg, ctx, opt, sig};
+        use sip_core::sig::{
+            ArgTy::{Int, Str, Uri},
+            Param, Ret, arg, ctx, opt, sig,
+        };
         const SAVE: &[Param] = &[opt("flags", Int), opt("aor", Uri)];
         const URI: &[Param] = &[opt("uri", Uri)];
         const REGISTERED: &[Param] = &[opt("uri", Uri), opt("match_option", Int), opt("match_action", Int)];
@@ -1025,9 +1029,9 @@ impl Module for Registrar {
             },
         );
         let me = self.clone();
-        reg.export("registrar", "reg_send_reply", |a: &[Arg]| want_args(a, 0), move |ctx: &mut Ctx, _: &()| me.send_reply(ctx));
+        reg.export("registrar", "reg_send_reply", |a: &[Arg]| want_args(a, 0), move |ctx: &mut Ctx, (): &()| me.send_reply(ctx));
         let me = self.clone();
-        reg.export("registrar", "lookup_branches", location_table, move |ctx: &mut Ctx, _: &()| me.lookup_branches(ctx));
+        reg.export("registrar", "lookup_branches", location_table, move |ctx: &mut Ctx, (): &()| me.lookup_branches(ctx));
         let me = self.clone();
         reg.export(
             "registrar",
@@ -1176,7 +1180,7 @@ To: <sip:alice@a.example>\nCall-ID: {callid}\nCSeq: {cseq} REGISTER\n{headers}Co
         )
     }
 
-    /// What save() (without its reply) did: return code, reply code and
+    /// What `save()` (without its reply) did: return code, reply code and
     /// reason, and the reply's extra header lines.
     #[derive(Debug, PartialEq)]
     struct Saved {

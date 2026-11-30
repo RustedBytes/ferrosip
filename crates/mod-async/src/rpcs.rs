@@ -68,7 +68,7 @@ impl Module for JsonRpcs {
     }
 
     fn functions(&self) -> Option<Vec<FnSig>> {
-        use sip_core::sig::{ArgTy::*, Ret, arg, ctx, sig};
+        use sip_core::sig::{ArgTy::Str, Ret, arg, ctx, sig};
         const EXEC: &[Param] = &[arg("request", Str)];
         Some(vec![
             sig("jsonrpc_exec", "exec", EXEC, Ret::Void, "Run a JSON-RPC management command; the answer is in $jsonrpl(code|text|body)").allowed(ctx::ANY),
@@ -102,9 +102,10 @@ impl Module for JsonRpcs {
                 let cmd = cmd.eval(ctx).into_owned();
                 let resp = rpc.handle_line(&cmd);
                 let (code, text) = match resp.get("error") {
-                    Some(e) => {
-                        (e.get("code").and_then(|c| c.as_i64()).unwrap_or(500), e.get("message").and_then(|m| m.as_str()).unwrap_or("error").to_string())
-                    }
+                    Some(e) => (
+                        e.get("code").and_then(serde_json::Value::as_i64).unwrap_or(500),
+                        e.get("message").and_then(|m| m.as_str()).unwrap_or("error").to_string(),
+                    ),
                     None => (200, "OK".into()),
                 };
                 *ctx.ext_mut::<JsonRpl>() = JsonRpl { code, text, body: resp.to_string() };

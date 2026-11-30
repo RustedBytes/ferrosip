@@ -2,7 +2,7 @@
 //! associated identities) and `ims_registrar_pcscf`:
 //! * `pcscf_save_pending("location")` on a REGISTER from the UE (remembers
 //!   where it came from),
-//! * `save("location")` in the onreply_route of the 200 to that REGISTER
+//! * `save("location")` in the `onreply_route` of the 200 to that REGISTER
 //!   (stores expiry, Service-Route, P-Associated-URI; expires 0 removes),
 //! * `pcscf_is_registered("location")` — the request comes from a
 //!   registered UE (by source address),
@@ -147,7 +147,7 @@ impl RegistrarPcscf {
         1
     }
 
-    /// On the 200 OK of a REGISTER (onreply_route).
+    /// On the 200 OK of a REGISTER (`onreply_route`).
     fn save(&self, ctx: &mut Ctx<'_, '_>) -> i32 {
         if ctx.msg.is_request() || ctx.msg.status() != Some(200) || ctx.msg.parse_headers(HdrFlags::EOH).is_err() {
             return -1;
@@ -188,8 +188,8 @@ impl RegistrarPcscf {
                     continue;
                 }
                 c.expires_at = t.saturating_add(e);
-                c.service_routes = routes.clone();
-                c.associated = assoc.clone();
+                c.service_routes.clone_from(&routes);
+                c.associated.clone_from(&assoc);
                 c.registered = true;
                 n = n.saturating_add(1);
             }
@@ -217,7 +217,7 @@ impl Module for RegistrarPcscf {
     }
 
     fn functions(&self) -> Option<Vec<sip_core::sig::FnSig>> {
-        use sip_core::sig::{ArgTy::*, Param, Ret, arg, ctx, sig};
+        use sip_core::sig::{ArgTy::Uri, Param, Ret, arg, ctx, sig};
         const LOC: &[&str] = &["location"];
         const ID: &[Param] = &[arg("identity", Uri)];
         Some(vec![
@@ -246,13 +246,13 @@ impl Module for RegistrarPcscf {
             Ok(())
         };
         let me = self.clone();
-        reg.export(m, "pcscf_save_pending", table, move |ctx: &mut Ctx, _: &()| me.save_pending(ctx));
+        reg.export(m, "pcscf_save_pending", table, move |ctx: &mut Ctx, (): &()| me.save_pending(ctx));
         let me = self.clone();
-        reg.export(m, "save", table, move |ctx: &mut Ctx, _: &()| me.save(ctx));
+        reg.export(m, "save", table, move |ctx: &mut Ctx, (): &()| me.save(ctx));
         let me = self.clone();
-        reg.export(m, "pcscf_is_registered", table, move |ctx: &mut Ctx, _: &()| rc(me.current(ctx).is_some()));
+        reg.export(m, "pcscf_is_registered", table, move |ctx: &mut Ctx, (): &()| rc(me.current(ctx).is_some()));
         let me = self.clone();
-        reg.export(m, "pcscf_follows_service_routes", table, move |ctx: &mut Ctx, _: &()| {
+        reg.export(m, "pcscf_follows_service_routes", table, move |ctx: &mut Ctx, (): &()| {
             let Some(ue) = me.current(ctx) else { return -1 };
             if ctx.msg.parse_headers(HdrFlags::EOH).is_err() {
                 return -1;
@@ -266,7 +266,7 @@ impl Module for RegistrarPcscf {
             rc(given == want)
         });
         let me = self.clone();
-        reg.export(m, "pcscf_force_service_routes", table, move |ctx: &mut Ctx, _: &()| {
+        reg.export(m, "pcscf_force_service_routes", table, move |ctx: &mut Ctx, (): &()| {
             let Some(ue) = me.current(ctx) else { return -1 };
             if ue.service_routes.is_empty() || ctx.msg.parse_headers(HdrFlags::EOH).is_err() {
                 return -1;

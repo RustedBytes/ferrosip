@@ -2,7 +2,7 @@
 //!
 //! The driver resolves the next hop into an ordered list. The INVITE goes
 //! to the first target; it moves to the next one (new transaction: new
-//! branch and CSeq, same Call-ID and From tag) on a transport error, a
+//! branch and `CSeq`, same Call-ID and From tag) on a transport error, a
 //! transaction timeout, a 503 before any provisional other than 100, or —
 //! when more targets remain — no response at all within
 //! `failover_timeout_ms`.

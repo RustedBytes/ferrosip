@@ -178,7 +178,7 @@ impl Qos {
             aar.add(c);
         }
         let (data, ty) = sub.unwrap_or_else(|| {
-            let from = ctx.msg.get(HdrKind::From).map(|h| String::from_utf8_lossy(sip_parser::uri::name_addr(h.body).0).into_owned()).unwrap_or_default();
+            let from = ctx.msg.get(HdrKind::From).map_or_default(|h| String::from_utf8_lossy(sip_parser::uri::name_addr(h.body).0).into_owned());
             (from, 2)
         });
         aar.add(Avp::group(SUBSCRIPTION_ID, None, vec![Avp::u32(SUBSCRIPTION_ID_TYPE, None, ty), Avp::str(SUBSCRIPTION_ID_DATA, None, &data)]));
@@ -209,7 +209,10 @@ impl Module for Qos {
     }
 
     fn functions(&self) -> Option<Vec<sip_core::sig::FnSig>> {
-        use sip_core::sig::{ArgTy::*, Param, Ret, arg, ctx, opt, sig};
+        use sip_core::sig::{
+            ArgTy::{Enum, Int, Str},
+            Param, Ret, arg, ctx, opt, sig,
+        };
         const AAR: &[Param] = &[arg("direction", Enum(&["orig", "term"])).lit(), opt("subscription_id", Str), opt("subscription_type", Int)];
         Some(vec![
             sig(
@@ -248,6 +251,7 @@ impl Module for Qos {
     }
 
     fn register(self: Arc<Self>, reg: &mut Registry) -> Result<(), String> {
+        type AarArgs = (String, Option<(DynStr, Option<DynStr>)>);
         let peers = cdp(reg, "ims_qos")?;
         // ASR from the PCRF: the bearer is gone, end the call.
         let me = self.clone();
@@ -285,7 +289,6 @@ impl Module for Qos {
         }
         let _ = self.hub.set(reg.hub.clone());
         let me = self.clone();
-        type AarArgs = (String, Option<(DynStr, Option<DynStr>)>);
         reg.export(
             "ims_qos",
             "Rx_AAR",
@@ -308,7 +311,7 @@ impl Module for Qos {
             "ims_qos",
             "Rx_STR",
             |a: &[Arg]| sip_core::want_args(a, 0),
-            move |ctx: &mut Ctx, _: &()| {
+            move |ctx: &mut Ctx, (): &()| {
                 let _ = ctx.msg.parse_headers(HdrFlags::EOH);
                 let Some(c) = ctx.msg.get(HdrKind::CallId).map(|h| String::from_utf8_lossy(h.body).into_owned()) else { return -1 };
                 let had = me.sessions.get_cloned(&c).is_some();

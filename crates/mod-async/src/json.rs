@@ -32,7 +32,7 @@ fn parse(s: &str) -> Option<Value> {
 
 #[derive(Default)]
 pub struct Jansson {
-    /// "json" or "jansson" (same functions, json only has json_get_field).
+    /// "json" or "jansson" (same functions, json only has `json_get_field`).
     name: &'static str,
 }
 
@@ -62,7 +62,10 @@ impl Module for Jansson {
     }
 
     fn functions(&self) -> Option<Vec<FnSig>> {
-        use sip_core::sig::{ArgTy::*, Ret, arg, ctx, sig};
+        use sip_core::sig::{
+            ArgTy::{Enum, Str, Var},
+            Ret, arg, ctx, sig,
+        };
         const TYPES: &[&str] = &["string", "integer", "real", "true", "false", "null", "object", "array"];
         const FIELD: &[Param] = &[arg("json", Str), arg("field", Str), arg("result", Var)];
         const GET: &[Param] = &[arg("path", Str).eg("\"a.b[0]\""), arg("json", Str), arg("result", Var)];
@@ -85,6 +88,18 @@ impl Module for Jansson {
     }
 
     fn register(self: Arc<Self>, reg: &mut Registry) -> Result<(), String> {
+        // The xavp argument: a bare name (Kamailio's form) or "$xavp(name)",
+        // which a script string brings as a format holding the variable.
+        fn xavp_name(a: &Arg) -> Result<String, String> {
+            match a {
+                Arg::Str(s) => Ok(s.trim_start_matches("$xavp(").trim_end_matches(')').to_string()),
+                Arg::Fmt(f) => match f.0.as_slice() {
+                    [FmtPart::Pv(p)] if p.name == "xavp" => Ok(p.param.name.clone()),
+                    _ => Err("expected an xavp name or \"$xavp(name)\"".into()),
+                },
+                Arg::Int(_) => Err("expected an xavp name or \"$xavp(name)\"".into()),
+            }
+        }
         let m = self.name;
         let field = |ctx: &mut Ctx, (j, f, dst): &(DynStr, DynStr, PvRef)| {
             let (j, f) = (j.eval(ctx).into_owned(), f.eval(ctx).into_owned());
@@ -145,18 +160,6 @@ impl Module for Jansson {
                 }
                 set_out(ctx, doc, Val::Str(root.to_string()))
             });
-        }
-        // The xavp argument: a bare name (Kamailio's form) or "$xavp(name)",
-        // which a script string brings as a format holding the variable.
-        fn xavp_name(a: &Arg) -> Result<String, String> {
-            match a {
-                Arg::Str(s) => Ok(s.trim_start_matches("$xavp(").trim_end_matches(')').to_string()),
-                Arg::Fmt(f) => match f.0.as_slice() {
-                    [FmtPart::Pv(p)] if p.name == "xavp" => Ok(p.param.name.clone()),
-                    _ => Err("expected an xavp name or \"$xavp(name)\"".into()),
-                },
-                Arg::Int(_) => Err("expected an xavp name or \"$xavp(name)\"".into()),
-            }
         }
         // jansson_xdecode(json, xavp): an object → one item, an array of
         // objects → one item each (in order).

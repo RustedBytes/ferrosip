@@ -65,7 +65,7 @@ pub fn compile_file(path: &Path, env: &Env) -> Result<Output, Errors> {
 /// compiled in the entry's namespace, after it.
 pub fn compile_with(path: &Path, extra: &[PathBuf], env: &Env) -> Result<Output, Errors> {
     let (mut sources, files) = load(path)?;
-    let same = |a: &Path, b: &Path| a.canonicalize().ok().is_some_and(|x| b.canonicalize().ok() == Some(x));
+    let same = |a: &Path, b: &Path| a.canonicalize().is_ok_and(|x| b.canonicalize().ok() == Some(x));
     // A test file that is the routing itself (or one it imports) is already in.
     for p in extra.iter().filter(|p| !files.iter().any(|f| same(f, p))) {
         let text = std::fs::read_to_string(p).map_err(|e| Errors(vec![format!("{}: {e}", p.display())]))?;
@@ -79,7 +79,7 @@ pub fn compile_with(path: &Path, extra: &[PathBuf], env: &Env) -> Result<Output,
 pub fn load(path: &Path) -> Result<(Vec<compile::Source>, Vec<PathBuf>), Errors> {
     let read = |p: &Path| std::fs::read_to_string(p).map_err(|e| Errors(vec![format!("{}: {e}", p.display())]));
     let entry = parse_source(&path.display().to_string(), "", read(path)?)?;
-    let dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
+    let dir = path.parent().map_or_default(Path::to_path_buf);
     let mut files = vec![path.to_path_buf()];
     let mut sources = vec![];
     let mut errs = vec![];
@@ -125,7 +125,7 @@ mod tests {
     use super::*;
 
     /// The main example of the design document, almost verbatim.
-    const DOC: &str = r#"import txn, location, auth, nat, media
+    const DOC: &str = r"import txn, location, auth, nat, media
 import { features } from config
 
 flag NATED            // named flags, the compiler assigns bits
@@ -175,7 +175,7 @@ fn invite(msg: Request) -> Action {
 on reply(r: Reply) where r.code in 180..183 {
     if r.has_sdp { media.answer(r) }
 }
-"#;
+";
 
     #[test]
     fn parses_the_design_example() {
@@ -271,7 +271,7 @@ on reply(r: Reply) where r.code in 180..183 {
             ("route main(msg: Request) {\n    let x = \"a\\é\"\n}\n", "unknown escape \\é"),
             ("route main(msg: Request) {\n    let x = 1 \u{a0} 2\n}\n", "unexpected character"),
         ] {
-            let e = compile_source("t.fsr", src, &Env::default()).err().map(|e| e.to_string()).unwrap_or_default();
+            let e = compile_source("t.fsr", src, &Env::default()).err().map_or_default(|e| e.to_string());
             assert!(e.contains(msg) && e.contains("t.fsr:2:"), "{e}");
         }
         // A span that is not on character boundaries still renders.
@@ -285,7 +285,7 @@ on reply(r: Reply) where r.code in 180..183 {
     #[test]
     fn interpolation_hole_spans_are_exact() {
         let src = "route main(msg: Request) {\n    let x = \"\\n\\{é\\} {€€}\"\n}\n";
-        let e = compile_source("t.fsr", src, &Env::default()).err().map(|e| e.to_string()).unwrap_or_default();
+        let e = compile_source("t.fsr", src, &Env::default()).err().map_or_default(|e| e.to_string());
         // The hole holds `€€`, which is not an expression: the error points at it.
         let at = src.find('€').unwrap_or_default();
         let (line, col) = lexer::line_col(src, at);

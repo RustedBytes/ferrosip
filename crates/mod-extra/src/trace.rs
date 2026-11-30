@@ -8,7 +8,7 @@
 //!   ~32 s after the last traced message, 180 s for INVITE; d: 12 h).
 //!   `sip_trace_mode("m"|"t"|"d")` sets the mode for `sip_trace()` without one.
 //! - `trace_flag` (Kamailio 4.x style `setflag(22)`): a request carrying the
-//!   flag when ferrosip first sends something for it (t_relay, a reply) is
+//!   flag when ferrosip first sends something for it (`t_relay`, a reply) is
 //!   traced as a transaction, with no `sip_trace()` call needed.
 //! - `hlog([correlation_id,] message)` sends a HEP log record.
 //!
@@ -110,7 +110,7 @@ pub struct Hep<'a> {
     pub correlation: Option<&'a str>,
 }
 
-/// A HEPv3 packet; `None` if it would not fit HEP's 16-bit lengths
+/// A `HEPv3` packet; `None` if it would not fit HEP's 16-bit lengths
 /// (a payload of more than about 64 KB).
 pub fn hep3(h: &Hep<'_>, payload: &[u8]) -> Option<Vec<u8>> {
     let Hep { src, dst, tcp, proto_type, capture_id, auth, correlation } = *h;
@@ -237,7 +237,7 @@ impl SipTrace {
     fn trace_ctx(&self, ctx: &mut Ctx<'_, '_>, mode: char, correlation: Option<String>, to: Option<SocketAddr>) -> i32 {
         let Some(to) = to.or_else(|| self.default_to()) else { return -1 };
         let _ = ctx.msg.parse_headers(sip_parser::HdrFlags::EOH);
-        let callid = ctx.msg.get(HdrKind::CallId).map(|h| String::from_utf8_lossy(h.body).into_owned()).unwrap_or_default();
+        let callid = ctx.msg.get(HdrKind::CallId).map_or_default(|h| String::from_utf8_lossy(h.body).into_owned());
         let corr = correlation.unwrap_or_else(|| callid.clone());
         if ctx.ext::<InTraced>().is_none() {
             let src = ctx.src;
@@ -372,7 +372,10 @@ impl Module for SipTrace {
     }
 
     fn functions(&self) -> Option<Vec<FnSig>> {
-        use sip_core::sig::{ArgTy::*, Ret, arg, ctx, opt, sig};
+        use sip_core::sig::{
+            ArgTy::{Enum, Str, Uri},
+            Ret, arg, ctx, opt, sig,
+        };
         const MODES: &[&str] = &["message", "transaction", "dialog"];
         const TRACE: &[Param] = &[opt("to", Uri).lit().eg("\"sip:127.0.0.1:9060\""), opt("correlation_id", Str), opt("mode", Enum(MODES))];
         const MODE: &[Param] = &[arg("mode", Enum(MODES))];
@@ -470,12 +473,11 @@ impl Module for SipTrace {
                 }
             },
             move |ctx: &mut Ctx, (corr, text): &(Option<DynStr>, DynStr)| {
-                let corr = match corr {
-                    Some(c) => c.eval(ctx).into_owned(),
-                    None => {
-                        let _ = ctx.msg.parse_headers(sip_parser::HdrFlags::EOH);
-                        ctx.msg.get(HdrKind::CallId).map(|h| String::from_utf8_lossy(h.body).into_owned()).unwrap_or_default()
-                    }
+                let corr = if let Some(c) = corr {
+                    c.eval(ctx).into_owned()
+                } else {
+                    let _ = ctx.msg.parse_headers(sip_parser::HdrFlags::EOH);
+                    ctx.msg.get(HdrKind::CallId).map_or_default(|h| String::from_utf8_lossy(h.body).into_owned())
                 };
                 let t = text.eval(ctx).into_owned();
                 let Some(to) = me.default_to() else { return -1 };
@@ -571,9 +573,9 @@ mod tests {
         assert_eq!(u16::from_be_bytes([p[4], p[5]]) as usize, p.len());
         assert!(p.windows(3).any(|w| w == b"cid") && p.ends_with(b"SIP"));
         // The lengths are 16 bits: a bigger record is refused, not wrapped.
-        let big = hep3(&h, &[b'x'; 65_000]).unwrap();
+        let big = hep3(&h, &vec![b'x'; 65_000]).unwrap();
         assert_eq!(usize::from(u16::from_be_bytes([big[4], big[5]])), big.len());
-        assert!(hep3(&h, &[b'x'; 70_000]).is_none());
+        assert!(hep3(&h, &vec![b'x'; 70_000]).is_none());
     }
 }
 
@@ -608,8 +610,8 @@ mod hep_tests {
         chunk(&mut out, 0x0f, b"abc").unwrap();
         assert_eq!(out, [0, 0, 0, 0x0f, 0, 9, b'a', b'b', b'c']);
         let mut out = Vec::new();
-        assert!(chunk(&mut out, 15, &[0; 65_529]).is_some(), "6 + 65529 = 65535 fits");
-        assert!(chunk(&mut vec![], 15, &[0; 65_530]).is_none());
+        assert!(chunk(&mut out, 15, &vec![0; 65_529]).is_some(), "6 + 65529 = 65535 fits");
+        assert!(chunk(&mut vec![], 15, &vec![0; 65_530]).is_none());
         assert_eq!(&out[4..6], &[0xff, 0xff]);
     }
 
@@ -714,7 +716,7 @@ mod send_tests {
         }
     }
 
-    /// A SipTrace that sends to `c` from a loopback socket (no register()).
+    /// A `SipTrace` that sends to `c` from a loopback socket (no `register()`).
     fn tracer(c: &Collector) -> SipTrace {
         let t = SipTrace::default();
         t.sock.set(UdpSocket::bind("127.0.0.1:0").unwrap()).unwrap();
@@ -743,7 +745,7 @@ mod send_tests {
         let p = c.packets();
         assert_eq!(p.len(), 1);
         assert!(p[0].starts_with(b"HEP3") && has(&p[0], b"secret") && has(&p[0], b"corr") && p[0].ends_with(b"INVITE"));
-        t.send(c.addr(), rec(1), &[b'x'; 70_000]);
+        t.send(c.addr(), rec(1), &vec![b'x'; 70_000]);
         assert!(c.packets().is_empty(), "too big for HEP: not sent");
         t.hep.store(false, Ordering::Relaxed);
         t.send(c.addr(), rec(1), b"INVITE");

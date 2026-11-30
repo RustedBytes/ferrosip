@@ -1,6 +1,6 @@
 //! `msilo` — store MESSAGEs for offline users and deliver them when they
-//! register (table `silo`: src_addr, dst_addr, username, domain, inc_time,
-//! exp_time, ctype, body).
+//! register (table `silo`: `src_addr`, `dst_addr`, username, domain, `inc_time`,
+//! `exp_time`, ctype, body).
 //!
 //! `m_store([owner])` stores the current MESSAGE (the script then usually
 //! answers 202); `m_dump([owner])`, called for a REGISTER after `save()`,
@@ -22,6 +22,7 @@ use sip_core::{Arg, Ctx, Module, Outbound, Registry};
 use sip_db::DbVal;
 use sip_parser::uri::{name_addr, split_list};
 use sip_parser::{HdrFlags, HdrKind, Method};
+use std::fmt::Write as _;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -42,7 +43,7 @@ impl Default for Msilo {
         Self {
             db_url: Mutex::new(None),
             table: Mutex::new("silo".into()),
-            expire: AtomicU64::new(259200),
+            expire: AtomicU64::new(259_200),
             clean_period: AtomicU64::new(60),
             add_date: AtomicBool::new(true),
             max_messages: AtomicU64::new(0),
@@ -77,15 +78,15 @@ fn http_date(t: u64) -> String {
     let wd = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"][(days % 7) as usize];
     // Civil from days (Howard Hinnant).
     // days < 2^48 for any u64 t: always fits.
-    let z = i64::try_from(days).unwrap_or_default() + 719468;
-    let era = z.div_euclid(146097);
-    let doe = z - era * 146097;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let z = i64::try_from(days).unwrap_or_default() + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
     let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
     let mp = (5 * doy + 2) / 153;
     let d = doy - (153 * mp + 2) / 5 + 1;
     let mo = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = yoe + era * 400 + if mo <= 2 { 1 } else { 0 };
+    let y = yoe + era * 400 + i64::from(mo <= 2);
     let mon = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"][usize::try_from(mo - 1).unwrap_or_default()]; // mo is 1..=12
     format!("{wd}, {d:02} {mon} {y} {h:02}:{m:02}:{s:02} GMT")
 }
@@ -104,15 +105,14 @@ impl Msilo {
         let Some(owner) = owner else { return -1 };
         let (user, dom) = user_domain(&owner);
         let s = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
-        let src = ctx.msg.get(HdrKind::From).map(|h| s(name_addr(h.body).0)).unwrap_or_default();
-        let dst = ctx.msg.get(HdrKind::To).map(|h| s(name_addr(h.body).0)).unwrap_or_default();
+        let src = ctx.msg.get(HdrKind::From).map_or_default(|h| s(name_addr(h.body).0));
+        let dst = ctx.msg.get(HdrKind::To).map_or_default(|h| s(name_addr(h.body).0));
         let ctype = ctx
             .msg
             .headers
             .iter()
             .find(|h| h.name.eq_ignore_ascii_case(b"content-type") || h.name.eq_ignore_ascii_case(b"c"))
-            .map(|h| s(h.body))
-            .unwrap_or_else(|| "text/plain".into());
+            .map_or_else(|| "text/plain".into(), |h| s(h.body));
         let body = s(&ctx.body());
         let max = self.max_messages.load(Ordering::Relaxed);
         let table = lock(&self.table).clone();
@@ -179,7 +179,7 @@ impl Msilo {
             if self.add_date.load(Ordering::Relaxed)
                 && let Ok(inc) = u64::try_from(inc.int().unwrap_or(0))
             {
-                h.push_str(&format!("Date: {}\r\n", http_date(inc)));
+                let _ = write!(h, "Date: {}\r\n", http_date(inc));
             }
             let req = UacRequest {
                 method: "MESSAGE".into(),
@@ -250,7 +250,7 @@ impl Module for Msilo {
     }
 
     fn functions(&self) -> Option<Vec<sip_core::sig::FnSig>> {
-        use sip_core::sig::{ArgTy::*, Param, Ret, ctx, opt, sig};
+        use sip_core::sig::{ArgTy::Uri, Param, Ret, ctx, opt, sig};
         const OWNER: &[Param] = &[opt("owner", Uri)];
         Some(vec![
             sig("m_store", "store", OWNER, Ret::Bool, "Store this MESSAGE for later delivery to owner (default: the R-URI)"),
@@ -366,13 +366,13 @@ mod tests {
     impl DbConn for MemDb {
         fn query(&self, _: &str, cols: &[&str], filter: Filter<'_>) -> Result<Rows, DbError> {
             let rows = lock(&self.0).iter().filter(|r| Self::matches(r, filter)).map(|r| cols.iter().map(|c| Self::col(r, c)).collect()).collect();
-            Ok(Rows { cols: cols.iter().map(|c| c.to_string()).collect(), rows })
+            Ok(Rows { cols: cols.iter().map(std::string::ToString::to_string).collect(), rows })
         }
         fn insert(&self, _: &str, cols: &[&str], vals: &[DbVal]) -> Result<(), DbError> {
             let mut t = lock(&self.0);
             let id = i64::try_from(t.len()).unwrap().checked_add(1).unwrap();
             let mut row = vec![("id".to_string(), DbVal::Int(id))];
-            row.extend(cols.iter().map(|c| c.to_string()).zip(vals.iter().cloned()));
+            row.extend(cols.iter().map(std::string::ToString::to_string).zip(vals.iter().cloned()));
             t.push(row);
             Ok(())
         }

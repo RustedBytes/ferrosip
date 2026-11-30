@@ -131,7 +131,7 @@ impl Module for Enum {
     }
 
     fn functions(&self) -> Option<Vec<FnSig>> {
-        use sip_core::sig::{ArgTy::*, Ret, arg, hidden, opt, sig};
+        use sip_core::sig::{ArgTy::Str, Ret, arg, hidden, opt, sig};
         const OPT2: &[Param] = &[opt("suffix", Str).eg("\"e164.arpa.\""), opt("service", Str).eg("\"e2u+sip\"")];
         const NUMBER: &[Param] = &[arg("number", Str).eg("\"+4930123\""), opt("suffix", Str).eg("\"e164.arpa.\""), opt("service", Str).eg("\"e2u+sip\"")];
         Some(vec![
@@ -190,7 +190,7 @@ impl Module for Enum {
         reg.export("enum", "is_from_user_enum", opt2, move |ctx: &mut Ctx, (sfx, svc): &(Option<DynStr>, Option<DynStr>)| {
             let (sfx, svc) = (sfx.as_ref().map(|s| s.eval(ctx).into_owned()), svc.as_ref().map(|s| s.eval(ctx).into_owned()));
             let _ = ctx.msg.parse_headers(sip_parser::HdrFlags::EOH);
-            let from = ctx.msg.get(sip_parser::HdrKind::From).map(|h| sip_parser::uri::name_addr(h.body).0.to_vec()).unwrap_or_default();
+            let from = ctx.msg.get(sip_parser::HdrKind::From).map_or_default(|h| sip_parser::uri::name_addr(h.body).0.to_vec());
             let Some(user) = sip_parser::parse_uri(&from).and_then(|u| u.user).map(|u| String::from_utf8_lossy(u).into_owned()) else { return -1 };
             match me.lookup(&user, sfx, svc) {
                 Some(u) => rc(sip_core::net::is_myself(ctx.net, &u)),

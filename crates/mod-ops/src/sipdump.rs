@@ -137,7 +137,7 @@ fn len16(n: usize) -> [u8; 2] {
     u16::try_from(n).unwrap_or(u16::MAX).to_be_bytes()
 }
 
-/// One pcap record (LINKTYPE_RAW): IP header + UDP or TCP header + data.
+/// One pcap record (`LINKTYPE_RAW)`: IP header + UDP or TCP header + data.
 /// A packet over the snap length (65535, as IP allows) is captured up to
 /// it, with its real length as the original length.
 fn pcap(r: &Rec) -> Vec<u8> {
@@ -194,7 +194,7 @@ fn pcap(r: &Rec) -> Vec<u8> {
 /// Create a dump file starting with `header`. A failure is logged, once
 /// until a file can be created again (it is retried on every record).
 fn open(path: &str, header: &[u8], failing: &mut bool) -> Option<File> {
-    match File::create(path).and_then(|mut f| f.write_all(header).map(|_| f)) {
+    match File::create(path).and_then(|mut f| f.write_all(header).map(|()| f)) {
         Ok(f) => {
             *failing = false;
             Some(f)
@@ -254,13 +254,13 @@ impl SipDump {
                         (data_failed, pc_failed) = (false, false);
                     }
                     if let Some(f) = data.as_mut()
-                        && let Err(e) = f.write_all(&text(&r)).and_then(|_| f.flush())
+                        && let Err(e) = f.write_all(&text(&r)).and_then(|()| f.flush())
                         && !std::mem::replace(&mut data_failed, true)
                     {
                         sip_core::log::log(sip_core::log::L_ERR, &format!("sipdump: write to {base}.data: {e}"));
                     }
                     if let Some(f) = pc.as_mut()
-                        && let Err(e) = f.write_all(&pcap(&r)).and_then(|_| f.flush())
+                        && let Err(e) = f.write_all(&pcap(&r)).and_then(|()| f.flush())
                         && !std::mem::replace(&mut pc_failed, true)
                     {
                         sip_core::log::log(sip_core::log::L_ERR, &format!("sipdump: write to {base}.pcap: {e}"));
@@ -307,7 +307,7 @@ impl Module for SipDump {
     }
 
     fn functions(&self) -> Option<Vec<FnSig>> {
-        use sip_core::sig::{ArgTy::*, Ret, arg, ctx, sig};
+        use sip_core::sig::{ArgTy::Str, Ret, arg, ctx, sig};
         const TAG: &[Param] = &[arg("tag", Str)];
         Some(vec![sig("sipdump_send", "send", TAG, Ret::Void, "Write this message to the dump with `tag` (even when dumping is off)").allowed(ctx::ANY)])
     }

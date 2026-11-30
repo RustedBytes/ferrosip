@@ -182,7 +182,7 @@ impl Module for Evapi {
     }
 
     fn functions(&self) -> Option<Vec<FnSig>> {
-        use sip_core::sig::{ArgTy::*, Ret, arg, ctx, hidden, sig};
+        use sip_core::sig::{ArgTy::Str, Ret, arg, ctx, hidden, sig};
         const DATA: &[Param] = &[arg("data", Str)];
         const TAGGED: &[Param] = &[arg("data", Str), arg("tag", Str)];
         const TAG: &[Param] = &[arg("tag", Str)];
@@ -263,7 +263,7 @@ impl Module for Evapi {
             "evapi",
             "evapi_close",
             |a: &[Arg]| sip_core::want_args(a, 0),
-            |ctx: &mut Ctx, _: &()| {
+            |ctx: &mut Ctx, (): &()| {
                 let Some(EvSlot(slot, e)) = ctx.ext::<EvSlot>() else { return -1 };
                 *lock(slot) = Some(EvCtx { close: true, ..e.clone() });
                 1
@@ -294,7 +294,7 @@ impl Module for Evapi {
                     let me = self.clone();
                     let spawned = std::thread::Builder::new().name("evapi-client".into()).spawn(move || {
                         sip_core::panic::expendable();
-                        me.serve(s, addr)
+                        me.serve(s, addr);
                     });
                     // The connection is dropped (closed).
                     if let Err(e) = spawned {

@@ -4,14 +4,14 @@
 use crate::expose::Ty;
 
 /// `sysconf(_SC_CLK_TCK)`, which glibc and musl both take from the kernel's
-/// AT_CLKTCK auxiliary vector entry: read here from /proc/self/auxv
-/// instead of through FFI. 100 (USER_HZ on every Linux port) if it can't be read.
+/// `AT_CLKTCK` auxiliary vector entry: read here from /proc/self/auxv
+/// instead of through FFI. 100 (`USER_HZ` on every Linux port) if it can't be read.
 fn ticks_per_second() -> f64 {
     std::fs::read("/proc/self/auxv").ok().and_then(|auxv| clk_tck(&auxv)).map_or(100.0, |t| t as f64)
 }
 
-/// AT_CLKTCK from a raw auxv: (type, value) pairs of native-endian words,
-/// ended by AT_NULL.
+/// `AT_CLKTCK` from a raw auxv: (type, value) pairs of native-endian words,
+/// ended by `AT_NULL`.
 fn clk_tck(auxv: &[u8]) -> Option<u64> {
     const AT_NULL: usize = 0;
     const AT_CLKTCK: usize = 17;
@@ -30,7 +30,7 @@ fn clk_tck(auxv: &[u8]) -> Option<u64> {
 
 /// Fields of /proc/self/stat after the `(comm)` (field 3 is index 0).
 fn stat_fields(stat: &str) -> Vec<&str> {
-    stat.rsplit_once(')').map(|(_, rest)| rest.split_whitespace().collect()).unwrap_or_default()
+    stat.rsplit_once(')').map_or_default(|(_, rest)| rest.split_whitespace().collect())
 }
 
 fn boot_time() -> Option<f64> {

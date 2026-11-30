@@ -42,7 +42,9 @@ impl B {
             }
             B::List(l) => {
                 out.push(b'l');
-                l.iter().for_each(|x| x.encode(out));
+                for x in l {
+                    x.encode(out);
+                }
                 out.push(b'e');
             }
             B::Dict(d) => {

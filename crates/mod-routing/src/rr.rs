@@ -163,7 +163,10 @@ impl Module for Rr {
     }
 
     fn functions(&self) -> Option<Vec<FnSig>> {
-        use sip_core::sig::{ArgTy::*, Ret, arg, ctx, opt, sig};
+        use sip_core::sig::{
+            ArgTy::{Enum, Str},
+            Ret, arg, ctx, opt, sig,
+        };
         const PARAMS: &[Param] = &[opt("params", Str).eg("\";p=1\"")];
         const PRESET: &[Param] = &[arg("address", Str).eg("\"127.0.0.1:5060\""), opt("second", Str).eg("\"10.0.0.1:5060\"")];
         const ADDRESS: &[Param] = &[arg("address", Str).eg("\"127.0.0.1:5060\"")];
@@ -212,7 +215,7 @@ impl Module for Rr {
                 }
             },
             move |ctx: &mut Ctx, p: &Option<DynStr>| {
-                let extra = p.as_ref().map(|p| p.eval(ctx).into_owned()).unwrap_or_default();
+                let extra = p.as_ref().map_or_default(|p| p.eval(ctx).into_owned());
                 let double = me.double.load(Ordering::Relaxed);
                 me.add(ctx, RrKind::Auto { double }, &extra)
             },
@@ -265,20 +268,20 @@ impl Module for Rr {
             m,
             "remove_record_route",
             |a: &[Arg]| want_args(a, 0),
-            |ctx: &mut Ctx, _: &()| {
+            |ctx: &mut Ctx, (): &()| {
                 if let Some(rr) = ctx.ext_get_mut::<RecordRoute>() {
                     rr.0.clear();
                 }
                 1
             },
         );
-        reg.export(m, "loose_route", |a: &[Arg]| want_args(a, 0), |ctx: &mut Ctx, _: &()| Rr::loose_route(ctx));
+        reg.export(m, "loose_route", |a: &[Arg]| want_args(a, 0), |ctx: &mut Ctx, (): &()| Rr::loose_route(ctx));
         // loose_route_preloaded(): only for initial requests (no To tag).
         reg.export(
             m,
             "loose_route_preloaded",
             |a: &[Arg]| want_args(a, 0),
-            |ctx: &mut Ctx, _: &()| {
+            |ctx: &mut Ctx, (): &()| {
                 let has_totag =
                     ctx.msg.parse_headers(HdrFlags::EOH).is_ok() && ctx.msg.get(HdrKind::To).is_some_and(|h| param(name_addr(h.body).1, b"tag").is_some());
                 if has_totag { -1 } else { Rr::loose_route(ctx) }
@@ -352,7 +355,7 @@ impl Module for PathMod {
     }
 
     fn functions(&self) -> Option<Vec<FnSig>> {
-        use sip_core::sig::{ArgTy::*, Ret, ctx, opt, sig};
+        use sip_core::sig::{ArgTy::Str, Ret, ctx, opt, sig};
         const USER: &[Param] = &[opt("user", Str)];
         Some(vec![
             sig("add_path", "add", USER, Ret::Bool, "Add a Path header for this proxy to a REGISTER (with this user part)").allowed(ctx::REQUEST),
@@ -401,7 +404,7 @@ mod tests {
         FakeNet(vec!["192.0.2.10:5060".parse().unwrap()])
     }
 
-    /// loose_route() on a BYE with `routes` (header lines); returns the
+    /// `loose_route()` on a BYE with `routes` (header lines); returns the
     /// code, the next hop, the Route lines left and the consumed params.
     fn route(routes: &str) -> (i32, Option<Dest>, Vec<String>, Option<String>) {
         let net = us();

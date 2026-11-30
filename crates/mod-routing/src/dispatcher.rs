@@ -91,7 +91,7 @@ struct Set {
 }
 
 type Sets = BTreeMap<i32, Arc<Set>>;
-/// ds_is_from_list([group[, mode[, uri]]])
+/// `ds_is_from_list`([group[, mode[, uri]]])
 type FromListArgs = (Option<DynInt>, Option<DynInt>, Option<DynStr>);
 
 pub struct Dispatcher {
@@ -166,8 +166,8 @@ fn parse_list(text: &str) -> Result<Vec<Row>, String> {
         let bad = || format!("dispatcher list line {}: {line:?}", n.saturating_add(1));
         let setid = f.next().and_then(|s| s.parse().ok()).ok_or_else(bad)?;
         let uri = f.next().ok_or_else(bad)?.to_string();
-        let flags = f.next().map_or(Ok(0), |s| s.parse()).map_err(|_| bad())?;
-        let prio = f.next().map_or(Ok(0), |s| s.parse()).map_err(|_| bad())?;
+        let flags = f.next().map_or(Ok(0), str::parse).map_err(|_| bad())?;
+        let prio = f.next().map_or(Ok(0), str::parse).map_err(|_| bad())?;
         let attrs = f.collect::<Vec<_>>().join(" ").trim_matches('"').to_string();
         out.push((setid, uri, flags, prio, attrs));
     }
@@ -186,8 +186,8 @@ impl Dispatcher {
             return Ok(rows
                 .into_iter()
                 .filter_map(|r| {
-                    let i = |k: usize| r.get(k).and_then(|v| v.int()).unwrap_or(0);
-                    let dest = || r.get(1).map(|v| v.text()).unwrap_or_default();
+                    let i = |k: usize| r.get(k).and_then(sip_db::DbVal::int).unwrap_or(0);
+                    let dest = || r.get(1).map_or_default(sip_db::DbVal::text);
                     let (Ok(setid), Ok(flags), Ok(prio)) = (i32::try_from(i(0)), u8::try_from(i(2)), i32::try_from(i(3))) else {
                         sip_core::log::log(
                             sip_core::log::L_ERR,
@@ -195,7 +195,7 @@ impl Dispatcher {
                         );
                         return None;
                     };
-                    Some((setid, dest(), flags, prio, r.get(4).map(|v| v.text()).unwrap_or_default()))
+                    Some((setid, dest(), flags, prio, r.get(4).map_or_default(sip_db::DbVal::text)))
                 })
                 .collect());
         }
@@ -229,7 +229,7 @@ impl Dispatcher {
                 oks: AtomicU32::new(0),
                 load: AtomicU32::new(prev_dst.as_ref().map_or(0, |d| d.load.load(Ordering::Relaxed))),
                 maxload,
-                lat: Mutex::new(prev_dst.as_ref().map(|d| *lock(&d.lat)).unwrap_or_default()),
+                lat: Mutex::new(prev_dst.as_ref().map_or_default(|d| *lock(&d.lat))),
             };
             by_set.entry(setid).or_default().push(Arc::new(dst));
         }
@@ -412,7 +412,7 @@ impl Dispatcher {
             items.remove(0);
         }
         let Some(item) = items.first() else { return -1 };
-        let uri = item.get("uri").map(|v| v.as_str().into_owned()).unwrap_or_default();
+        let uri = item.get("uri").map_or_default(|v| v.as_str().into_owned());
         let grp = item.get("grp").and_then(Val::as_int).and_then(|g| i32::try_from(g).ok()).unwrap_or(0);
         // alg 10: the load moves to the next destination (ds_load_update).
         if let Some(cid) = Self::callid(ctx)
@@ -446,7 +446,7 @@ impl Dispatcher {
         }
     }
 
-    /// The call ended (dialog terminated, ds_load_unset).
+    /// The call ended (dialog terminated, `ds_load_unset`).
     fn load_unset(&self, callid: &str) -> bool {
         let Some((s, u)) = lock(&self.calls).remove(callid) else { return false };
         if let Some(d) = self.dst_of(s, &u) {
@@ -571,7 +571,7 @@ To: <{}>\r\nCall-ID: ds-event\r\nCSeq: 1 OPTIONS\r\nContent-Length: 0\r\n\r\n",
                             l.add(sent.elapsed().as_secs_f64() * 1000.0, alpha);
                         }
                     }
-                    me.probe_result(&dd, code)
+                    me.probe_result(&dd, code);
                 };
                 if tm.t_uac(req, Some(Box::new(cb))).is_err() {
                     self.probe_result(d, 500);
@@ -622,7 +622,7 @@ To: <{}>\r\nCall-ID: ds-event\r\nCSeq: 1 OPTIONS\r\nContent-Length: 0\r\n\r\n",
         json!({"RECORDS": sets})
     }
 
-    /// ds_is_from_list([group[, mode[, uri]]]): address, port and protocol
+    /// `ds_is_from_list`([group[, mode[, uri]]]): address, port and protocol
     /// must match; mode bit 1 ignores the port, bit 2 the protocol. A match
     /// sets `setid_pvname` / `attrs_pvname`.
     fn is_from_list(&self, ctx: &mut Ctx<'_, '_>, group: i64, mode: i64, uri: Option<String>) -> i32 {
@@ -689,7 +689,10 @@ impl Module for Dispatcher {
     }
 
     fn functions(&self) -> Option<Vec<FnSig>> {
-        use sip_core::sig::{ArgTy::*, Ret, arg, ctx, opt, sig};
+        use sip_core::sig::{
+            ArgTy::{Int, Str, Uri},
+            Ret, arg, ctx, opt, sig,
+        };
         const SELECT: &[Param] = &[arg("set", Int), arg("alg", Int).eg("4"), opt("limit", Int)];
         const STATE: &[Param] = &[opt("state", Str).lit().eg("\"ip\"")];
         const FROM: &[Param] = &[opt("set", Int), opt("mode", Int).eg("0"), opt("uri", Uri)];
@@ -795,15 +798,15 @@ impl Module for Dispatcher {
             reg.export(m, name, sel_fix, move |ctx: &mut Ctx, a: &Vec<DynInt>| me.select_dst(ctx, a, mode));
         }
         let me = self.clone();
-        reg.export(m, "ds_next_dst", |a: &[Arg]| want_args(a, 0), move |ctx: &mut Ctx, _: &()| me.next(ctx, false));
+        reg.export(m, "ds_next_dst", |a: &[Arg]| want_args(a, 0), move |ctx: &mut Ctx, (): &()| me.next(ctx, false));
         let me = self.clone();
-        reg.export(m, "ds_next_domain", |a: &[Arg]| want_args(a, 0), move |ctx: &mut Ctx, _: &()| me.next(ctx, true));
+        reg.export(m, "ds_next_domain", |a: &[Arg]| want_args(a, 0), move |ctx: &mut Ctx, (): &()| me.next(ctx, true));
         let me = self.clone();
         reg.export(
             m,
             "ds_load_unset",
             |a: &[Arg]| want_args(a, 0),
-            move |ctx: &mut Ctx, _: &()| match Self::callid(ctx) {
+            move |ctx: &mut Ctx, (): &()| match Self::callid(ctx) {
                 Some(c) => rc(me.load_unset(&c)),
                 None => -1,
             },
@@ -815,7 +818,7 @@ impl Module for Dispatcher {
             m,
             "ds_load_update",
             |a: &[Arg]| want_args(a, 0),
-            move |ctx: &mut Ctx, _: &()| {
+            move |ctx: &mut Ctx, (): &()| {
                 if matches!(ctx.msg.method(), Some(sip_parser::Method::Bye | sip_parser::Method::Cancel))
                     && let Some(c) = Self::callid(ctx)
                 {
@@ -836,7 +839,7 @@ impl Module for Dispatcher {
             m,
             "ds_set_dst",
             |a: &[Arg]| want_args(a, 0),
-            |ctx: &mut Ctx, _: &()| match Dispatcher::current_uri(ctx) {
+            |ctx: &mut Ctx, (): &()| match Dispatcher::current_uri(ctx) {
                 Some(u) => rc(Dispatcher::apply(ctx, &u, false)),
                 None => -1,
             },
@@ -845,7 +848,7 @@ impl Module for Dispatcher {
             m,
             "ds_set_domain",
             |a: &[Arg]| want_args(a, 0),
-            |ctx: &mut Ctx, _: &()| match Dispatcher::current_uri(ctx) {
+            |ctx: &mut Ctx, (): &()| match Dispatcher::current_uri(ctx) {
                 Some(u) => rc(Dispatcher::apply(ctx, &u, true)),
                 None => -1,
             },
@@ -938,7 +941,7 @@ impl Module for Dispatcher {
             let st = sip_core::rpc::str_param(p, 0)?;
             let g = i32::try_from(sip_core::rpc::int_param(p, 1)?).map_err(|_| "group out of range".to_string())?;
             let uri = sip_core::rpc::str_param(p, 2)?;
-            let found: Vec<Arc<Dst>> = if uri == "all" { me.sets().get(&g).map(|s| s.dsts.clone()).unwrap_or_default() } else { me.find(Some(g), &uri) };
+            let found: Vec<Arc<Dst>> = if uri == "all" { me.sets().get(&g).map_or_default(|s| s.dsts.clone()) } else { me.find(Some(g), &uri) };
             if found.is_empty() {
                 return Err("destination not found".into());
             }

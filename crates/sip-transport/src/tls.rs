@@ -61,7 +61,7 @@ struct Profile {
     server_name: Option<String>,
 }
 
-/// (is_server, "default" | "IP:PORT", profile)
+/// (`is_server`, "default" | "IP:PORT", profile)
 type Section = (bool, String, Profile);
 
 fn parse_profiles(text: &str, base: &std::path::Path) -> Result<Vec<Section>, String> {
@@ -234,11 +234,11 @@ pub fn load(f: &TlsFiles, need_server: bool) -> Result<TlsConfig, String> {
         let _ = target;
         if *server {
             if p.certificate.is_some() {
-                f.cert = p.certificate.clone();
-                f.key = p.private_key.clone();
+                f.cert.clone_from(&p.certificate);
+                f.key.clone_from(&p.private_key);
             }
             if p.ca_list.is_some() {
-                f.ca = p.ca_list.clone();
+                f.ca.clone_from(&p.ca_list);
             }
             if let Some(v) = p.verify.or(p.require) {
                 f.verify_client = v;

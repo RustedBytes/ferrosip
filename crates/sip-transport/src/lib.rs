@@ -1,4 +1,4 @@
-//! Transports: UDP workers, TCP/TLS/WS/WSS (tcp_main + readers), and `Net`, the
+//! Transports: UDP workers, TCP/TLS/WS/WSS (`tcp_main` + readers), and `Net`, the
 //! send-side API (`Outbound`) shared by every thread.
 #![forbid(unsafe_code)]
 // An ignored Result here is a decision: say why (`#[allow]` + reason).
@@ -227,7 +227,7 @@ impl Outbound for Net {
     }
 
     fn add_alias(&self, conn: sip_core::ConnId, addr: SocketAddr) {
-        self.tcp.add_alias(conn, addr)
+        self.tcp.add_alias(conn, addr);
     }
 
     fn conn_to(&self, dst: &Dest) -> Option<sip_core::ConnId> {
@@ -481,9 +481,9 @@ mod via_table_tests {
 
     #[test]
     fn via_alias_registers_the_source_ip_and_sent_by_port() {
-        let sa = |s: &str| s.parse::<SocketAddr>().unwrap();
         // (top Via, source, aliases enabled, aliases added)
         type Case = (&'static str, Dest, bool, &'static [(u64, &'static str)]);
+        let sa = |s: &str| s.parse::<SocketAddr>().unwrap();
         let cases: &[Case] = &[
             ("SIP/2.0/TCP 192.0.2.1:5080;branch=z9hG4bK1;alias", conn(Proto::Tcp, "192.0.2.1:40000", 3), true, &[(3, "192.0.2.1:5080")]),
             // The Via host is not trusted: the alias is the connection's own IP.

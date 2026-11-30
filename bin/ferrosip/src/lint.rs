@@ -8,6 +8,7 @@ use crate::config;
 use fsr::lint::{self as fl, Finding, Fix, Group, LINTS, Level};
 use sip_core::schema::{self, ParamSpec, Value};
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 
@@ -203,7 +204,10 @@ fn secrets(name: &str, sec: &str, key: &str, v: &toml::Value, text: &str, files:
         if s.is_empty() || s.contains("${") {
             continue;
         }
-        let looks_like_path = s.starts_with('/') || s.starts_with("./") || s.ends_with(".pem") || s.ends_with(".key");
+        let looks_like_path = s.starts_with('/')
+            || s.starts_with("./")
+            || std::path::Path::new(s).extension().is_some_and(|ext| ext.eq_ignore_ascii_case("pem"))
+            || std::path::Path::new(s).extension().is_some_and(|ext| ext.eq_ignore_ascii_case("key"));
         let hit = if url_password(s) {
             Some(format!("{sec}.{key} has a password in its URL"))
         } else if is_secret_key(key) && !looks_like_path {
@@ -597,17 +601,17 @@ fn render(f: &Finding, lvl: Level, first: bool, files: &mut Files, p: &Paint) ->
     let bar = p.c("1;34", "|");
     let (label, color) = if lvl == Level::Deny { ("error", "1;31") } else { ("warning", "1;33") };
     let mut s = format!("{}{} {}\n", p.c(color, label), p.c("1", ":"), p.c("1", &f.msg));
-    s.push_str(&format!("{pad}{} {}:{line}:{col}\n", p.c("1;34", "-->"), f.file));
-    s.push_str(&format!("{pad} {bar}\n"));
-    s.push_str(&format!("{} {bar} {src}\n", p.c("1;34", &line.to_string())));
-    s.push_str(&format!("{pad} {bar} {}{}\n", " ".repeat(col.saturating_sub(1)), p.c(color, &"^".repeat(width.min(src.chars().count().max(1))))));
-    s.push_str(&format!("{pad} {bar}\n"));
+    let _ = writeln!(s, "{pad}{} {}:{line}:{col}", p.c("1;34", "-->"), f.file);
+    let _ = writeln!(s, "{pad} {bar}");
+    let _ = writeln!(s, "{} {bar} {src}", p.c("1;34", &line.to_string()));
+    let _ = writeln!(s, "{pad} {bar} {}{}", " ".repeat(col.saturating_sub(1)), p.c(color, &"^".repeat(width.min(src.chars().count().max(1)))));
+    let _ = writeln!(s, "{pad} {bar}");
     if let Some(h) = &f.help {
-        s.push_str(&format!("{pad} {} {}: {h}{}\n", p.c("1;34", "="), p.c("1", "help"), if f.fixes.is_empty() { "" } else { " (fixable)" }));
+        let _ = writeln!(s, "{pad} {} {}: {h}{}", p.c("1;34", "="), p.c("1", "help"), if f.fixes.is_empty() { "" } else { " (fixable)" });
     }
     if first && let Some(i) = fl::info(f.lint) {
         let why = if i.group.level() == lvl { format!("on by default ({})", i.group.name()) } else { format!("set to {} ({})", lvl.name(), i.group.name()) };
-        s.push_str(&format!("{pad} {} {}: `{}` {why}; more: `ferrosip lint --explain {}`\n", p.c("1;34", "="), p.c("1", "note"), i.name, i.name));
+        let _ = writeln!(s, "{pad} {} {}: `{}` {why}; more: `ferrosip lint --explain {}`", p.c("1;34", "="), p.c("1", "note"), i.name, i.name);
     }
     s
 }
@@ -619,7 +623,9 @@ fn json_str(s: &str) -> String {
             '"' => o.push_str("\\\""),
             '\\' => o.push_str("\\\\"),
             '\n' => o.push_str("\\n"),
-            c if (c as u32) < 0x20 => o.push_str(&format!("\\u{:04x}", c as u32)),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(o, "\\u{:04x}", c as u32);
+            }
             c => o.push(c),
         }
     }
@@ -669,8 +675,12 @@ fn parse_args(args: &[String]) -> Result<Opts, String> {
                 let (n, v) = d.split_once('=').unwrap_or((&d, ""));
                 o.defines.push((n.to_string(), v.to_string()));
             }
-            a if a.ends_with(".toml") => o.toml = Some(a.into()),
-            a if a.ends_with(".fsr") || a.ends_with(".cfg") => o.routing = Some(a.into()),
+            a if std::path::Path::new(a).extension().is_some_and(|ext| ext.eq_ignore_ascii_case("toml")) => o.toml = Some(a.into()),
+            a if std::path::Path::new(a).extension().is_some_and(|ext| ext.eq_ignore_ascii_case("fsr"))
+                || std::path::Path::new(a).extension().is_some_and(|ext| ext.eq_ignore_ascii_case("cfg")) =>
+            {
+                o.routing = Some(a.into());
+            }
             a => return Err(format!("unknown option {a:?}\n{USAGE}")),
         }
     }
@@ -714,10 +724,10 @@ fn reference() -> String {
             Group::Style => "works, but can be simpler",
             Group::Pedantic => "opinionated; turn on with `-W pedantic`",
         };
-        s.push_str(&format!("\n## {} (default: {})\n\n{}.\n\n| lint | checks | what |\n|---|---|---|\n", g.name(), g.level().name(), {
+        let _ = write!(s, "\n## {} (default: {})\n\n{}.\n\n| lint | checks | what |\n|---|---|---|\n", g.name(), g.level().name(), {
             let mut c = what.chars();
-            c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default()
-        }));
+            c.next().map_or_default(|f| f.to_uppercase().collect::<String>() + c.as_str())
+        });
         for l in LINTS.iter().filter(|l| l.group == g) {
             let on = match l.on {
                 "fsr" => "`.fsr`",
@@ -725,7 +735,7 @@ fn reference() -> String {
                 "routing" => "`.fsr`, `.cfg`",
                 _ => "ferrosip.toml, modparam",
             };
-            s.push_str(&format!("| `{}` | {on} | {}. {} |\n", l.name, l.summary, l.why.replace('|', "\\|")));
+            let _ = writeln!(s, "| `{}` | {on} | {}. {} |", l.name, l.summary, l.why.replace('|', "\\|"));
         }
     }
     s
@@ -771,9 +781,9 @@ fn collect(o: &Opts, files: &mut Files) -> Result<Vec<(Finding, Level)>, String>
         return Err(format!("nothing to lint: no [routing] entry in the config, and no -f\n{USAGE}"));
     };
     let mut findings = vec![];
-    let features = layered.as_ref().map(config::features).unwrap_or_default();
-    let tables = layered.as_ref().map(config::htables).unwrap_or_default();
-    let r = if routing.ends_with(".fsr") {
+    let features = layered.as_ref().map_or_default(config::features);
+    let tables = layered.as_ref().map_or_default(config::htables);
+    let r = if std::path::Path::new(&routing).extension().is_some_and(|ext| ext.eq_ignore_ascii_case("fsr")) {
         lint_fsr(&routing, &features, tables, &mut findings, files)?
     } else {
         lint_cfg(&routing, &o.defines, files, &mut findings)?
@@ -839,7 +849,7 @@ fn apply_fixes(found: &[(Finding, Level)], files: &mut Files) -> Result<usize, S
             n = n.saturating_add(1);
         }
         // A file that was formatted stays formatted.
-        if file.ends_with(".fsr")
+        if std::path::Path::new(file).extension().is_some_and(|ext| ext.eq_ignore_ascii_case("fsr"))
             && fsr::parse(&orig).is_ok_and(|a| fsr::fmt::format(&a) == orig)
             && let Ok(a) = fsr::parse(&text)
         {
@@ -918,7 +928,7 @@ pub fn main(args: &[String]) -> Result<i32, String> {
             (e, w) => eprintln!("{}: could not pass lint: {}, {}{fix}", paint.c("1;31", "error"), plural(e, "error"), plural(w, "warning")),
         }
     }
-    Ok(if errors > 0 { 1 } else { 0 })
+    Ok(i32::from(errors > 0))
 }
 
 #[cfg(test)]
@@ -1130,14 +1140,18 @@ mod tests {
         let mut files = Files(BTreeMap::new());
         let found = collect(&o, &mut files).unwrap();
         let text = std::fs::read_to_string(&toml).unwrap();
-        let at: Vec<(&str, usize)> = found.iter().filter(|(x, _)| x.file.ends_with(".toml")).map(|(x, _)| (x.lint, line_col(&text, x.start).0)).collect();
+        let at: Vec<(&str, usize)> = found
+            .iter()
+            .filter(|(x, _)| std::path::Path::new(&x.file).extension().is_some_and(|ext| ext.eq_ignore_ascii_case("toml")))
+            .map(|(x, _)| (x.lint, line_col(&text, x.start).0))
+            .collect();
         assert_eq!(at, [("unused_feature", 2), ("redundant_default", 4), ("plaintext_secret", 6)]);
         let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
     fn options() {
-        let e = |a: &[&str]| parse_args(&a.iter().map(|s| s.to_string()).collect::<Vec<_>>()).err().unwrap_or_default();
+        let e = |a: &[&str]| parse_args(&a.iter().map(std::string::ToString::to_string).collect::<Vec<_>>()).err().unwrap_or_default();
         assert!(e(&["-W"]).contains("-W needs a value"));
         assert!(e(&["-D", "unused_varible"]).contains("did you mean \"unused_variable\""));
         assert!(e(&["--format", "xml"]).contains("--format xml: json or human"));

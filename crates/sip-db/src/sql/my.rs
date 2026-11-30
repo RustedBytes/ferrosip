@@ -129,8 +129,9 @@ impl DbConn for MySqlDb {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
 
-    /// A BIGINT UNSIGNED past i64::MAX clamps to i64::MAX, never negative.
+    /// A BIGINT UNSIGNED past `i64::MAX` clamps to `i64::MAX`, never negative.
     #[test]
     fn unsigned_clamps() {
         assert_eq!(uint(7), DbVal::Int(7));

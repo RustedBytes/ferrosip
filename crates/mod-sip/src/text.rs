@@ -30,7 +30,7 @@ fn name_arg(a: Option<&Arg>) -> Result<Option<HdrMatch>, String> {
 }
 
 fn ctype_of(ctx: &mut Ctx<'_, '_>) -> Vec<u8> {
-    headers(ctx).into_iter().find(|h| h.2.eq_ignore_ascii_case(b"content-type") || h.2.eq_ignore_ascii_case(b"c")).map(|h| h.3).unwrap_or_default()
+    headers(ctx).into_iter().find(|h| h.2.eq_ignore_ascii_case(b"content-type") || h.2.eq_ignore_ascii_case(b"c")).map_or_default(|h| h.3)
 }
 
 /// Glob match (`*`, `?`, `[abc]`, `[!a-z]`) for `fnmatch`; a `[` without
@@ -109,7 +109,10 @@ impl Module for TextOps {
     }
 
     fn functions(&self) -> Option<Vec<FnSig>> {
-        use sip_core::sig::{ArgTy::*, Ret, arg, ctx, opt, sig};
+        use sip_core::sig::{
+            ArgTy::{Enum, Str},
+            Ret, arg, ctx, opt, sig,
+        };
         const NAME: &[Param] = &[arg("name", Str).lit()];
         const RE: &[Param] = &[arg("regex", Str).lit().eg("\"^X-.*\"")];
         const RE_EXCEPT: &[Param] = &[arg("regex", Str).lit().eg("\"^X-.*\""), arg("keep", Str).lit().eg("\"^X-Keep\"")];
@@ -445,11 +448,8 @@ impl Module for TextOps {
                     }
                     "subst_uri" | "subst_user" => {
                         let uri = ctx.ruri().to_vec();
-                        let target = if name == "subst_user" {
-                            sip_parser::parse_uri(&uri).and_then(|u| u.user).map(<[u8]>::to_vec).unwrap_or_default()
-                        } else {
-                            uri.clone()
-                        };
+                        let target =
+                            if name == "subst_user" { sip_parser::parse_uri(&uri).and_then(|u| u.user).map_or_default(<[u8]>::to_vec) } else { uri.clone() };
                         let Some(new) = s.apply(ctx, &target) else { return -1 };
                         let new_uri = if name == "subst_user" {
                             match sip_core::pvcore::rebuild_uri(&uri, Some(Some(&String::from_utf8_lossy(&new))), None, None) {
@@ -493,7 +493,7 @@ impl Module for TextOps {
                 if a.len() > 1 {
                     return Err("has_body([content-type])".into());
                 }
-                a.first().map(|x| x.str().map(|s| s.to_ascii_lowercase())).transpose()
+                a.first().map(|x| x.str().map(str::to_ascii_lowercase)).transpose()
             },
             |ctx: &mut Ctx, ct: &Option<String>| {
                 if ctx.body().is_empty() {
@@ -516,12 +516,11 @@ impl Module for TextOps {
                 Ok(ms.str()?.split('|').map(|s| s.trim().to_ascii_uppercase()).collect::<Vec<_>>())
             },
             |ctx: &mut Ctx, ms: &Vec<String>| {
-                let m = match ctx.msg.first {
-                    sip_parser::FirstLine::Request { method_raw, .. } => String::from_utf8_lossy(method_raw).to_ascii_uppercase(),
-                    _ => {
-                        let cs = headers(ctx).into_iter().find(|h| h.4 == HdrKind::CSeq).map(|h| h.3).unwrap_or_default();
-                        String::from_utf8_lossy(&cs).split_whitespace().nth(1).unwrap_or("").to_ascii_uppercase()
-                    }
+                let m = if let sip_parser::FirstLine::Request { method_raw, .. } = ctx.msg.first {
+                    String::from_utf8_lossy(method_raw).to_ascii_uppercase()
+                } else {
+                    let cs = headers(ctx).into_iter().find(|h| h.4 == HdrKind::CSeq).map_or_default(|h| h.3);
+                    String::from_utf8_lossy(&cs).split_whitespace().nth(1).unwrap_or("").to_ascii_uppercase()
                 };
                 rc(ms.contains(&m))
             },
@@ -569,7 +568,7 @@ impl Module for TextOps {
             m,
             "append_time",
             |a: &[Arg]| want_args(a, 0),
-            |ctx: &mut Ctx, _: &()| {
+            |ctx: &mut Ctx, (): &()| {
                 let d = format!("Date: {}\r\n", crate::http_date(unix_secs()));
                 ctx.ext_mut::<ReplyExtra>().headers.extend_from_slice(d.as_bytes());
                 1
@@ -628,7 +627,10 @@ impl Module for TextOpsX {
     }
 
     fn functions(&self) -> Option<Vec<FnSig>> {
-        use sip_core::sig::{ArgTy::*, Ret, arg, ctx, sig};
+        use sip_core::sig::{
+            ArgTy::{Int, Str},
+            Ret, arg, ctx, sig,
+        };
         const STATUS: &[Param] = &[arg("code", Int), arg("reason", Str)];
         const RE: &[Param] = &[arg("regex", Str).lit().eg("\"^X-.*\"")];
         const GLOB: &[Param] = &[arg("value", Str), arg("pattern", Str).eg("\"+49*\"")];
@@ -643,12 +645,12 @@ impl Module for TextOpsX {
 
     fn register(self: Arc<Self>, reg: &mut Registry) -> Result<(), String> {
         let m = "textopsx";
-        reg.export(m, "msg_apply_changes", |a: &[Arg]| want_args(a, 0), |ctx: &mut Ctx, _: &()| rc(ctx.apply_changes().is_ok()));
+        reg.export(m, "msg_apply_changes", |a: &[Arg]| want_args(a, 0), |ctx: &mut Ctx, (): &()| rc(ctx.apply_changes().is_ok()));
         reg.export(
             m,
             "remove_body",
             |a: &[Arg]| want_args(a, 0),
-            |ctx: &mut Ctx, _: &()| {
+            |ctx: &mut Ctx, (): &()| {
                 if ctx.body().is_empty() {
                     return -1;
                 }

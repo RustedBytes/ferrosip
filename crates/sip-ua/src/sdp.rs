@@ -2,6 +2,7 @@
 //! engine: it checks only that a body is plausibly SDP and, when RFC 3261
 //! §13.2.2.4 forces it to answer an offer the application cannot answer in
 //! time, builds an answer that rejects every stream (port 0).
+use std::fmt::Write as _;
 
 /// Plausible SDP: UTF-8, starts with `v=0`, has an `o=` and an `m=` or `c=`.
 pub fn is_valid(body: &[u8]) -> bool {
@@ -21,7 +22,7 @@ pub fn reject_all(offer: &[u8]) -> Vec<u8> {
         let _port = parts.next();
         let proto = parts.next().unwrap_or("RTP/AVP");
         let fmt = parts.next().unwrap_or("0");
-        out.push_str(&format!("m={media} 0 {proto} {fmt}\r\n"));
+        let _ = write!(out, "m={media} 0 {proto} {fmt}\r\n");
     }
     out.into_bytes()
 }

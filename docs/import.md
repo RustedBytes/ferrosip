@@ -198,7 +198,7 @@ escape-hatch uses. The usual rewrites:
   - INVITE to an unknown user;
   - MESSAGE relayed to the contact, with the retransmission absorbed;
   - casts, selects, cfg vars, `exec_dset`, counters and `dlgs`.
-- Unit tests in `bin/ferrosip/src/import.rs` cover:
+- Unit tests in `bin/ferrosip/src/import/tests.rs` cover:
   - `switch` fall-through;
   - routes used as conditions;
   - the typed Action idiom;

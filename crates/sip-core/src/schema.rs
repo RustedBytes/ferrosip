@@ -106,7 +106,7 @@ impl std::fmt::Display for Value {
             Value::Int(i) => write!(f, "{i}"),
             Value::Float(x) => write!(f, "{x}"),
             Value::Bool(b) => write!(f, "{b}"),
-            Value::List(v) => write!(f, "[{}]", v.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(", ")),
+            Value::List(v) => write!(f, "[{}]", v.iter().map(std::string::ToString::to_string).collect::<Vec<_>>().join(", ")),
         }
     }
 }
@@ -285,19 +285,19 @@ mod tests {
 
     #[test]
     fn types() {
+        const DB: Ty = Ty::Enum(&[("off", "0"), ("write-through", "1"), ("write-back", "2")]);
+        const NAMED: Ty = Ty::Enum(&[("strict", "strict")]);
+        const SOCKS: Ty = Ty::List(&Ty::Str);
         assert_eq!(ints(args(Ty::Bool, Value::Bool(true))), vec![1]);
         assert_eq!(ints(args(Ty::Bool, Value::Str("off".into()))), vec![0]);
         assert!(args(Ty::Bool, Value::Int(5)).is_err());
         assert_eq!(ints(args(UINT, Value::Str("42".into()))), vec![42], "env-interpolated numbers are strings");
         assert!(args(Ty::Int { min: 1, max: 10 }, Value::Int(11)).unwrap_err().contains("out of range"));
         assert!(args(Ty::Str, Value::Int(1)).unwrap_err().contains("expected a string"));
-        const DB: Ty = Ty::Enum(&[("off", "0"), ("write-through", "1"), ("write-back", "2")]);
         assert_eq!(ints(args(DB, Value::Str("write-back".into()))), vec![2]);
         let e = args(DB, Value::Str("write-bak".into())).unwrap_err();
         assert!(e.contains("did you mean \"write-back\"") && e.contains("\"off\""), "{e}");
-        const NAMED: Ty = Ty::Enum(&[("strict", "strict")]);
         assert_eq!(args(NAMED, Value::Str("STRICT".into())).unwrap()[0].str().unwrap(), "strict");
-        const SOCKS: Ty = Ty::List(&Ty::Str);
         let v = args(SOCKS, Value::List(vec![Value::Str("a".into()), Value::Str("b".into())])).unwrap();
         assert_eq!(v.len(), 2);
         assert_eq!(args(SOCKS, Value::Str("one".into())).unwrap().len(), 1, "a single value is a one-item list");

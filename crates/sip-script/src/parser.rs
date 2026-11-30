@@ -118,7 +118,7 @@ pub fn parse(src: &str) -> Result<Ast, String> {
                 let a = p.args()?;
                 match (a.first(), a.get(1), a.get(2), a.len()) {
                     (Some(RawArg::Str(m)), Some(RawArg::Str(n)), Some(v), 3) => {
-                        ast.modparams.push(ModParam { module: m.clone(), name: n.clone(), value: v.clone(), line })
+                        ast.modparams.push(ModParam { module: m.clone(), name: n.clone(), value: v.clone(), line });
                     }
                     _ => return Err(format!("line {line}: modparam(\"module\", \"name\", value)")),
                 }

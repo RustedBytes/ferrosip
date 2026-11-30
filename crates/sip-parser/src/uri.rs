@@ -1,5 +1,5 @@
 //! SIP URI, name-addr and Contact-list parsing (zero-copy).
-//! Kamailio equivalents: parse_uri.c, parse_nameaddr.c, contact/parse_contact.c.
+//! Kamailio equivalents: `parse_uri.c`, `parse_nameaddr.c`, `contact/parse_contact.c`.
 
 use crate::util::{parse_u32, split_host_port, split_once, trim};
 
@@ -36,7 +36,7 @@ pub fn param<'a>(params: &'a [u8], name: &[u8]) -> Option<&'a [u8]> {
 pub fn parse_uri(s: &[u8]) -> Option<Uri<'_>> {
     let s = trim(s);
     let (scheme, rest) = split_once(s, b':')?;
-    if scheme.is_empty() || !scheme.iter().all(|c| c.is_ascii_alphabetic()) {
+    if scheme.is_empty() || !scheme.iter().all(u8::is_ascii_alphabetic) {
         return None;
     }
     let rest = split_once(rest, b'?').map_or(rest, |(r, _headers)| r);
@@ -113,15 +113,12 @@ pub fn split_list(s: &[u8]) -> Vec<&[u8]> {
             b',' => !q && !angle,
             _ => false,
         });
-        match comma.and_then(|i| rest.split_at_checked(i)) {
-            Some((item, tail)) => {
-                out.push(trim(item));
-                rest = tail.get(1..).unwrap_or_default();
-            }
-            None => {
-                out.push(trim(rest));
-                break;
-            }
+        if let Some((item, tail)) = comma.and_then(|i| rest.split_at_checked(i)) {
+            out.push(trim(item));
+            rest = tail.get(1..).unwrap_or_default();
+        } else {
+            out.push(trim(rest));
+            break;
         }
     }
     out.retain(|p| !p.is_empty());

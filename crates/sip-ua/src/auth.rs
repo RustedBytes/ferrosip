@@ -7,6 +7,7 @@
 use crate::msg::SipMessage;
 use md5::{Digest as _, Md5};
 use std::fmt;
+use std::fmt::Write as _;
 
 #[derive(Clone)]
 pub struct Credentials {
@@ -37,7 +38,7 @@ impl Alg {
             Alg::Sha256 => ring::digest::digest(&ring::digest::SHA256, joined.as_bytes()).as_ref().to_vec(),
             Alg::Sha512_256 => ring::digest::digest(&ring::digest::SHA512_256, joined.as_bytes()).as_ref().to_vec(),
         };
-        bytes.iter().map(|b| format!("{b:02x}")).collect()
+        sip_core::hex::lower(&bytes)
     }
 
     fn token(self, sess: bool) -> String {
@@ -112,15 +113,15 @@ pub fn authorize(resp: &SipMessage, creds: &Credentials, method: &str, uri: &str
     let mut h = format!("Digest username=\"{user}\", realm=\"{realm}\", nonce=\"{nonce}\", uri=\"{uri}\", algorithm={}", alg.token(sess));
     if qop.is_some() {
         let resp = alg.hex(&[&ha1, &nonce, "00000001", cnonce, "auth", &ha2]);
-        h.push_str(&format!(", qop=auth, nc=00000001, cnonce=\"{cnonce}\", response=\"{resp}\""));
+        let _ = write!(h, ", qop=auth, nc=00000001, cnonce=\"{cnonce}\", response=\"{resp}\"");
     } else {
         if sess {
-            h.push_str(&format!(", cnonce=\"{cnonce}\""));
+            let _ = write!(h, ", cnonce=\"{cnonce}\"");
         }
-        h.push_str(&format!(", response=\"{}\"", alg.hex(&[&ha1, &nonce, &ha2])));
+        let _ = write!(h, ", response=\"{}\"", alg.hex(&[&ha1, &nonce, &ha2]));
     }
     if let Some(o) = opaque {
-        h.push_str(&format!(", opaque=\"{o}\""));
+        let _ = write!(h, ", opaque=\"{o}\"");
     }
     Some((hdr, h))
 }

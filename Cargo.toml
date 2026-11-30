@@ -58,6 +58,46 @@ unsafe_code = "forbid"
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(loom)'] }
 
 [workspace.lints.clippy]
+# Pedantic is on as a whole; the few lints below are off because, for this
+# code base, following them makes it worse, not better.
+pedantic = { level = "deny", priority = -1 }
+# Most functions return values that may be dropped on purpose (counters,
+# builders used for effect); marking hundreds `#[must_use]` is noise.
+must_use_candidate = "allow"
+return_self_not_must_use = "allow"
+# Errors are typed or self-describing strings; an `# Errors` section on
+# every fallible fn would repeat the signature.
+missing_errors_doc = "allow"
+# Protocol code is written with RFC names (`r`, `q`, `t1`/`t2`, `ha1`/`ha2`,
+# `from`/`fromt`); renaming them away from the spec hurts more than helps.
+many_single_char_names = "allow"
+similar_names = "allow"
+# Constant tables (Diameter AVP codes, SIP status codes) and the variants
+# of a local enum are imported in bulk; an explicit list of 30 names hides
+# what is used rather than showing it.
+wildcard_imports = "allow"
+enum_glob_use = "allow"
+# Bounded counters and durations shown as floats (stats, benchmarks): the
+# precision lost past 2^52 does not matter for a displayed number.
+cast_precision_loss = "allow"
+# `assert!(v.is_empty())` reads better than `assert_eq!(v, [] as [T; 0])`.
+assert_is_empty = "allow"
+# Function length is left to review: module export tables (one entry per
+# script function) and protocol state machines are long by nature, and
+# splitting them by line count scatters what belongs together.
+too_many_lines = "allow"
+# Thread entry points and owners take `Arc`s, channels and sockets by value
+# on purpose (they move into the thread); the lint can't tell them apart.
+needless_pass_by_value = "allow"
+# Helpers stay methods of the type they belong to, so callers don't change
+# when one later needs its state.
+unused_self = "allow"
+# Lookup tables (status code → reason, cause → code) keep one arm per
+# value; merging equal bodies would hide the table.
+match_same_arms = "allow"
+# Protocol state (a transaction, a dialog, a leg) carries independent
+# flags; packing them into an enum would not model them better.
+struct_excessive_bools = "allow"
 # Tests may unwrap (clippy.toml); elsewhere handle the error, or allow it
 # where it can't happen, saying why.
 unwrap_used = "deny"

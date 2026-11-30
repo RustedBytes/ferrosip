@@ -44,9 +44,8 @@ impl Drop for Relay {
 }
 
 fn start_rtpflux() -> Option<(Relay, std::net::SocketAddr)> {
-    let bin = std::env::var("RTPFLUX")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../rtpflux/target/release/rtpflux"));
+    let bin =
+        std::env::var("RTPFLUX").map_or_else(|_| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../rtpflux/target/release/rtpflux"), PathBuf::from);
     if !bin.exists() {
         eprintln!("SKIP: no rtpflux binary at {} (set RTPFLUX)", bin.display());
         return None;

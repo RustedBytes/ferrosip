@@ -4,7 +4,7 @@
 //!
 //! `isc_match_filter(direction, "location")` (direction `orig` / `term`):
 //! the served user is the P-Asserted-Identity / From (orig) or the R-URI
-//! (term) in ims_usrloc_scscf; the first iFC (by priority, after the one
+//! (term) in `ims_usrloc_scscf`; the first iFC (by priority, after the one
 //! the request came back from) whose trigger point matches gets the
 //! request: `Route: <AS;lr>, <sip:us;lr;s=N;d=direction>` and `$du` = AS.
 //! 1 when routed (then `t_relay()`), -1 when nothing (more) matches.
@@ -36,7 +36,7 @@ fn our_mark(ctx: &mut Ctx<'_, '_>) -> Option<(usize, String)> {
             continue;
         }
         let s = u.param(b"s").and_then(|s| std::str::from_utf8(s).ok()?.parse().ok())?;
-        let d = u.param(b"d").map(|d| String::from_utf8_lossy(d).into_owned()).unwrap_or_default();
+        let d = u.param(b"d").map_or_default(|d| String::from_utf8_lossy(d).into_owned());
         return Some((s, d));
     }
     None
@@ -71,7 +71,7 @@ impl Isc {
         };
         let method = match ctx.msg.first {
             sip_parser::FirstLine::Request { method_raw, .. } => String::from_utf8_lossy(method_raw).into_owned(),
-            _ => return -1,
+            sip_parser::FirstLine::Response { .. } => return -1,
         };
         let ruri = String::from_utf8_lossy(ctx.ruri()).into_owned();
         let headers: Vec<(String, String)> =
@@ -99,7 +99,7 @@ impl Module for Isc {
     }
 
     fn functions(&self) -> Option<Vec<sip_core::sig::FnSig>> {
-        use sip_core::sig::{ArgTy::*, Param, Ret, arg, sig};
+        use sip_core::sig::{ArgTy::Enum, Param, Ret, arg, sig};
         const DIR: &[Param] = &[arg("direction", Enum(&["orig", "term"])).lit()];
         Some(vec![
             sig("isc_match_filter", "match_filter", DIR, Ret::Bool, "Route to the next application server whose initial filter criteria match"),

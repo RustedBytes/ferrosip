@@ -78,7 +78,7 @@ pub struct Frame {
 }
 
 impl Continuation {
-    /// All of `route[idx]` (async_route, t_continue).
+    /// All of `route[idx]` (`async_route`, `t_continue`).
     pub fn route(idx: usize) -> Self {
         Self { root: RouteRoot::Route(idx), path: Vec::new(), at: 0, callers: Vec::new(), script: ScriptRef::default() }
     }
@@ -100,7 +100,7 @@ pub trait RouteRunner: Send + Sync {
     fn run_branch(&self, idx: usize, ctx: &mut Ctx<'_, '_>) -> bool;
     /// Run `event_route[idx]`; false = the route said `drop`.
     fn run_event(&self, idx: usize, ctx: &mut Ctx<'_, '_>) -> bool;
-    /// Index of `route[name]` (prefix_route, rtimer, KEMI).
+    /// Index of `route[name]` (`prefix_route`, rtimer, KEMI).
     fn route_index(&self, _name: &str) -> Option<usize> {
         None
     }

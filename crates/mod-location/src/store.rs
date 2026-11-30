@@ -6,7 +6,7 @@
 //! REGISTERs and lookups for different users never contend.
 //!
 //! Parameters (`modparam("usrloc", …)`):
-//! * `use_domain` (0) — AoR is `user@domain` instead of just `user`.
+//! * `use_domain` (0) — `AoR` is `user@domain` instead of just `user`.
 //! * `handle_lost_tcp` (0) — drop contacts whose TCP/TLS/WS connection closed
 //!   (essential for WebSocket clients, which can't be reached otherwise).
 //! * `timer_interval` (10) — seconds between sweeps of expired contacts
@@ -14,8 +14,8 @@
 //! * `db_url` + `db_mode` — persistence in the `location` table through
 //!   sip-db (`text:///dir`, `sqlite:///file`): 0 memory only; 1
 //!   write-through (each change is written at once); 2 write-back (changed
-//!   AoRs are flushed every `timer_interval`); 3 behaves like 1 (the memory
-//!   table stays the cache). With db_mode > 0 the table is loaded at
+//!   `AoRs` are flushed every `timer_interval`); 3 behaves like 1 (the memory
+//!   table stays the cache). With `db_mode` > 0 the table is loaded at
 //!   startup. `expires` and `last_modified` are stored as Unix seconds;
 //!   `received` as a SIP URI (connections can't survive a restart).
 
@@ -26,7 +26,7 @@ use sip_core::time::unix_secs;
 use sip_core::{Arg, ConnId, Ctx, Dest, Module, Outbound, Registry, ShardedMap, TransportEvent, want_args};
 use std::collections::{HashMap, HashSet};
 
-/// Contact URIs of one AoR.
+/// Contact URIs of one `AoR`.
 type ContactUris = HashSet<Vec<u8>>;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -93,8 +93,8 @@ impl Contact {
 
 pub struct Usrloc {
     table: ShardedMap<Box<[u8]>, Vec<Contact>>,
-    /// Connection → AoRs with contacts on it (for `handle_lost_tcp`). A set:
-    /// an edge proxy/SBC may register thousands of AoRs over one connection.
+    /// Connection → `AoRs` with contacts on it (for `handle_lost_tcp`). A set:
+    /// an edge proxy/SBC may register thousands of `AoRs` over one connection.
     by_conn: ShardedMap<ConnId, HashSet<Box<[u8]>>>,
     use_domain: AtomicBool,
     handle_lost_tcp: AtomicBool,
@@ -103,13 +103,13 @@ pub struct Usrloc {
     db_url: Mutex<Option<String>>,
     db_mode: AtomicU8,
     db: OnceLock<Arc<dyn sip_db::DbConn>>,
-    /// AoRs changed since the last flush (db_mode 2).
+    /// `AoRs` changed since the last flush (`db_mode` 2).
     dirty: Mutex<HashSet<Box<[u8]>>>,
-    /// The contact rows of each AoR this process wrote or loaded: the only
+    /// The contact rows of each `AoR` this process wrote or loaded: the only
     /// rows it replaces or deletes (another registrar on the same table owns
     /// the rest, as with Kamailio's per-contact writes).
     written: Mutex<HashMap<Box<[u8]>, ContactUris>>,
-    /// Seconds within which a REGISTER with the same Call-ID and CSeq as a
+    /// Seconds within which a REGISTER with the same Call-ID and `CSeq` as a
     /// binding is taken as a retransmission (Kamailio's `cseq_delay`).
     cseq_delay: AtomicU32,
 }
@@ -168,7 +168,7 @@ impl Usrloc {
     }
 
     /// Atomically edit the contacts of `aor` (expired ones already removed).
-    /// `f` gets the list and the current time; an empty list deletes the AoR.
+    /// `f` gets the list and the current time; an empty list deletes the `AoR`.
     pub fn update<R>(&self, aor: &[u8], f: impl FnOnce(&mut Vec<Contact>, u64) -> R) -> R {
         let now = self.now();
         let key: Box<[u8]> = aor.into();
@@ -203,7 +203,7 @@ impl Usrloc {
         });
     }
 
-    /// (AoRs, contacts) currently stored, including not-yet-swept expired ones.
+    /// (`AoRs`, contacts) currently stored, including not-yet-swept expired ones.
     pub fn stats(&self) -> (usize, usize) {
         let (mut a, mut c) = (0usize, 0usize);
         self.table.for_each_mut(|_, v| {
@@ -231,7 +231,7 @@ impl Usrloc {
         self.flush_dirty();
     }
 
-    /// db_mode 2 (write-back): persist the AoRs changed since the last flush.
+    /// `db_mode` 2 (write-back): persist the `AoRs` changed since the last flush.
     fn flush_dirty(&self) {
         if self.db_mode.load(Ordering::Relaxed) == 2 {
             let dirty: Vec<_> = std::mem::take(&mut *lock(&self.dirty)).into_iter().collect();
@@ -241,7 +241,7 @@ impl Usrloc {
         }
     }
 
-    /// Persist the contacts of `aor` (per db_mode).
+    /// Persist the contacts of `aor` (per `db_mode`).
     fn changed(&self, aor: &[u8]) {
         match self.db_mode.load(Ordering::Relaxed) {
             0 => {}
@@ -361,7 +361,7 @@ impl Usrloc {
         let mut n = 0usize;
         for r in rows.rows {
             let int = |i: usize| r.get(i).and_then(sip_db::DbVal::int);
-            let txt = |i: usize| r.get(i).filter(|v| !v.is_null()).map(|v| v.text());
+            let txt = |i: usize| r.get(i).filter(|v| !v.is_null()).map(sip_db::DbVal::text);
             let Some(exp) = int(5).filter(|&e| e > unix) else { continue };
             let Some(received) = txt(3).and_then(|u| sip_core::pvcore::dest_from_uri(u.as_bytes())) else { continue };
             let (Some(user), Some(uri)) = (r.first().map(sip_db::DbVal::text), r.get(2).map(sip_db::DbVal::text)) else { continue };
@@ -378,7 +378,7 @@ impl Usrloc {
             let (Ok(q), Ok(cseq), Ok(cflags), Ok(reg_id)) =
                 (q, u32::try_from(int(8).unwrap_or(0)), u32::try_from(int(9).unwrap_or(0)), int(12).map(u32::try_from).transpose())
             else {
-                sip_core::log::log(sip_core::log::L_ERR, &format!("usrloc: {}: q, cseq, cflags or reg_id out of range, contact not loaded", uri));
+                sip_core::log::log(sip_core::log::L_ERR, &format!("usrloc: {uri}: q, cseq, cflags or reg_id out of range, contact not loaded"));
                 continue;
             };
             let c = Contact {
@@ -525,7 +525,7 @@ impl Module for Usrloc {
         });
         let me = self.clone();
         reg.rpc.add("ul.lookup", "Contacts of one AoR: ul.lookup location <aor>", move |p| {
-            let aor = sip_core::rpc::str_param(p, if p.len() > 1 { 1 } else { 0 })?;
+            let aor = sip_core::rpc::str_param(p, usize::from(p.len() > 1))?;
             let now = me.now();
             let cs: Vec<_> = me.lookup(aor.as_bytes()).iter().map(|c| contact_json(c, now)).collect();
             if cs.is_empty() {
@@ -535,7 +535,7 @@ impl Module for Usrloc {
         });
         let me = self.clone();
         reg.rpc.add("ul.rm", "Remove an AoR: ul.rm location <aor>", move |p| {
-            let aor = sip_core::rpc::str_param(p, if p.len() > 1 { 1 } else { 0 })?;
+            let aor = sip_core::rpc::str_param(p, usize::from(p.len() > 1))?;
             let n = me.update(aor.as_bytes(), |v, _| std::mem::take(v).len());
             Ok(sip_core::serde_json::json!(n))
         });
@@ -545,7 +545,7 @@ impl Module for Usrloc {
             "usrloc",
             "ul_dump",
             |a: &[Arg]| want_args(a, 0),
-            move |ctx: &mut Ctx, _: &()| {
+            move |ctx: &mut Ctx, (): &()| {
                 let now = ul.now();
                 ul.table.for_each_mut(|aor, v| {
                     for c in v.iter().filter(|c| c.expires_at > now) {

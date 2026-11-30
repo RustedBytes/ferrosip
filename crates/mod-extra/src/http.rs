@@ -19,6 +19,7 @@ use sip_core::schema::{ParamSpec, Ty, p};
 use sip_core::sig::{FnSig, Param};
 use sip_core::sync::lock;
 use sip_core::{Arg, Ctx, Module, Outbound, Registry, RouteHub, RpcTable};
+use std::fmt::Write as _;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -53,7 +54,7 @@ fn prometheus(prefix: &str, groups: &str) -> String {
         // Counters are typed as such so rate()/increase() work on them.
         // Names stay as before (no `_total` suffix) for compatibility.
         let ty = if counter { "counter" } else { "gauge" };
-        out.push_str(&format!("# TYPE {name} {ty}\n{name} {v}\n"));
+        let _ = write!(out, "# TYPE {name} {ty}\n{name} {v}\n");
     }
     out
 }
@@ -148,10 +149,10 @@ impl Xhttp {
         );
         for (k, v) in headers {
             if !matches!(k.to_ascii_lowercase().as_str(), "content-length" | "via" | "from" | "to" | "call-id" | "cseq") && !k.is_empty() && !v.contains('\r') {
-                m.push_str(&format!("{k}: {v}\r\n"));
+                let _ = write!(m, "{k}: {v}\r\n");
             }
         }
-        m.push_str(&format!("Content-Length: {}\r\n\r\n", body.len()));
+        let _ = write!(m, "Content-Length: {}\r\n\r\n", body.len());
         let mut raw = m.into_bytes();
         raw.extend_from_slice(body);
         let resp: Arc<Mutex<Option<HttpResp>>> = Arc::new(Mutex::new(None));
@@ -195,7 +196,10 @@ impl Module for Xhttp {
     }
 
     fn functions(&self) -> Option<Vec<FnSig>> {
-        use sip_core::sig::{ArgTy::*, Ret, arg, ctx, sig};
+        use sip_core::sig::{
+            ArgTy::{Int, Str},
+            Ret, arg, ctx, sig,
+        };
         const REPLY: &[Param] = &[arg("code", Int).eg("200"), arg("reason", Str), arg("content_type", Str).eg("\"text/plain\""), arg("body", Str)];
         Some(vec![sig("xhttp_reply", "reply", REPLY, Ret::Void, "Answer the HTTP request being handled").allowed(ctx::EVENT)])
     }
@@ -247,7 +251,7 @@ impl Module for Xhttp {
                     let n = net.clone();
                     let spawned = std::thread::Builder::new().name("xhttp-conn".into()).spawn(move || {
                         sip_core::panic::expendable();
-                        me.serve(s, n)
+                        me.serve(s, n);
                     });
                     // The connection is dropped (closed).
                     if let Err(e) = spawned {
@@ -341,7 +345,7 @@ mod url_tests {
             true
         }
         fn run_event(&self, _: usize, ctx: &mut Ctx<'_, '_>) -> bool {
-            let url = ctx.ext::<HttpReq>().map(|r| format!("{} {}", r.method, r.url)).unwrap_or_default();
+            let url = ctx.ext::<HttpReq>().map_or_default(|r| format!("{} {}", r.method, r.url));
             let _ = ctx.msg.parse_headers(sip_parser::HdrFlags::EOH);
             let xt = ctx.msg.headers.iter().find(|h| h.name.eq_ignore_ascii_case(b"x-test")).map(|h| String::from_utf8_lossy(h.body).into_owned());
             let body = String::from_utf8_lossy(ctx.msg.body().unwrap_or_default()).into_owned();
@@ -482,7 +486,7 @@ mod serve_tests {
         }
     }
 
-    /// An `event_route[xhttp:request]` that never calls xhttp_reply().
+    /// An `event_route[xhttp:request]` that never calls `xhttp_reply()`.
     struct Silent;
     impl RouteRunner for Silent {
         fn run_failure(&self, _: usize, _: &mut Ctx<'_, '_>) {}

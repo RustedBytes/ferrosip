@@ -801,14 +801,14 @@ fn contact(uri: &str, q: Option<u16>) -> Contact {
     Contact { uri: uri.as_bytes().to_vec(), q, ..Default::default() }
 }
 
-/// The contacts XAVP as (uri, q_flag).
+/// The contacts XAVP as (uri, `q_flag`).
 fn loaded(ctx: &mut Ctx<'_, '_>) -> Vec<(String, i64)> {
     let items = ctx.ext_mut::<TxnVars>().xavps.get("tm_contacts").cloned().unwrap_or_default();
     items
         .iter()
         .map(|m| {
             let uri = match m.get("uri") {
-                Some(Val::Str(s)) => s.to_string(),
+                Some(Val::Str(s)) => s.clone(),
                 _ => String::new(),
             };
             let flag = match m.get("q_flag") {
@@ -848,7 +848,7 @@ fn load_contacts_orders_by_q_and_marks_group_ends() {
         while next_contacts(ctx, "tm_contacts") == 1 {
             groups.push(targets(ctx));
         }
-        let g = |r: &str, b: &[&str]| (r.to_string(), b.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        let g = |r: &str, b: &[&str]| (r.to_string(), b.iter().map(std::string::ToString::to_string).collect::<Vec<_>>());
         assert_eq!(groups, [g("sip:top@x", &[]), g("sip:half1@x", &["sip:half2@x"]), g("sip:zero@x", &[]), g("sip:b@example.com", &["sip:none@x"])]);
         assert_eq!(next_contacts(ctx, "tm_contacts"), -2);
         assert!(!ctx.ext_mut::<TxnVars>().xavps.contains_key("tm_contacts"), "the XAVP is removed once empty");

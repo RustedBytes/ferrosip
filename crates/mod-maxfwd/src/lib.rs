@@ -28,12 +28,12 @@ fn value(ctx: &mut Ctx<'_, '_>) -> Result<Option<(u32, usize, usize)>, ()> {
     match ctx.msg.get(HdrKind::MaxForwards).map(|h| h.body) {
         // Kamailio reads it with str2s (mf_funcs.c): an unsigned 16-bit
         // number, so anything past 65535 is malformed.
-        Some(body) => parse_u32(body).filter(|&v| v <= u32::from(u16::MAX)).map(|v| Some((v, ctx.msg.offset_of(body), body.len()))).ok_or(()),
+        Some(body) => parse_u32(body).filter(|&v| u16::try_from(v).is_ok()).map(|v| Some((v, ctx.msg.offset_of(body), body.len()))).ok_or(()),
         None => Ok(None),
     }
 }
 
-/// `mf_process_maxfwd_header(max)` (Kamailio's process_maxfwd_header()):
+/// `mf_process_maxfwd_header(max)` (Kamailio's `process_maxfwd_header())`:
 /// 1 = decremented (a value above `max_limit` becomes `max_limit`), 2 =
 /// added with `max`, -1 = the value is 0, -2 = malformed.
 fn process(ctx: &mut Ctx<'_, '_>, max: u32, limit: u32) -> i32 {
@@ -91,7 +91,7 @@ impl Module for MaxFwd {
     }
 
     fn functions(&self) -> Option<Vec<FnSig>> {
-        use sip_core::sig::{ArgTy::*, Ret, arg, ctx, hidden, opt_or, sig};
+        use sip_core::sig::{ArgTy::Int, Ret, arg, ctx, hidden, opt_or, sig};
         const MAX: &[Param] = &[opt_or("max", Int, "70").lit()];
         const LT: &[Param] = &[arg("limit", Int).lit().eg("10")];
         Some(vec![

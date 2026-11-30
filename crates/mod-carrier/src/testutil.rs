@@ -1,6 +1,6 @@
 //! Helpers for the unit tests: a parsed message in a `Ctx`, a network that
 //! only advertises an address, a network that records what is sent, a
-//! database that records inserts, a db_text directory, and a registry to
+//! database that records inserts, a `db_text` directory, and a registry to
 //! call the exported functions through.
 
 use bumpalo::Bump;
@@ -78,7 +78,7 @@ impl DbConn for Inserts {
         Ok(Rows::default())
     }
     fn insert(&self, table: &str, cols: &[&str], vals: &[DbVal]) -> Result<(), DbError> {
-        lock(&self.0).push((table.into(), cols.iter().map(|c| c.to_string()).collect(), vals.to_vec()));
+        lock(&self.0).push((table.into(), cols.iter().map(std::string::ToString::to_string).collect(), vals.to_vec()));
         Ok(())
     }
     fn update(&self, _: &str, _: Filter<'_>, _: &[(&str, DbVal)]) -> Result<usize, DbError> {
@@ -119,7 +119,7 @@ pub fn reply_to(req: &str, code: u16, extra: &str) -> String {
     format!("SIP/2.0 {code} R\n{}\n{}\n{to}\n{}\n{}\n{extra}Content-Length: 0\n\n", hdr("Via:"), hdr("From:"), hdr("Call-ID:"), hdr("CSeq:"))
 }
 
-/// A fresh db_text directory holding `tables` (name, file contents);
+/// A fresh `db_text` directory holding `tables` (name, file contents);
 /// removed on drop.
 pub struct TextDir(pub PathBuf);
 

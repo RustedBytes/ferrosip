@@ -60,7 +60,7 @@ impl Exec {
                 c.env("SIP_TID", String::from_utf8_lossy(b).into_owned());
             }
             if ctx.msg.parse_headers(HdrFlags::EOH).is_ok() {
-                for h in ctx.msg.headers.iter() {
+                for h in &ctx.msg.headers {
                     let name: String =
                         String::from_utf8_lossy(h.name).chars().map(|ch| if ch.is_ascii_alphanumeric() { ch.to_ascii_uppercase() } else { '_' }).collect();
                     c.env(format!("SIP_HF_{name}"), String::from_utf8_lossy(h.body).into_owned());
@@ -122,7 +122,7 @@ impl Module for Exec {
     }
 
     fn functions(&self) -> Option<Vec<FnSig>> {
-        use sip_core::sig::{ArgTy::*, Ret, arg, ctx, opt, sig};
+        use sip_core::sig::{ArgTy::Str, Ret, arg, ctx, opt, sig};
         const CMD: &[Param] = &[arg("command", Str).eg("\"true\"")];
         const AVP: &[Param] = &[arg("command", Str).eg("\"true\""), opt("avps", Str).lit().eg("\"a;b\"")];
         Some(vec![

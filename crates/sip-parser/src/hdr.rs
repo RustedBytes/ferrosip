@@ -58,12 +58,12 @@ impl BitOr for HdrFlags {
 }
 impl BitOrAssign for HdrFlags {
     fn bitor_assign(&mut self, o: Self) {
-        self.0 |= o.0
+        self.0 |= o.0;
     }
 }
 
 /// Header-name classification. Dispatching on length first means most names
-/// are rejected/accepted with one or two compares (Kamailio's parse_hname2.c
+/// are rejected/accepted with one or two compares (Kamailio's `parse_hname2.c`
 /// does the same trick with 4-byte words).
 #[inline]
 pub fn kind_of(name: &[u8]) -> HdrKind {

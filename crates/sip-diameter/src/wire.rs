@@ -46,7 +46,7 @@ impl Proto {
     }
 }
 
-/// IPPROTO_SCTP.
+/// `IPPROTO_SCTP`.
 const IPPROTO_SCTP: i32 = 132;
 
 fn sctp_socket(addr: &SocketAddr) -> io::Result<socket2::Socket> {

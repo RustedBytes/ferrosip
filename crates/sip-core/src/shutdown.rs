@@ -41,7 +41,7 @@ pub fn starts_new_work(msg: &mut Msg<'_>) -> bool {
     if msg.parse_headers(HdrFlags::of(HdrKind::To)).is_err() {
         return true;
     }
-    !msg.get(HdrKind::To).is_some_and(|h| param(name_addr(h.body).1, b"tag").is_some_and(|t| !t.is_empty()))
+    msg.get(HdrKind::To).is_none_or(|h| param(name_addr(h.body).1, b"tag").is_none_or(<[u8]>::is_empty))
 }
 
 #[cfg(test)]

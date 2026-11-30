@@ -1,7 +1,7 @@
 //! Kamailio's internal error codes (core error.h) and the replies built from
 //! them (core error.c `err2reason_phrase()`): a SIP code and the text
 //! `"<text> (<errno>/<signature>)"`. tm answers a failed relay with them
-//! (t_funcs.c `kill_transaction()`, tm.c `ki_t_reply_error()`, signature
+//! (`t_funcs.c` `kill_transaction()`, tm.c `ki_t_reply_error()`, signature
 //! "TM"), so ferrosip's tm errors carry the same code and reason.
 
 /// `E_UNSPEC`.
@@ -73,16 +73,16 @@ macro_rules! tm_error {
 }
 
 /// tm's reply for `E_UNSPEC` (also a failure route that dropped the replies
-/// and left no relay error, t_reply.c `kill_transaction_unsafe()`).
+/// and left no relay error, `t_reply.c` `kill_transaction_unsafe()`).
 pub const TM_E_UNSPEC: (u16, &str) = tm_error!(500, "I'm terribly sorry, server error occurred", 1);
-/// tm's reply for `E_TOO_MANY_BRANCHES` (t_fwd.c `add_uac()`: no branch left).
+/// tm's reply for `E_TOO_MANY_BRANCHES` (`t_fwd.c` `add_uac()`: no branch left).
 pub const TM_E_TOO_MANY_BRANCHES: (u16, &str) = tm_error!(500, "Forking capacity exceeded", 12);
-/// tm's reply for `E_SEND` (t_fwd.c `t_forward_nonack()`: no branch could be
+/// tm's reply for `E_SEND` (`t_fwd.c` `t_forward_nonack()`: no branch could be
 /// sent, the next hops blocklisted included).
 pub const TM_E_SEND: (u16, &str) = tm_error!(477, "Unfortunately error on sending to next hop occurred", 477);
-/// tm's reply for `E_BAD_ADDRESS` (t_fwd.c `add_uac()`: `uri2dst2()` failed).
+/// tm's reply for `E_BAD_ADDRESS` (`t_fwd.c` `add_uac()`: `uri2dst2()` failed).
 pub const TM_E_BAD_ADDRESS: (u16, &str) = tm_error!(478, "Unresolvable destination", 478);
-/// sl's reply (`sl_reply_error()`, sl_funcs.c) for `E_TOO_MANY_BRANCHES`:
+/// sl's reply (`sl_reply_error()`, `sl_funcs.c`) for `E_TOO_MANY_BRANCHES`:
 /// `append_branch()` found the destination set full (core dset.c).
 pub const SL_E_TOO_MANY_BRANCHES: (u16, &str) = reply!(500, "Forking capacity exceeded", 12, "SL");
 
@@ -91,7 +91,7 @@ pub const SL_E_TOO_MANY_BRANCHES: (u16, &str) = reply!(500, "Forking capacity ex
 /// (sl_funcs.c:437-445) both send `err2reason_phrase(prev_ser_error, …,
 /// "TM" / "SL")`. The error is kept as its reply (`Ctx::last_error`), with
 /// the signature of the module that failed: that becomes `sig`. No error:
-/// E_UNSPEC.
+/// `E_UNSPEC`.
 pub fn reply_error(last: Option<(u16, &'static str)>, sig: &str) -> (u16, std::borrow::Cow<'static, str>) {
     let Some((code, reason)) = last else {
         let (code, text) = err2reason_phrase(E_UNSPEC, sig);

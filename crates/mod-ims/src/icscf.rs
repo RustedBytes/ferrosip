@@ -12,7 +12,7 @@
 //!   registered (unregistered service), -1 error.
 //! * `I_scscf_select(initial)` — `$du` = the S-CSCF from the answer
 //!   (Server-Name), or the best `scscf_entry` for the returned capabilities;
-//!   "1" takes the next candidate (failure_route). `I_scscf_drop()`.
+//!   "1" takes the next candidate (`failure_route`). `I_scscf_drop()`.
 //!
 //! UAR and LIR don't block a worker: the transaction is suspended until
 //! the HSS answers (retransmissions are absorbed meanwhile), then the
@@ -59,7 +59,7 @@ enum Ask {
 
 /// Server-Name, or capabilities, from a UAA/LIA.
 fn selection(a: &Msg) -> (Option<String>, Vec<u32>, Vec<u32>) {
-    let name = a.get(SERVER_NAME, V).map(|x| x.as_str().to_string()).filter(|s| !s.is_empty());
+    let name = a.get(SERVER_NAME, V).map(|x| x.as_str().clone()).filter(|s| !s.is_empty());
     let (mut man, mut opt) = (Vec::new(), Vec::new());
     if let Some(c) = a.get(SERVER_CAPABILITIES, V) {
         for x in c.group_avps() {
@@ -113,8 +113,7 @@ impl Icscf {
             .headers
             .iter()
             .find(|h| h.name.eq_ignore_ascii_case(b"p-visited-network-id"))
-            .map(|h| String::from_utf8_lossy(h.body).trim().trim_matches('"').to_string())
-            .unwrap_or_else(|| peers.cfg.realm.clone());
+            .map_or_else(|| peers.cfg.realm.clone(), |h| String::from_utf8_lossy(h.body).trim().trim_matches('"').to_string());
         let mut uar = self.cx.base(peers, CMD_UAR);
         uar.add(Avp::str(USER_NAME, None, &impi)).add(Avp::str(PUBLIC_IDENTITY, V, &impu)).add(Avp::str(VISITED_NETWORK_IDENTIFIER, V, &visited)).add(
             Avp::u32(
@@ -177,7 +176,7 @@ impl Icscf {
                 _ => -1,
             },
             (Ask::Lir, Ok(a)) => match a.result() {
-                Some(DIAMETER_SUCCESS) | Some(DIAMETER_UNREGISTERED_SERVICE) => {
+                Some(DIAMETER_SUCCESS | DIAMETER_UNREGISTERED_SERVICE) => {
                     let (n, man, opt) = selection(&a);
                     let list = self.candidates(n, &man, &opt);
                     if list.is_empty() {
@@ -260,7 +259,7 @@ impl Module for Icscf {
     }
 
     fn functions(&self) -> Option<Vec<sip_core::sig::FnSig>> {
-        use sip_core::sig::{ArgTy::*, Param, Ret, opt_or, sig};
+        use sip_core::sig::{ArgTy::Bool, Param, Ret, opt_or, sig};
         const CAPS: &[Param] = &[opt_or("capabilities", Bool, "0").lit()];
         const ORIG: &[Param] = &[opt_or("originating", Bool, "0").lit()];
         // The transaction is suspended while the HSS answers; `await`
@@ -330,12 +329,12 @@ impl Module for Icscf {
         let me = self.clone();
         reg.export(m, "I_perform_location_information_request", two, move |ctx: &mut Ctx, (route, orig): &(String, bool)| me.ask(ctx, Ask::Lir, route, *orig));
         let me = self.clone();
-        reg.export(m, "I_scscf_select", |a: &[Arg]| sip_core::want_args(a, 1), move |ctx: &mut Ctx, _: &()| me.select(ctx));
+        reg.export(m, "I_scscf_select", |a: &[Arg]| sip_core::want_args(a, 1), move |ctx: &mut Ctx, (): &()| me.select(ctx));
         reg.export(
             m,
             "I_scscf_drop",
             |a: &[Arg]| sip_core::want_args(a, 0),
-            |ctx: &mut Ctx, _: &()| {
+            |ctx: &mut Ctx, (): &()| {
                 if let Some(v) = ctx.ext_get_mut::<TxnVars>() {
                     v.xavps.remove(XAVP);
                 }
@@ -388,8 +387,7 @@ mod tests {
             let list = v
                 .xavps
                 .get(XAVP)
-                .map(|l| l.iter().filter_map(|m| if let Some(Val::Str(u)) = m.get("uri") { Some(u.clone()) } else { None }).collect())
-                .unwrap_or_default();
+                .map_or_default(|l| l.iter().filter_map(|m| if let Some(Val::Str(u)) = m.get("uri") { Some(u.clone()) } else { None }).collect());
             (rc, avp, list)
         })
     }

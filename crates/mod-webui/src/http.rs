@@ -468,7 +468,7 @@ mod tests {
     fn test_server() -> Server {
         let rpc = std::sync::Arc::new(sip_core::rpc::RpcTable::default());
         rpc.add("core.uptime", "", |_| Ok(json!({"uptime": 5})));
-        let hash = format!("sha256:s:{}", crate::auth::hash_password(b"s", b"pw").iter().map(|b| format!("{b:02x}")).collect::<String>());
+        let hash = format!("sha256:s:{}", sip_core::hex::lower(&crate::auth::hash_password(b"s", b"pw")));
         Server::new(Api::new(rpc, 2000), Credentials::new("u", &hash).unwrap(), "realm \"x\"".into(), 4)
     }
 

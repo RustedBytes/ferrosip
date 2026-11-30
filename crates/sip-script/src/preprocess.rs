@@ -263,7 +263,7 @@ impl State<'_> {
         if self.include_depth >= 16 {
             return Err(format!("{at}: include_file nested too deeply"));
         }
-        let base = Path::new(from).parent().map(Path::to_path_buf).unwrap_or_default();
+        let base = Path::new(from).parent().map_or_default(Path::to_path_buf);
         let candidates: Vec<PathBuf> = if Path::new(p).is_absolute() { vec![PathBuf::from(p)] } else { vec![base.join(p), PathBuf::from(p)] };
         for c in &candidates {
             if let Ok(src) = (self.read)(c) {
@@ -316,13 +316,14 @@ impl State<'_> {
                     i = i.saturating_add(2);
                     continue;
                 }
-                &[q @ (b'"' | b'\''), ..] => match close_quote(b, i.saturating_add(1), q) {
-                    Some(e) => i = e,
-                    None => {
+                &[q @ (b'"' | b'\''), ..] => {
+                    if let Some(e) = close_quote(b, i.saturating_add(1), q) {
+                        i = e;
+                    } else {
                         self.in_string = Some(q);
                         return;
                     }
-                },
+                }
                 [b'{', ..] => self.depth = self.depth.saturating_add(1),
                 [b'}', ..] => self.depth = self.depth.saturating_sub(1),
                 _ => {}
@@ -483,19 +484,6 @@ fn replacement(rep: &str, sep: char) -> String {
 /// `#!ifexp` with boolean operators over defines: a name is true when it is
 /// defined (and not defined as `0`); `!`, `&&`, `||` and parentheses.
 fn ifexp(e: &str, defines: &HashMap<String, String>) -> Result<bool, String> {
-    let mut toks: Vec<&str> = Vec::new();
-    let mut rest = e.trim_start_matches(|c: char| c.is_ascii_whitespace());
-    while let Some(c) = rest.chars().next() {
-        let n = match c {
-            '(' | ')' | '!' => 1,
-            '&' | '|' if rest.starts_with("&&") || rest.starts_with("||") => 2,
-            c if c.is_ascii_alphanumeric() || c == '_' => rest.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).unwrap_or(rest.len()),
-            _ => return Err(format!("only names, !, &&, || and parentheses are supported: {e:?}")),
-        };
-        let (tok, r) = rest.split_at_checked(n).unwrap_or((rest, ""));
-        toks.push(tok);
-        rest = r.trim_start_matches(|c: char| c.is_ascii_whitespace());
-    }
     /// Takes the next token if it is `s`.
     fn eat(t: &mut &[&str], s: &str) -> bool {
         match t.split_first() {
@@ -535,6 +523,19 @@ fn ifexp(e: &str, defines: &HashMap<String, String>) -> Result<bool, String> {
             n if n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') => Ok(d.get(n).is_some_and(|v| v.trim() != "0")),
             t => Err(format!("unexpected {:?}", Some(t))),
         }
+    }
+    let mut toks: Vec<&str> = Vec::new();
+    let mut rest = e.trim_start_matches(|c: char| c.is_ascii_whitespace());
+    while let Some(c) = rest.chars().next() {
+        let n = match c {
+            '(' | ')' | '!' => 1,
+            '&' | '|' if rest.starts_with("&&") || rest.starts_with("||") => 2,
+            c if c.is_ascii_alphanumeric() || c == '_' => rest.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).unwrap_or(rest.len()),
+            _ => return Err(format!("only names, !, &&, || and parentheses are supported: {e:?}")),
+        };
+        let (tok, r) = rest.split_at_checked(n).unwrap_or((rest, ""));
+        toks.push(tok);
+        rest = r.trim_start_matches(|c: char| c.is_ascii_whitespace());
     }
     let mut t = toks.as_slice();
     let v = or(&mut t, defines)?;

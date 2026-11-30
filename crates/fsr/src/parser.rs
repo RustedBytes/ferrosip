@@ -521,18 +521,15 @@ impl P {
     /// One end of a range pattern: `-5`, `200` or a name (`Ringing`).
     fn pat_end(&mut self) -> R<Expr> {
         let t = self.peek().clone();
-        match &t.tok {
-            Tok::Ident(n) => {
-                self.bump();
-                Ok(Expr { kind: ExprKind::Ident(n.clone()), span: t.span })
-            }
-            _ => {
-                let neg = self.eat_punct("-");
-                let Tok::Int(a) = self.bump().tok else { return Err(ParseError { msg: "expected a number".into(), span: t.span }) };
-                // `a` is lexed digits (≥ 0): negating it can't overflow.
-                let a = if neg { a.wrapping_neg() } else { a };
-                Ok(Expr { kind: ExprKind::Int(a), span: t.span.to(Span { start: t.span.start, end: self.prev_end() }) })
-            }
+        if let Tok::Ident(n) = &t.tok {
+            self.bump();
+            Ok(Expr { kind: ExprKind::Ident(n.clone()), span: t.span })
+        } else {
+            let neg = self.eat_punct("-");
+            let Tok::Int(a) = self.bump().tok else { return Err(ParseError { msg: "expected a number".into(), span: t.span }) };
+            // `a` is lexed digits (≥ 0): negating it can't overflow.
+            let a = if neg { a.wrapping_neg() } else { a };
+            Ok(Expr { kind: ExprKind::Int(a), span: t.span.to(Span { start: t.span.start, end: self.prev_end() }) })
         }
     }
 

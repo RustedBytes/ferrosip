@@ -20,7 +20,7 @@ pub fn build_reply_body(req: &mut Msg<'_>, code: u16, reason: &str, extra: &[u8]
     let buf = req.buf;
     #[allow(clippy::let_underscore_must_use, reason = "writing into memory can't fail")]
     let _ = write!(out, "SIP/2.0 {code} {reason}\r\n");
-    for h in req.headers.iter() {
+    for h in &req.headers {
         match h.kind {
             HdrKind::Via | HdrKind::From | HdrKind::CallId | HdrKind::CSeq => {
                 out.extend_from_slice(buf.get(h.start..h.end).unwrap_or_default());

@@ -1,7 +1,7 @@
 //! RFC 3262 reliable provisional responses (100rel / PRACK).
 //!
-//! UAC: every reliable 1xx (Require: 100rel + RSeq) of an early dialog is
-//! PRACKed in RSeq order; duplicates and out-of-order ones are dropped. An
+//! UAC: every reliable 1xx (Require: 100rel + `RSeq`) of an early dialog is
+//! `PRACKed` in `RSeq` order; duplicates and out-of-order ones are dropped. An
 //! offer in a reliable 1xx is answered in the PRACK, which waits for the
 //! application's answer.
 //!
@@ -21,7 +21,7 @@ pub(super) struct EarlyDialog {
     pub(super) remote_hdr: String,
     pub(super) remote_target: String,
     pub(super) route_set: Vec<String>,
-    /// RSeq of the last reliable 1xx accepted on this early dialog.
+    /// `RSeq` of the last reliable 1xx accepted on this early dialog.
     pub(super) last_rseq: Option<u32>,
 }
 
@@ -58,7 +58,7 @@ pub(super) struct Prack {
     pending: Option<Reliable>,
     queue: VecDeque<(ProvisionalRequest, OperationId)>,
     /// UAC: PRACK held for the answer to an offer in a reliable 1xx:
-    /// (remote tag, RSeq, INVITE CSeq).
+    /// (remote tag, `RSeq`, INVITE `CSeq`).
     pub(super) hold: Option<(String, u32, u32)>,
     /// The session was negotiated through a reliable 1xx / PRACK.
     pub(super) negotiated_early: bool,
@@ -111,7 +111,7 @@ impl UaEngine {
         true
     }
 
-    /// A reliable 1xx with RSeq `rseq`: false when it must be ignored
+    /// A reliable 1xx with `RSeq` `rseq`: false when it must be ignored
     /// (a retransmission, or out of order).
     pub(super) fn accept_rseq(leg: &mut Leg, tag: &str, rseq: u32) -> bool {
         let Some(e) = leg.early.iter_mut().find(|e| e.tag == tag) else { return false };
@@ -220,10 +220,10 @@ impl UaEngine {
                 leg.generation = leg.generation.saturating_add(1);
                 leg.oa = Oa::LocalOffer(OfferVia::OurReliable1xx, Some(op));
             } else {
-                if !reliable {
-                    leg.early_answer = Some(b);
-                } else {
+                if reliable {
                     leg.ext.rel.negotiated_early = true;
+                } else {
+                    leg.early_answer = Some(b);
                 }
                 leg.remote_offer = None;
                 leg.oa = Oa::Stable;
@@ -260,23 +260,20 @@ impl UaEngine {
         leg.disarm(LegTimer::Rel1xxRetransmit);
         leg.disarm(LegTimer::Rel1xxGiveUp);
         if p.offer {
-            match req.sdp().filter(|a| sdp::is_valid(a)) {
-                Some(a) => {
-                    leg.oa = Oa::Stable;
-                    leg.negotiated = true;
-                    leg.ext.rel.negotiated_early = true;
-                    leg.stable_generation = leg.generation;
-                    let status = SipStatus { code: 200, reason: "PRACK".into() };
-                    self.emit(leg, Some(p.op), UaEvent::Completed(CompletedEvent { status, sdp: Some(a.to_vec()) }));
-                }
-                None => {
-                    let cause = Cause::new(CauseKind::ProtocolViolation).with_detail("PRACK without the answer to our offer");
-                    self.emit(leg, Some(p.op), UaEvent::Failed(FailureEvent { cause: cause.clone(), leg_failed: true, retry_after_ms: None }));
-                    self.uas_final(leg, 488, None, Vec::new(), None, now);
-                    Self::rel_finish(leg);
-                    self.terminate(leg, cause);
-                    return;
-                }
+            if let Some(a) = req.sdp().filter(|a| sdp::is_valid(a)) {
+                leg.oa = Oa::Stable;
+                leg.negotiated = true;
+                leg.ext.rel.negotiated_early = true;
+                leg.stable_generation = leg.generation;
+                let status = SipStatus { code: 200, reason: "PRACK".into() };
+                self.emit(leg, Some(p.op), UaEvent::Completed(CompletedEvent { status, sdp: Some(a.to_vec()) }));
+            } else {
+                let cause = Cause::new(CauseKind::ProtocolViolation).with_detail("PRACK without the answer to our offer");
+                self.emit(leg, Some(p.op), UaEvent::Failed(FailureEvent { cause: cause.clone(), leg_failed: true, retry_after_ms: None }));
+                self.uas_final(leg, 488, None, Vec::new(), None, now);
+                Self::rel_finish(leg);
+                self.terminate(leg, cause);
+                return;
             }
         }
         if let Some((r, op)) = leg.ext.rel.queue.pop_front() {

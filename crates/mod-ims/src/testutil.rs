@@ -137,7 +137,7 @@ impl MemDb {
 
     /// The rows of `table`, each as column → value.
     pub fn rows(&self, table: &str) -> Vec<std::collections::HashMap<String, sip_db::DbVal>> {
-        sip_core::sync::lock(&self.tables).get(table).map(|t| t.iter().map(|r| r.iter().cloned().collect()).collect()).unwrap_or_default()
+        sip_core::sync::lock(&self.tables).get(table).map_or_default(|t| t.iter().map(|r| r.iter().cloned().collect()).collect())
     }
 }
 
@@ -149,16 +149,13 @@ impl sip_db::DbConn for MemDb {
     fn query(&self, table: &str, cols: &[&str], filter: sip_db::Filter<'_>) -> Result<sip_db::Rows, sip_db::DbError> {
         self.check()?;
         let t = sip_core::sync::lock(&self.tables);
-        let rows = t
-            .get(table)
-            .map(|rows| {
-                rows.iter()
-                    .filter(|r| matches(r, filter))
-                    .map(|r| cols.iter().map(|c| r.iter().find(|(rc, _)| rc == c).map_or(sip_db::DbVal::Null, |(_, v)| v.clone())).collect())
-                    .collect()
-            })
-            .unwrap_or_default();
-        Ok(sip_db::Rows { cols: cols.iter().map(|c| c.to_string()).collect(), rows })
+        let rows = t.get(table).map_or_default(|rows| {
+            rows.iter()
+                .filter(|r| matches(r, filter))
+                .map(|r| cols.iter().map(|c| r.iter().find(|(rc, _)| rc == c).map_or(sip_db::DbVal::Null, |(_, v)| v.clone())).collect())
+                .collect()
+        });
+        Ok(sip_db::Rows { cols: cols.iter().map(std::string::ToString::to_string).collect(), rows })
     }
     fn insert(&self, table: &str, cols: &[&str], vals: &[sip_db::DbVal]) -> Result<(), sip_db::DbError> {
         self.check()?;
@@ -210,9 +207,9 @@ impl sip_core::RouteRunner for Script {
 
 /// Gives `hub` a script with these event routes and plain routes.
 pub fn script(hub: &sip_core::RouteHub, events: &[&str], routes: &[&str], on_event: EventFn) {
-    let events: Vec<String> = events.iter().map(|e| e.to_string()).collect();
+    let events: Vec<String> = events.iter().map(std::string::ToString::to_string).collect();
     hub.set_names(sip_core::RouteNames { event: events.clone(), ..Default::default() });
-    hub.set_runner(Arc::new(Script { events, routes: routes.iter().map(|r| r.to_string()).collect(), on_event }));
+    hub.set_runner(Arc::new(Script { events, routes: routes.iter().map(std::string::ToString::to_string).collect(), on_event }));
 }
 
 /// A registry with the core functions and `cdp` (identity scscf.ims.test,

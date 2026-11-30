@@ -1,4 +1,4 @@
-//! `ai` — answer SIP calls with a realtime voice AI: OpenAI Realtime or
+//! `ai` — answer SIP calls with a realtime voice AI: `OpenAI` Realtime or
 //! Gemini Live, with the system prompt taken from the call (a header).
 //!
 //! ```text
@@ -156,7 +156,10 @@ const PARAMS: &[&str] = &[
 
 impl Module for Ai {
     fn functions(&self) -> Option<Vec<FnSig>> {
-        use sip_core::sig::{ArgTy::*, Ret, arg, ctx, opt, sig};
+        use sip_core::sig::{
+            ArgTy::{Enum, Str},
+            Ret, arg, ctx, opt, sig,
+        };
         const ANSWER: &[Param] = &[arg("provider", Enum(&["openai", "gemini"])), arg("prompt", Str), opt("voice", Str)];
         Some(vec![
             sig("ai_answer", "answer", ANSWER, Ret::Action, "Answer the INVITE with a voice AI agent (prompt: instructions; \"b64:…\" for base64)")
@@ -241,12 +244,12 @@ impl Module for Ai {
             move |ctx: &mut Ctx<'_, '_>, (p, prompt, voice): &(DynStr, DynStr, Option<DynStr>)| {
                 let p = p.eval(ctx).into_owned();
                 let prompt = prompt.eval(ctx).into_owned();
-                let voice = voice.as_ref().map(|v| v.eval(ctx).into_owned()).unwrap_or_default();
+                let voice = voice.as_ref().map_or_default(|v| v.eval(ctx).into_owned());
                 answer(&i, ctx, &p, &prompt, &voice)
             },
         );
         let i = inner.clone();
-        reg.export("ai", "ai_dialog", |a: &[Arg]| sip_core::want_args(a, 0), move |ctx: &mut Ctx<'_, '_>, _: &()| in_dialog(&i, ctx));
+        reg.export("ai", "ai_dialog", |a: &[Arg]| sip_core::want_args(a, 0), move |ctx: &mut Ctx<'_, '_>, (): &()| in_dialog(&i, ctx));
         let i = inner.clone();
         reg.rpc.add("ai.list", "Calls answered by the AI module", move |_| {
             let calls = lock(&i.calls);
@@ -469,17 +472,18 @@ fn answer(inner: &Arc<Inner>, ctx: &mut Ctx<'_, '_>, provider: &str, prompt: &st
         return -1;
     }
     let mut prompt = match prompt.trim().strip_prefix("b64:") {
-        Some(b) => match provider::base64_decode(b) {
-            Some(p) => String::from_utf8_lossy(&p).into_owned(),
-            None => {
+        Some(b) => {
+            if let Some(p) = provider::base64_decode(b) {
+                String::from_utf8_lossy(&p).into_owned()
+            } else {
                 let _ = ctx.reply_with(400, "Bad Request", &warn("prompt is not valid base64"));
                 return -1;
             }
-        },
+        }
         None => prompt.trim().to_string(),
     };
     if prompt.is_empty() {
-        prompt = inner.cfg.default_prompt.clone();
+        prompt.clone_from(&inner.cfg.default_prompt);
     }
     if prompt.len() > inner.cfg.prompt_max {
         let _ = ctx.reply_with(400, "Bad Request", &warn("prompt too long"));
@@ -501,7 +505,7 @@ fn answer(inner: &Arc<Inner>, ctx: &mut Ctx<'_, '_>, provider: &str, prompt: &st
         let _ = ctx.reply_with(488, "Not Acceptable Here", &warn("SRTP is not supported"));
         return -1;
     }
-    let contact = ctx.msg.get(HdrKind::Contact).map(|h| uri_of(&text(h.body))).unwrap_or_default();
+    let contact = ctx.msg.get(HdrKind::Contact).map_or_default(|h| uri_of(&text(h.body)));
     if contact.is_empty() {
         let _ = ctx.reply_with(400, "Bad Request", &warn("missing Contact"));
         return -1;
@@ -669,7 +673,7 @@ mod tests {
         );
         assert_eq!((c.gemini.voice.as_str(), c.gemini.key.as_str()), ("Puck", "g"));
         assert_eq!((c.port_min, c.port_max, c.max_calls, c.prompt_max), (30000, 30999, 100, 16384));
-        assert_eq!((c.max_duration, c.rtp_timeout, c.connect_timeout), (Duration::from_secs(1800), Duration::from_secs(30), Duration::from_millis(5000)));
+        assert_eq!((c.max_duration, c.rtp_timeout, c.connect_timeout), (Duration::from_mins(30), Duration::from_secs(30), Duration::from_millis(5000)));
         assert!(c.end_call_tool && c.rtp_latch && c.media_ip.is_none());
         let c =
             cfg(&[("max_duration", "0"), ("rtp_timeout", "0"), ("connect_timeout", "5"), ("end_call_tool", "0"), ("rtp_latch", "0"), ("media_ip", " ::1 ")])

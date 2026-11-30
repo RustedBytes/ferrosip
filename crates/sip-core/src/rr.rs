@@ -6,6 +6,7 @@
 
 use crate::module::Ctx;
 use crate::net::{Dest, Proto};
+use std::fmt::Write as _;
 use std::net::SocketAddr;
 
 #[derive(Clone, Debug)]
@@ -60,7 +61,7 @@ fn transport_param(p: Proto) -> &'static str {
 
 fn uri(e: &RrEntry, addr: SocketAddr, proto: Proto, r2: bool, lr: &str) -> String {
     let params = &e.params;
-    let user = e.user.as_deref().map(|u| format!("{u}@")).unwrap_or_default();
+    let user = e.user.as_deref().map_or_default(|u| format!("{u}@"));
     let mut s = format!("sip:{user}{addr}{}", transport_param(proto));
     if r2 {
         s.push_str(";r2=on");
@@ -88,21 +89,26 @@ pub fn branch_lines(ctx: &Ctx<'_, '_>, dst: &Dest) -> Vec<u8> {
                     let v = v.trim_start_matches('<').trim_end_matches('>');
                     let v = if v.starts_with("sip:") || v.starts_with("sips:") { v.to_string() } else { format!("sip:{v}") };
                     let lrp = if v.contains(";lr") { String::new() } else { format!(";{lr}") };
-                    let params: String = e.params.iter().map(|p| format!(";{p}")).collect();
-                    out.push_str(&format!("{}: <{v}{lrp}{params}>\r\n", e.header));
+                    let params: String = e.params.iter().flat_map(|p| [";", p.as_str()]).collect();
+                    #[allow(clippy::let_underscore_must_use, reason = "writing into memory can't fail")]
+                    let _ = write!(out, "{}: <{v}{lrp}{params}>\r\n", e.header);
                 }
             }
             // Path always names the interface facing the registrar.
             RrKind::Auto { .. } if e.header == "Path" => {
-                out.push_str(&format!("Path: <{}>\r\n", uri(e, outb, dst.proto, false, lr)));
+                #[allow(clippy::let_underscore_must_use, reason = "writing into memory can't fail")]
+                let _ = write!(out, "Path: <{}>\r\n", uri(e, outb, dst.proto, false, lr));
             }
             RrKind::Auto { double } if *double && (inb != outb || ctx.src.proto != dst.proto) => {
                 // Top entry faces the next hop, the second the previous hop.
-                out.push_str(&format!("{}: <{}>\r\n", e.header, uri(e, outb, dst.proto, true, lr)));
-                out.push_str(&format!("{}: <{}>\r\n", e.header, uri(e, inb, ctx.src.proto, true, lr)));
+                #[allow(clippy::let_underscore_must_use, reason = "writing into memory can't fail")]
+                let _ = write!(out, "{}: <{}>\r\n", e.header, uri(e, outb, dst.proto, true, lr));
+                #[allow(clippy::let_underscore_must_use, reason = "writing into memory can't fail")]
+                let _ = write!(out, "{}: <{}>\r\n", e.header, uri(e, inb, ctx.src.proto, true, lr));
             }
             RrKind::Auto { .. } => {
-                out.push_str(&format!("{}: <{}>\r\n", e.header, uri(e, inb, ctx.src.proto, false, lr)));
+                #[allow(clippy::let_underscore_must_use, reason = "writing into memory can't fail")]
+                let _ = write!(out, "{}: <{}>\r\n", e.header, uri(e, inb, ctx.src.proto, false, lr));
             }
         }
     }

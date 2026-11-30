@@ -370,7 +370,7 @@ impl Txn {
                 self.linger(&mut out, TimerKind::I, now, i);
             }
             (Kind::InviteServer, State::Accepted, true) => out.push(TxnOut::Ack(req)),
-            (Kind::InviteServer, State::Proceeding | State::Completed, false) | (Kind::NonInviteServer, State::Proceeding | State::Completed, false) => {
+            (Kind::InviteServer | Kind::NonInviteServer, State::Proceeding | State::Completed, false) => {
                 if let Some(r) = &self.last_response {
                     out.push(TxnOut::Send(r.clone()));
                 }
@@ -490,7 +490,7 @@ mod tests {
         assert!(matches!(t.on_response(resp(180, Method::Invite), 10).as_slice(), [TxnOut::Response(_)]));
         let o = t.on_response(resp(486, Method::Invite), 20);
         let TxnOut::Send(ack) = &o[0] else { panic!() };
-        let ack = SipMessage::parse(ack, &Default::default()).unwrap();
+        let ack = SipMessage::parse(ack, &crate::Limits::default()).unwrap();
         assert_eq!(ack.method(), Some(&Method::Ack));
         assert_eq!(ack.to_tag().as_deref(), Some("2"));
         assert_eq!(ack.cseq(), Some((1, Method::Ack)));

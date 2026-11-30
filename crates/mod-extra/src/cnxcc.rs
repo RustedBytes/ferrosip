@@ -184,7 +184,10 @@ impl Module for Cnxcc {
 
     fn functions(&self) -> Option<Vec<FnSig>> {
         use sip_core::schema::Unit;
-        use sip_core::sig::{ArgTy::*, Ret, arg, ctx, sig};
+        use sip_core::sig::{
+            ArgTy::{Any, Duration, Int, Str, Var},
+            Ret, arg, ctx, sig,
+        };
         const CREDIT: &[Param] = &[
             arg("customer", Str),
             arg("max_credit", Any).eg("\"10.50\""),
@@ -275,7 +278,7 @@ impl Module for Cnxcc {
             |a: &[Arg]| nums(a),
             move |ctx: &mut Ctx, [customer]: &[DynStr; 1]| {
                 let c = customer.eval(ctx).into_owned();
-                let ids = lock(&me.clients).get(&c).map(|x| x.calls.iter().map(|y| y.callid.clone()).collect()).unwrap_or_default();
+                let ids = lock(&me.clients).get(&c).map_or_default(|x| x.calls.iter().map(|y| y.callid.clone()).collect());
                 me.kill(ids);
                 1
             },

@@ -1,11 +1,11 @@
-//! `pua` — presence user agent: sends and refreshes PUBLISHes for other
+//! `pua` — presence user agent: sends and refreshes `PUBLISHes` for other
 //! modules (entity tags, refresh before expiry, 412 → fresh publication,
 //! updates queued while one is in flight); RPC `pua.publish`.
 //!
 //! `pua_dialoginfo` — publishes dialog state (RFC 4235 dialog-info) for
 //! the caller and the callee of every dialog the `dialog` module tracks:
 //! trying → early → confirmed → terminated. Parameters: `presence_server`
-//! (where PUBLISHes go), `caller_trying` (1; Sipwise: 0 publishes the caller
+//! (where `PUBLISHes` go), `caller_trying` (1; Sipwise: 0 publishes the caller
 //! only from the first provisional), `callee_trying` (0), `include_callid`,
 //! `include_tags`, `include_localremote` (1), `override_lifetime`
 //! (default 3600 s; terminated states use 10 s), `send_publish_flag`
@@ -20,6 +20,7 @@ use sip_core::sync::lock;
 use sip_core::time::unix_secs;
 use sip_core::{Arg, Module, Outbound, Registry, ShardedMap};
 use std::collections::HashSet;
+use std::fmt::Write as _;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -93,7 +94,7 @@ impl Pua {
         {
             let mut g = lock(&st);
             if dst.is_some() {
-                g.dst = dst.clone();
+                g.dst.clone_from(&dst);
             }
             if g.in_flight {
                 g.pending = Some((body, expires));
@@ -113,11 +114,11 @@ impl Pua {
         };
         let mut h = format!("Event: {}\r\nExpires: {expires}\r\n", key.1);
         if let Some(e) = &etag {
-            h.push_str(&format!("SIP-If-Match: {e}\r\n"));
+            let _ = write!(h, "SIP-If-Match: {e}\r\n");
         }
         let body = body.unwrap_or_default();
         if !body.is_empty() {
-            h.push_str(&format!("Content-Type: {ctype}\r\n"));
+            let _ = write!(h, "Content-Type: {ctype}\r\n");
         }
         let proxy = dst.clone().or_else(|| lock(&self.outbound_proxy).clone());
         let req = UacRequest {
@@ -289,25 +290,26 @@ impl PuaDialoginfo {
         let e = xml::escape;
         let mut d = format!("<dialog id=\"{}\"", e(&c.callid));
         if self.include_callid.load(Ordering::Relaxed) {
-            d.push_str(&format!(" call-id=\"{}\"", e(&c.callid)));
+            let _ = write!(d, " call-id=\"{}\"", e(&c.callid));
         }
         if self.include_tags.load(Ordering::Relaxed) {
             if !ltag.is_empty() {
-                d.push_str(&format!(" local-tag=\"{}\"", e(ltag)));
+                let _ = write!(d, " local-tag=\"{}\"", e(ltag));
             }
             if !rtag.is_empty() {
-                d.push_str(&format!(" remote-tag=\"{}\"", e(rtag)));
+                let _ = write!(d, " remote-tag=\"{}\"", e(rtag));
             }
         }
-        d.push_str(&format!(" direction=\"{}\"><state>{state}</state>", if initiator { "initiator" } else { "recipient" }));
+        let _ = write!(d, " direction=\"{}\"><state>{state}</state>", if initiator { "initiator" } else { "recipient" });
         if self.include_localremote.load(Ordering::Relaxed) {
-            d.push_str(&format!(
+            let _ = write!(
+                d,
                 "<local><identity>{}</identity><target uri=\"{}\"/></local><remote><identity>{}</identity><target uri=\"{}\"/></remote>",
                 e(local),
                 e(local),
                 e(remote),
                 e(remote)
-            ));
+            );
         }
         d.push_str("</dialog>");
         format!(

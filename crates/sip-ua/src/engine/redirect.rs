@@ -3,7 +3,7 @@
 //! With `max_redirects` > 0 the engine follows a 3xx itself: the Contact
 //! URIs in q order (highest first, ties in received order), skipping any
 //! URI this call already tried (loop protection), at most `max_redirects`
-//! times. Each retry is a new transaction (new branch, CSeq + 1, same
+//! times. Each retry is a new transaction (new branch, `CSeq` + 1, same
 //! Call-ID and From tag) to the new Request-URI, resolved afresh. Without
 //! it — or when nothing is left to try — the 3xx ends the leg and its
 //! contacts travel in the failure cause, for the application to decide.

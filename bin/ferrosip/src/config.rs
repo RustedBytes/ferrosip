@@ -11,6 +11,7 @@
 use sip_core::Arg;
 use sip_core::schema::{self, ParamSpec, Ty, Unit, Value};
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use toml::{Table, Value as T};
 
@@ -31,17 +32,13 @@ fn read(path: &Path) -> Result<Table, String> {
 }
 
 fn record(sources: &mut BTreeMap<String, String>, prefix: &str, v: &T, label: &str) {
-    match v {
-        // Arrays of tables ([[listen]]) are one value: replaced as a whole.
-        T::Table(t) => {
-            for (k, x) in t {
-                record(sources, &join(prefix, k), x, label);
-            }
+    if let T::Table(t) = v {
+        for (k, x) in t {
+            record(sources, &join(prefix, k), x, label);
         }
-        _ => {
-            sources.retain(|k, _| !(k == prefix || k.starts_with(&format!("{prefix}."))));
-            sources.insert(prefix.to_string(), label.to_string());
-        }
+    } else {
+        sources.retain(|k, _| !(k == prefix || k.starts_with(&format!("{prefix}."))));
+        sources.insert(prefix.to_string(), label.to_string());
     }
 }
 
@@ -68,7 +65,7 @@ fn merge(into: &mut Table, from: Table, prefix: &str, label: &str, sources: &mut
 fn parse_set(s: &str) -> Result<(Vec<String>, T), String> {
     let (path, raw) = s.split_once('=').ok_or_else(|| format!("--set {s:?}: expected path=value"))?;
     let keys: Vec<String> = path.trim().split('.').map(str::to_string).collect();
-    if keys.iter().any(|k| k.is_empty()) {
+    if keys.iter().any(std::string::String::is_empty) {
         return Err(format!("--set {s:?}: bad path"));
     }
     let v = format!("v = {raw}").parse::<Table>().ok().and_then(|mut t| t.remove("v")).unwrap_or_else(|| T::String(raw.to_string()));
@@ -104,7 +101,7 @@ fn load_with_env(base: &Path, overlays: &[PathBuf], sets: &[String], env: Env) -
     }
     let snapshot = table.clone();
     interpolate_table(&mut table, &snapshot, "", env)?;
-    let dir = base.parent().map(Path::to_path_buf).unwrap_or_default();
+    let dir = base.parent().map_or_default(Path::to_path_buf);
     Ok(Layered { table, sources, dir })
 }
 
@@ -442,35 +439,34 @@ pub fn modules(l: &Layered, schema_of: SchemaOf<'_>) -> Result<Vec<ModLoad>, Vec
                 }
             };
             let typed = schemas.iter().find_map(|(m, s)| s.as_ref()?.iter().find(|p| p.name == key).map(|p| (*m, *p)));
-            let (module, args, checked) = match typed {
-                Some((m, spec)) => match schema::convert(&spec, &val) {
+            let (module, args, checked) = if let Some((m, spec)) = typed {
+                match schema::convert(&spec, &val) {
                     Ok(a) => (m, a, true),
                     Err(e) => {
                         errors.push(format!("{path}: {e}"));
                         continue;
                     }
-                },
-                None => {
-                    // Only a member that always loads and has no schema yet
-                    // takes keys as given (an optional one would swallow typos).
-                    let unschema: Vec<&str> = schemas.iter().filter(|(m, s)| s.is_none() && always.contains(m)).map(|(m, _)| *m).collect();
-                    let optional_raw: Vec<&str> = schemas.iter().filter(|(m, s)| s.is_none() && !always.contains(m)).map(|(m, _)| *m).collect();
-                    if let [only] = unschema[..] {
-                        match raw_args(&val) {
-                            Ok(a) => (only, a, false),
-                            Err(e) => {
-                                errors.push(format!("{path}: {e}"));
-                                continue;
-                            }
+                }
+            } else {
+                // Only a member that always loads and has no schema yet
+                // takes keys as given (an optional one would swallow typos).
+                let unschema: Vec<&str> = schemas.iter().filter(|(m, s)| s.is_none() && always.contains(m)).map(|(m, _)| *m).collect();
+                let optional_raw: Vec<&str> = schemas.iter().filter(|(m, s)| s.is_none() && !always.contains(m)).map(|(m, _)| *m).collect();
+                if let [only] = unschema[..] {
+                    match raw_args(&val) {
+                        Ok(a) => (only, a, false),
+                        Err(e) => {
+                            errors.push(format!("{path}: {e}"));
+                            continue;
                         }
-                    } else {
-                        let names: Vec<&str> = schemas.iter().filter_map(|(_, s)| s.as_ref()).flatten().map(|p| p.name).collect();
-                        let direct: Vec<&str> = unschema.iter().chain(&optional_raw).copied().collect();
-                        let hint =
-                            if direct.is_empty() { String::new() } else { format!(" (or set it under [modules.{}] directly)", direct.join("] / [modules.")) };
-                        errors.push(format!("{path}: unknown parameter {key:?} for {sec}{}{hint}", schema::suggest(key, names)));
-                        continue;
                     }
+                } else {
+                    let names: Vec<&str> = schemas.iter().filter_map(|(_, s)| s.as_ref()).flatten().map(|p| p.name).collect();
+                    let direct: Vec<&str> = unschema.iter().chain(&optional_raw).copied().collect();
+                    let hint =
+                        if direct.is_empty() { String::new() } else { format!(" (or set it under [modules.{}] directly)", direct.join("] / [modules.")) };
+                    errors.push(format!("{path}: unknown parameter {key:?} for {sec}{}{hint}", schema::suggest(key, names)));
+                    continue;
                 }
             };
             loads
@@ -595,7 +591,7 @@ impl Core {
         self.0.get(k)?.first()?.str().ok().map(str::to_string)
     }
     pub fn strs(&self, k: &str) -> Vec<String> {
-        self.0.get(k).map(|v| v.iter().filter_map(|a| a.str().ok().map(str::to_string)).collect()).unwrap_or_default()
+        self.0.get(k).map_or_default(|v| v.iter().filter_map(|a| a.str().ok().map(str::to_string)).collect())
     }
 }
 
@@ -767,7 +763,7 @@ pub fn settings(l: &Layered) -> Result<Settings, Vec<String>> {
 // -------------------------------------------------------------- reload ---
 
 fn arg_text(a: &Arg) -> String {
-    a.str().map(|s| format!("{s:?}")).unwrap_or_else(|_| a.int().map(|i| i.to_string()).unwrap_or_default())
+    a.str().map_or_else(|_| a.int().map_or_default(|i| i.to_string()), |s| format!("{s:?}"))
 }
 
 /// What is running: module parameters as applied, and every setting
@@ -822,11 +818,11 @@ pub fn reload_diff(running: &Running, new: &Layered, new_mods: &[ModLoad], schem
             match (live, new.get(k)) {
                 (false, _) => plan.restart.push(what),
                 (true, Some(args)) => {
-                    plan.apply.push((m.name.clone(), k.to_string(), (*args).clone(), args.iter().map(arg_text).collect::<Vec<_>>().join(", ")))
+                    plan.apply.push((m.name.clone(), k.to_string(), (*args).clone(), args.iter().map(arg_text).collect::<Vec<_>>().join(", ")));
                 }
                 // Removed from the file: back to the default, when it has one.
                 (true, None) => match spec.filter(|p| !p.default.is_empty()).map(|p| {
-                    let v = p.default.parse::<i64>().map(Value::Int).unwrap_or_else(|_| Value::Str(p.default.into()));
+                    let v = p.default.parse::<i64>().map_or_else(|_| Value::Str(p.default.into()), Value::Int);
                     schema::convert(p, &v)
                 }) {
                     Some(Ok(args)) => plan.apply.push((m.name.clone(), k.to_string(), args, format!("default {}", spec.map_or("", |p| p.default)))),
@@ -871,35 +867,25 @@ pub fn explain(l: &Layered, mods: &[ModLoad], schema_of: SchemaOf<'_>) -> String
     leaves("", &T::Table(l.table.clone()), &mut all);
     let w = all.iter().map(|(k, v)| k.len().saturating_add(v.len())).max().unwrap_or(0).min(80);
     for (k, v) in &all {
-        let src = l.sources.get(k).map(String::as_str).unwrap_or("?");
-        out.push_str(&format!("{:<w$}  # {src}\n", format!("{k} = {v}"), w = w.saturating_add(3)));
+        let src = l.sources.get(k).map_or("?", String::as_str);
+        let _ = writeln!(out, "{:<w$}  # {src}", format!("{k} = {v}"), w = w.saturating_add(3));
     }
     out.push_str("\n# Modules, in load order\n");
     for m in mods {
         let spec = schema_of(&m.name).flatten();
-        let alias = ALIASES
-            .iter()
-            .find(|a| a.always.contains(&m.name.as_str()) || a.optional.contains(&m.name.as_str()))
-            .map(|a| format!(" ({})", a.name))
-            .unwrap_or_default();
-        out.push_str(&format!("{}{alias}  # {}{}\n", m.name, m.why, if spec.is_none() { "; no schema: values passed as given" } else { "" }));
+        let alias =
+            ALIASES.iter().find(|a| a.always.contains(&m.name.as_str()) || a.optional.contains(&m.name.as_str())).map_or_default(|a| format!(" ({})", a.name));
+        let _ = writeln!(out, "{}{alias}  # {}{}", m.name, m.why, if spec.is_none() { "; no schema: values passed as given" } else { "" });
         for (i, (k, args, src, checked)) in m.params.iter().enumerate() {
-            let given = args
-                .iter()
-                .map(|a| a.str().map(|s| format!("{s:?}")).unwrap_or_else(|_| a.int().map(|i| i.to_string()).unwrap_or_default()))
-                .collect::<Vec<_>>()
-                .join(", ");
+            let given =
+                args.iter().map(|a| a.str().map_or_else(|_| a.int().map_or_default(|i| i.to_string()), |s| format!("{s:?}"))).collect::<Vec<_>>().join(", ");
             let written = m.written.get(i).cloned().unwrap_or_else(|| given.clone());
             let conv = if written == given { String::new() } else { format!(" (→ {given})") };
             let reload = spec.iter().flatten().any(|p| p.name == k && p.reload);
-            out.push_str(&format!(
-                "  {k} = {written}{conv}  # {src}{}{}\n",
-                if *checked { "" } else { ", unchecked" },
-                if reload { ", reloadable" } else { "" }
-            ));
+            let _ = writeln!(out, "  {k} = {written}{conv}  # {src}{}{}", if *checked { "" } else { ", unchecked" }, if reload { ", reloadable" } else { "" });
         }
         for p in spec.iter().flatten().filter(|p| !p.default.is_empty() && !m.params.iter().any(|(k, ..)| k == p.name)) {
-            out.push_str(&format!("  {} = {}  # default{}\n", p.name, p.default, if p.reload { ", reloadable" } else { "" }));
+            let _ = writeln!(out, "  {} = {}  # default{}", p.name, p.default, if p.reload { ", reloadable" } else { "" });
         }
     }
     out
@@ -917,22 +903,23 @@ pub fn reference(modules: &[(&str, Vec<ParamSpec>)], markdown: bool, sections: &
     let mut out = String::new();
     let section = |out: &mut String, title: &str, params: &[ParamSpec]| {
         if markdown {
-            out.push_str(&format!("## {}\n\n| Name | Type | Default | Description |\n|---|---|---|---|\n", md_text(title)));
+            let _ = write!(out, "## {}\n\n| Name | Type | Default | Description |\n|---|---|---|---|\n", md_text(title));
             for p in params {
                 let d = if p.default.is_empty() { "—".to_string() } else { format!("`{}`", p.default) };
-                out.push_str(&format!("| `{}` | {} | {d} | {}{} |\n", p.name, p.ty.describe(), md_text(p.doc), if p.reload { " (reloadable)" } else { "" }));
+                let _ = writeln!(out, "| `{}` | {} | {d} | {}{} |", p.name, p.ty.describe(), md_text(p.doc), if p.reload { " (reloadable)" } else { "" });
             }
             out.push('\n');
         } else {
-            out.push_str(&format!("[{title}]\n"));
+            let _ = writeln!(out, "[{title}]");
             for p in params {
-                out.push_str(&format!(
+                let _ = write!(
+                    out,
                     "  {:<28} {}{}\n      {}\n",
                     p.name,
                     p.ty.describe(),
                     if p.default.is_empty() { String::new() } else { format!(", default {}", p.default) },
                     p.doc
-                ));
+                );
             }
             out.push('\n');
         }
@@ -971,6 +958,7 @@ mod tests {
     const UL: &[ParamSpec] = &[schema::p("db_mode", Ty::Enum(&[("off", "0"), ("write-back", "2")]), "off", "")];
     const REG: &[ParamSpec] = &[schema::p("max_expires", Ty::Duration(Unit::Sec), "", "")];
 
+    #[allow(clippy::option_option, reason = "three states: unknown module, no schema, parameters")]
     fn schema_of(m: &str) -> Option<Option<Vec<ParamSpec>>> {
         match m {
             "tm" => Some(Some(TM.to_vec())),

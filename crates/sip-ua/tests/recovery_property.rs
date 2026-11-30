@@ -1,6 +1,6 @@
 //! Random crashes (random boundary, random downtime) during random calls
 //! over a lossy, reordering network, both sides durable. Whatever happens:
-//! state drains (engines and journals), no CSeq is reused by two requests
+//! state drains (engines and journals), no `CSeq` is reused by two requests
 //! of a dialog, one keyed Originate is one call, and per-leg event
 //! sequences are consistent once replay duplicates are removed.
 

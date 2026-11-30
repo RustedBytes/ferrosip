@@ -134,7 +134,7 @@ mod tests {
         }
         assert_eq!(parse(&pkt(0x80, &[])).map(|(pt, seq, _)| (pt, seq)), Some((8, 7)));
         let mut marked = pkt(0x80, &[]);
-        marked[1] = 0x80 | 101;
+        marked[1] = 0x80 | 0x65; // marker bit + PT 101
         assert_eq!(parse(&marked).map(|(pt, _, _)| pt), Some(101), "the marker bit is not part of the PT");
     }
 

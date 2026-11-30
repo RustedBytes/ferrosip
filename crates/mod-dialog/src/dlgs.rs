@@ -94,7 +94,7 @@ fn call_id(ctx: &mut Ctx<'_, '_>) -> Option<Box<str>> {
     std::str::from_utf8(b).ok().map(|s| s.trim().into())
 }
 
-/// The CSeq method of a reply.
+/// The `CSeq` method of a reply.
 fn cseq_method(ctx: &mut Ctx<'_, '_>) -> Option<Method> {
     ctx.msg.parse_headers(HdrFlags::CSEQ).ok()?;
     Some(Method::from_cseq(ctx.msg.get(HdrKind::CSeq)?.body))
@@ -201,7 +201,10 @@ impl Module for Dlgs {
     }
 
     fn functions(&self) -> Option<Vec<sip_core::sig::FnSig>> {
-        use sip_core::sig::{ArgTy::*, Param, Ret, arg, ctx, sig};
+        use sip_core::sig::{
+            ArgTy::{Enum, Str},
+            Param, Ret, arg, ctx, sig,
+        };
         const INIT: &[Param] = &[arg("src", Str), arg("dst", Str), arg("data", Str)];
         const COUNT: &[Param] = &[arg("field", Enum(&["src", "dst", "data", "any"])), arg("op", Enum(&["eq", "ne", "sw", "re"])), arg("value", Str)];
         const TAG: &[Param] = &[arg("tag", Str)];
@@ -249,7 +252,7 @@ impl Module for Dlgs {
             "dlgs",
             "dlgs_update",
             |a: &[Arg]| want_args(a, 0),
-            move |ctx: &mut Ctx, _: &()| {
+            move |ctx: &mut Ctx, (): &()| {
                 let Some(cid) = call_id(ctx) else { return -1 };
                 let to = match ctx.msg.method() {
                     Some(Method::Ack) => State::Confirmed,
@@ -312,7 +315,7 @@ impl Module for Dlgs {
 
         let me = self.clone();
         reg.rpc.add("dlgs.stats", "Tracked calls by state", move |_| {
-            let mut by: std::collections::BTreeMap<&'static str, u64> = Default::default();
+            let mut by: std::collections::BTreeMap<&'static str, u64> = std::collections::BTreeMap::default();
             me.items.for_each_mut(|_, it| {
                 let n = by.entry(it.state.name()).or_default();
                 *n = n.saturating_add(1);
@@ -410,7 +413,7 @@ mod tests {
         f(&mut ctx)
     }
 
-    /// A request of call `cid` (CSeq method = `method`).
+    /// A request of call `cid` (`CSeq` method = `method`).
     fn request(method: &str, cid: &str) -> String {
         format!(
             "{method} sip:bob@b.example SIP/2.0\nVia: SIP/2.0/UDP 192.0.2.9;branch=z9hG4bK1\nFrom: <sip:alice@a.example>;tag=ft\n\

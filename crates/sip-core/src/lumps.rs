@@ -1,6 +1,6 @@
 //! "Lumps": message edits recorded as (offset, delete-len, insert-bytes)
 //! against the original receive buffer and applied in one pass at send time.
-//! Same idea as Kamailio's data_lump.c / msg_translator.c — the message is
+//! Same idea as Kamailio's `data_lump.c` / `msg_translator.c` — the message is
 //! never re-serialised from a parsed model.
 
 #[derive(Default)]

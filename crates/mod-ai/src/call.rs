@@ -219,7 +219,7 @@ pub fn run(inner: Arc<Inner>, call: Arc<Call>, rx: Receiver<Ev>, sock: UdpSocket
         let mut st = call.lock();
         st.phase = Phase::Done;
         st.ended = Some(Instant::now());
-        st.reason = reason.clone();
+        st.reason.clone_from(&reason);
     }
     inner.active.fetch_sub(1, Ordering::Relaxed);
     if let End::Bye(_) = end {
@@ -277,7 +277,7 @@ fn session(inner: &Inner, call: &Call, rx: &Receiver<Ev>, sock: &UdpSocket, prom
         }
         Err(e) => {
             // The URL carries Gemini's key: log the host only.
-            let host = wsc::parse_url(&url).map(|u| u.host).unwrap_or_default();
+            let host = wsc::parse_url(&url).map_or_default(|u| u.host);
             sip_core::elog!("ai: call {}: cannot reach {} ({host}): {e}", call.callid, call.kind.name());
             inner.failed.fetch_add(1, Ordering::Relaxed);
             return fail(inner, call, 503, "Service Unavailable", &format!("provider unavailable: {}", e.chars().take(120).collect::<String>()));

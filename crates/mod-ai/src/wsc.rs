@@ -6,6 +6,7 @@ use ring::rand::{SecureRandom, SystemRandom};
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
 use sip_transport::ws::{self, Parsed, op};
+use std::fmt::Write as _;
 use std::io::{self, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::Arc;
@@ -363,7 +364,7 @@ fn handshake(u: &Url, key: &str, headers: &[(&str, String)]) -> String {
         u.path
     );
     for (n, v) in headers {
-        req.push_str(&format!("{n}: {v}\r\n"));
+        let _ = write!(req, "{n}: {v}\r\n");
     }
     req.push_str("\r\n");
     req

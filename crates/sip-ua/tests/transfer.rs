@@ -141,7 +141,7 @@ fn replaces_is_validated() {
     net.inject(C, "10.0.0.9:5060", &inv(&format!("{};to-tag={};from-tag={};early-only", d.call_id, d.local_tag, d.remote_tag), "e1"));
     net.inject(C, "10.0.0.9:5060", &inv(&format!("{};to-tag={};from-tag={}", d.call_id, d.remote_tag, d.local_tag), "e2"));
     net.inject(C, "10.0.0.9:5060", &inv("only-a-call-id", "e3"));
-    let codes: Vec<String> = net.captured.iter().map(|p| p.first_line()).filter(|l| !l.contains(" 100 ")).collect();
+    let codes: Vec<String> = net.captured.iter().map(sim::Packet::first_line).filter(|l| !l.contains(" 100 ")).collect();
     assert_eq!(codes, vec!["SIP/2.0 486 Busy Here", "SIP/2.0 481 Call/Transaction Does Not Exist", "SIP/2.0 400 Bad Request"]);
     assert_eq!(net.count(C, |e| matches!(e, UaEvent::IncomingInvite(_))), 1);
 }

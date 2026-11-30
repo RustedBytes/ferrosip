@@ -9,6 +9,7 @@ pub mod corefns;
 pub mod dns;
 pub mod error;
 pub mod flow;
+pub mod hex;
 pub mod json;
 pub mod limit;
 pub mod log;

@@ -72,7 +72,7 @@ impl Dialect {
 /// Split ferrosip's own query parameters off a URL (they are not the
 /// driver's): returns the URL without `keys`, and their values.
 fn take_params(url: &str, keys: &[&str]) -> (String, std::collections::HashMap<String, String>) {
-    let Some((base, q)) = url.split_once('?') else { return (url.to_string(), Default::default()) };
+    let Some((base, q)) = url.split_once('?') else { return (url.to_string(), std::collections::HashMap::default()) };
     let mut taken = std::collections::HashMap::new();
     let kept: Vec<&str> = q
         .split('&')
@@ -138,7 +138,7 @@ impl<C> Pool<C> {
     /// a refused statement is returned as is.
     fn run<R>(&self, connect: impl Fn() -> Result<C, DbError>, mut f: impl FnMut(&mut C) -> Result<R, DbError>) -> Result<R, DbError> {
         for attempt in 0..2 {
-            let pooled = self.idle.lock().unwrap_or_else(|e| e.into_inner()).pop();
+            let pooled = self.idle.lock().unwrap_or_else(std::sync::PoisonError::into_inner).pop();
             let mut c = match pooled {
                 Some(c) if attempt == 0 => c,
                 _ => connect()?,
@@ -160,7 +160,7 @@ impl<C> Pool<C> {
     }
 
     fn put(&self, c: C) {
-        let mut g = self.idle.lock().unwrap_or_else(|e| e.into_inner());
+        let mut g = self.idle.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if g.len() < self.max {
             g.push(c);
         }
@@ -214,9 +214,9 @@ mod tests {
 
     #[test]
     fn statements_per_dialect() {
+        type Built = Result<(String, Vec<DbVal>), String>;
         let f: &[(&str, DbVal)] = &[("username", s("a")), ("domain", s("d"))];
         let set: &[(&str, DbVal)] = &[("expires", DbVal::Int(5)), ("q", DbVal::Null)];
-        type Built = Result<(String, Vec<DbVal>), String>;
         let cases: Vec<(Built, &str)> = vec![
             (Dialect::MySql.select("t", &[], &[]), "SELECT * FROM `t`"),
             (Dialect::Pg.select("t", &[], &[]), r#"SELECT * FROM "t""#),

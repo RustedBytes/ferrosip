@@ -5,7 +5,7 @@
 //! `log_flag` / `db_flag` (answered; with `failed_transaction_flag` also
 //! failed ones), `log_missed_flag` / `db_missed_flag` (final ≥ 300, into
 //! `db_table_missed_calls`). `early_media=1` also records a 183.
-//! Records: method, from_tag, to_tag, callid, sip_code, sip_reason, time
+//! Records: method, `from_tag`, `to_tag`, callid, `sip_code`, `sip_reason`, time
 //! (Unix seconds) plus `log_extra` / `db_extra` (`name=$pv;…`, evaluated
 //! on the request).
 //!
@@ -14,8 +14,8 @@
 //!
 //! CDRs (`cdr_enable=1`, needs `dialog`): one record per confirmed call
 //! when it ends — logged, and written to `cdrs_table` when `db_url` is set:
-//! sip_call_id, sip_from_tag, sip_to_tag, src_username, src_domain,
-//! dst_username, dst_domain, call_start_time, duration (+ `cdr_extra`
+//! `sip_call_id`, `sip_from_tag`, `sip_to_tag`, `src_username`, `src_domain`,
+//! `dst_username`, `dst_domain`, `call_start_time`, duration (+ `cdr_extra`
 //! entries `name=$dlg_var(x)`).
 
 use crate::args;
@@ -31,6 +31,7 @@ use sip_core::{Arg, Ctx, Dest, Lumps, Module, Outbound, Proto, Registry, TxnVars
 use sip_db::DbVal;
 use sip_parser::uri::{name_addr, param};
 use sip_parser::{HdrFlags, HdrKind, Msg, parse_uri};
+use std::fmt::Write as _;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -111,12 +112,12 @@ impl Acc {
         let s = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
         let method = match ctx.msg.first {
             sip_parser::FirstLine::Request { method_raw, .. } => s(method_raw),
-            _ => return None,
+            sip_parser::FirstLine::Response { .. } => return None,
         };
-        let callid = ctx.msg.get(HdrKind::CallId).map(|h| s(h.body)).unwrap_or_default();
-        let from_tag = ctx.msg.get(HdrKind::From).and_then(|h| param(name_addr(h.body).1, b"tag")).map(s).unwrap_or_default();
+        let callid = ctx.msg.get(HdrKind::CallId).map_or_default(|h| s(h.body));
+        let from_tag = ctx.msg.get(HdrKind::From).and_then(|h| param(name_addr(h.body).1, b"tag")).map_or_default(s);
         let to_tag = to_tag.or_else(|| ctx.msg.get(HdrKind::To).and_then(|h| param(name_addr(h.body).1, b"tag")).map(s)).unwrap_or_default();
-        let extra = extras.map(|e| e.iter().map(|(k, f)| (k.clone(), f.eval(ctx))).collect()).unwrap_or_default();
+        let extra = extras.map_or_default(|e| e.iter().map(|(k, f)| (k.clone(), f.eval(ctx))).collect());
         Some(Record { method, from_tag, to_tag, callid, code, reason: reason.to_string(), extra })
     }
 
@@ -132,7 +133,7 @@ impl Acc {
             r.reason
         );
         for (k, v) in &r.extra {
-            line.push_str(&format!(";{k}={v}"));
+            let _ = write!(line, ";{k}={v}");
         }
         sip_core::log::log(sip_core::log::L_NOTICE, &line);
     }
@@ -203,20 +204,19 @@ impl Acc {
     fn cdr(&self, e: &mod_dialog::DlgEnd) {
         let uh = |u: &str| {
             parse_uri(u.as_bytes())
-                .map(|p| (String::from_utf8_lossy(p.user.unwrap_or(b"")).into_owned(), String::from_utf8_lossy(p.host).into_owned()))
-                .unwrap_or_default()
+                .map_or_default(|p| (String::from_utf8_lossy(p.user.unwrap_or(b"")).into_owned(), String::from_utf8_lossy(p.host).into_owned()))
         };
         let (su, sd) = uh(&e.from_uri);
         let (du, dd) = uh(&e.to_uri);
         let dur = e.end_ts.saturating_sub(e.start_ts);
         let extra: Vec<(String, String)> =
-            self.cdr_extra.get().map(|x| x.iter().map(|(k, var)| (k.clone(), e.vars.get(var).cloned().unwrap_or_default())).collect()).unwrap_or_default();
+            self.cdr_extra.get().map_or_default(|x| x.iter().map(|(k, var)| (k.clone(), e.vars.get(var).cloned().unwrap_or_default())).collect());
         let mut line = format!(
             "CDR: call_start_time={};duration={dur};sip_call_id={};sip_from_tag={};sip_to_tag={};src_username={su};src_domain={sd};dst_username={du};dst_domain={dd}",
             e.start_ts, e.callid, e.from_tag, e.to_tag
         );
         for (k, v) in &extra {
-            line.push_str(&format!(";{k}={v}"));
+            let _ = write!(line, ";{k}={v}");
         }
         sip_core::log::log(sip_core::log::L_NOTICE, &line);
         if let Some(db) = self.db.get() {
@@ -256,7 +256,7 @@ fn comment(c: &str) -> (u16, String) {
 
 impl Module for Acc {
     fn functions(&self) -> Option<Vec<FnSig>> {
-        use sip_core::sig::{ArgTy::*, Ret, arg, sig};
+        use sip_core::sig::{ArgTy::Str, Ret, arg, sig};
         const DB: &[Param] = &[arg("comment", Str), arg("table", Str)];
         const COMMENT: &[Param] = &[arg("comment", Str)];
         Some(vec![
@@ -451,7 +451,7 @@ mod tests {
         assert!(with_ctx(&reply, udp("192.0.2.1:5060"), &net, |ctx| acc.record(ctx, 200, "OK", None, None)).is_none(), "not a request");
     }
 
-    /// An acc with db_flag 1, db_missed_flag 2, failed_transaction_flag 3
+    /// An acc with `db_flag` 1, `db_missed_flag` 2, `failed_transaction_flag` 3
     /// and a database that records inserts.
     fn acc_with_db() -> (Acc, Arc<Inserts>) {
         let acc = Acc::default();
@@ -635,7 +635,7 @@ Call-ID: cid-1\nCSeq: 1 INVITE\nContent-Length: 0\n\n"
             to_tag: "t".into(),
             start_ts: 1,
             end_ts: 2,
-            vars: Default::default(),
+            vars: std::collections::HashMap::default(),
         };
         acc.cdr(&e);
         assert!(acc.db.get().is_none());

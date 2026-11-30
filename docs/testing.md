@@ -77,7 +77,12 @@ fuzz/run.sh 60                          # needs nightly + cargo-fuzz; seconds pe
       in the worker, which panic isolation contains, instead of wrapping;
     - `unwrap_used`, `expect_used`, `panic`, `unreachable` and
       `mem_forget` outside tests (`clippy.toml`);
-    - `allow_attributes_without_reason`: every `#[allow]` says why.
+    - `allow_attributes_without_reason`: every `#[allow]` says why;
+    - all of `clippy::pedantic`, except a short list allowed in the root
+      `Cargo.toml`, each with its reason (`must_use_candidate`,
+      `missing_errors_doc`, `too_many_lines`, `needless_pass_by_value`
+      for thread entry points, RFC-style short names, bulk imports of
+      constant tables…).
 
     The core crates
     (sip-core, sip-transport, sip-diameter, sip-db) also warn on

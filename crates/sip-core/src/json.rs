@@ -90,7 +90,7 @@ pub fn to_val(v: &Value) -> Val {
     }
 }
 
-/// A typed value for jansson_set/append ("string", "integer", "real",
+/// A typed value for `jansson_set/append` ("string", "integer", "real",
 /// "true", "false", "null", "object", "array").
 pub fn typed(ty: &str, v: &str) -> Result<Value, String> {
     Ok(match ty.to_ascii_lowercase().as_str() {

@@ -1,4 +1,4 @@
-//! `nathelper` — signalling-side NAT traversal: detect NATed clients
+//! `nathelper` — signalling-side NAT traversal: detect `NATed` clients
 //! (`nat_uac_test`), rewrite their Contact / SDP to the address the packet
 //! really came from, the `;alias` connection-reuse trick
 //! (`set_contact_alias` / `handle_ruri_alias`), and keep-alive pings to
@@ -12,6 +12,7 @@ use sip_core::sig::{FnSig, Param};
 use sip_core::sync::lock;
 use sip_core::{Arg, Ctx, Dest, Module, Outbound, Proto, Registry, want_args};
 use sip_parser::{HdrKind, parse_uri};
+use std::fmt::Write as _;
 use std::io::Write as _;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
@@ -84,7 +85,7 @@ fn memfind(hay: &[u8], needle: &[u8]) -> Option<usize> {
 fn host_port(d: &Dest) -> String {
     match d.addr.ip() {
         IpAddr::V6(ip) => format!("[{ip}]:{}", d.addr.port()),
-        ip => format!("{ip}:{}", d.addr.port()),
+        ip @ IpAddr::V4(_) => format!("{ip}:{}", d.addr.port()),
     }
 }
 
@@ -164,7 +165,7 @@ impl NatHelper {
         let Some((_, e)) = hostport_span(ctx.msg.buf, pos, &uri) else { return -1 };
         let ip = match d.addr.ip() {
             IpAddr::V6(ip) => format!("[{ip}]"),
-            ip => ip.to_string(),
+            ip @ IpAddr::V4(_) => ip.to_string(),
         };
         // Insert after the URI's parameters (before `>` / header params).
         let uri_end = pos.saturating_add(uri.len());
@@ -218,7 +219,7 @@ impl NatHelper {
         1
     }
 
-    /// fix_nated_sdp(flags[, ip]): 1 add `a=direction:active`, 2 rewrite
+    /// `fix_nated_sdp(flags`[, ip]): 1 add `a=direction:active`, 2 rewrite
     /// `c=` addresses, 8 rewrite the `o=` address.
     fn fix_nated_sdp(ctx: &mut Ctx<'_, '_>, flags: i64, ip: Option<String>) -> i32 {
         let body = ctx.body();
@@ -233,7 +234,7 @@ impl NatHelper {
         for line in text.split_inclusive('\n') {
             let l = line.trim_end_matches(['\r', '\n']);
             if flags & 2 != 0 && l.starts_with("c=") {
-                out.push_str(&format!("c=IN {fam} {ip}\r\n"));
+                let _ = write!(out, "c=IN {fam} {ip}\r\n");
             } else if flags & 8 != 0 && l.starts_with("o=") {
                 let mut f: Vec<&str> = l.split_whitespace().collect();
                 // o=<user> <sess-id> <sess-version> IN <addrtype> <address>
@@ -312,7 +313,10 @@ impl Module for NatHelper {
     }
 
     fn functions(&self) -> Option<Vec<FnSig>> {
-        use sip_core::sig::{ArgTy::*, Ret, arg, ctx, opt, opt_or, sig};
+        use sip_core::sig::{
+            ArgTy::{Int, Str},
+            Ret, arg, ctx, opt, opt_or, sig,
+        };
         const FLAGS: &[Param] = &[opt_or("flags", Int, "19")];
         const ALIAS: &[Param] = &[opt("ip", Str).eg("\"192.0.2.1\""), opt("port", Int).eg("5060"), opt("proto", Str).eg("\"udp\"")];
         const SDP: &[Param] = &[arg("flags", Int).eg("3"), opt("ip", Str).eg("\"192.0.2.1\"")];
@@ -373,10 +377,10 @@ impl Module for NatHelper {
                 rc(NatHelper::nat_uac_test(ctx, f))
             },
         );
-        reg.export(m, "fix_nated_contact", |a: &[Arg]| want_args(a, 0), |ctx: &mut Ctx, _: &()| NatHelper::fix_nated_contact(ctx));
+        reg.export(m, "fix_nated_contact", |a: &[Arg]| want_args(a, 0), |ctx: &mut Ctx, (): &()| NatHelper::fix_nated_contact(ctx));
         // registrar always saves the source address/connection of a
         // REGISTER, which is what Kamailio's received_avp achieves.
-        reg.export(m, "fix_nated_register", |a: &[Arg]| want_args(a, 0), |ctx: &mut Ctx, _: &()| rc(ctx.msg.method() == Some(sip_parser::Method::Register)));
+        reg.export(m, "fix_nated_register", |a: &[Arg]| want_args(a, 0), |ctx: &mut Ctx, (): &()| rc(ctx.msg.method() == Some(sip_parser::Method::Register)));
         let alias_fix = |a: &[Arg]| -> Result<Vec<DynStr>, String> {
             if !(a.is_empty() || a.len() == 3) {
                 return Err("expected no arguments or (ip, port, proto)".into());
@@ -397,7 +401,7 @@ impl Module for NatHelper {
         };
         reg.export(m, "set_contact_alias", alias_fix, alias);
         reg.export(m, "add_contact_alias", alias_fix, alias);
-        reg.export(m, "handle_ruri_alias", |a: &[Arg]| want_args(a, 0), |ctx: &mut Ctx, _: &()| NatHelper::handle_ruri_alias(ctx));
+        reg.export(m, "handle_ruri_alias", |a: &[Arg]| want_args(a, 0), |ctx: &mut Ctx, (): &()| NatHelper::handle_ruri_alias(ctx));
         reg.export(
             m,
             "add_rcv_param",
@@ -582,6 +586,8 @@ Call-ID: c\nCSeq: 1 INVITE\n{contact}{ctype}Content-Length: {}\n\n{body}",
 
     #[test]
     fn handle_ruri_alias_sets_dst_and_strips_the_parameter() {
+        // (R-URI, code, $du, new R-URI)
+        type Case<'a> = (&'a str, i32, Option<(Proto, &'a str)>, Option<&'a str>);
         let net = FakeNet(vec![]);
         let run = |ruri: &str| {
             let m = msg("", "10.0.0.5", "").replace("INVITE sip:bob@b.example SIP", &format!("INVITE {ruri} SIP"));
@@ -590,8 +596,6 @@ Call-ID: c\nCSeq: 1 INVITE\n{contact}{ctype}Content-Length: {}\n\n{body}",
                 (rc, ctx.dst.map(|d| (d.proto, d.addr.to_string())), ctx.new_ruri.clone().map(|u| String::from_utf8(u).unwrap()))
             })
         };
-        // (R-URI, code, $du, new R-URI)
-        type Case<'a> = (&'a str, i32, Option<(Proto, &'a str)>, Option<&'a str>);
         let cases: &[Case] = &[
             (
                 "sip:bob@10.0.0.5:5060;alias=203.0.113.7~40000~2;transport=tcp",

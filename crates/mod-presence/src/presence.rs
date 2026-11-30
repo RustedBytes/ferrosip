@@ -8,7 +8,7 @@
 //! `pres_has_subscribers(uri, event)`, `pres_refresh_watchers(uri, event,
 //! type)`, `pres_update_watchers(uri, event)`, `pres_auth_status(watcher,
 //! presentity)` (always 1: active — no XCAP authorization rules).
-//! presence_xml adds `pres_check_basic(uri, status)` and
+//! `presence_xml` adds `pres_check_basic(uri, status)` and
 //! `pres_check_activities(uri, activity)`.
 //! RPC: `presence.presentity_list`, `presence.presentity_show <uri>`,
 //! `presence.watcher_list`, `presence.refreshWatchers <uri> <event>`,
@@ -75,7 +75,7 @@ impl Default for Presence {
 }
 
 impl Presence {
-    /// Register an event package (presence_xml, presence_dialoginfo, …).
+    /// Register an event package (`presence_xml`, `presence_dialoginfo`, …).
     pub fn add_event(&self, p: EventPkg) {
         write(&self.events).insert(p.name.clone(), Arc::new(p));
     }
@@ -125,7 +125,7 @@ impl Presence {
         self.notifier.notify(sub, state, Some(&ctype), &body, "");
     }
 
-    /// NOTIFY every watcher of (pres_uri, event).
+    /// NOTIFY every watcher of (`pres_uri`, event).
     pub fn notify_watchers(&self, pres_uri: &str, event: &str) -> usize {
         let w = self.notifier.watchers(pres_uri, event);
         for s in &w {
@@ -155,8 +155,8 @@ impl Presence {
         let body = ctx.body();
         let key = (pres_uri.clone(), event.clone());
         let etag = format!("a.{}.{}", unix_secs(), self.etag_seq.fetch_add(1, Ordering::Relaxed));
-        let sender = sender
-            .unwrap_or_else(|| String::from_utf8_lossy(&ctx.msg.get(sip_parser::HdrKind::From).map(|h| h.body.to_vec()).unwrap_or_default()).into_owned());
+        let sender =
+            sender.unwrap_or_else(|| String::from_utf8_lossy(&ctx.msg.get(sip_parser::HdrKind::From).map_or_default(|h| h.body.to_vec())).into_owned());
         let res: Result<bool, (u16, &str)> = self.pubs.alter(key, |cur| {
             let mut list = cur.unwrap_or_default();
             let t = unix_secs();
@@ -172,11 +172,11 @@ impl Presence {
                 Some(m) => match list.iter_mut().find(|p| &p.etag == m) {
                     None => Err((412, "Conditional Request Failed")),
                     Some(p) => {
-                        p.etag = etag.clone();
+                        p.etag.clone_from(&etag);
                         p.expires_at = t.saturating_add(expires);
                         let changed = !body.is_empty() && body != p.body;
                         if !body.is_empty() {
-                            p.body = body.clone();
+                            p.body.clone_from(&body);
                         }
                         Ok(changed)
                     }
@@ -209,7 +209,7 @@ impl Presence {
         let names = self.event_names();
         let evs: Vec<&str> = names.iter().map(String::as_str).collect();
         match self.notifier.subscribe(ctx, &evs, None, false) {
-            Ok(Outcome::New(s)) | Ok(Outcome::Refreshed(s)) => {
+            Ok(Outcome::New(s) | Outcome::Refreshed(s)) => {
                 self.notify_one(&s, "active");
                 1
             }
@@ -257,7 +257,10 @@ impl Module for Presence {
     }
 
     fn functions(&self) -> Option<Vec<sip_core::sig::FnSig>> {
-        use sip_core::sig::{ArgTy::*, Param, Ret, arg, opt, sig};
+        use sip_core::sig::{
+            ArgTy::{Str, Uri},
+            Param, Ret, arg, opt, sig,
+        };
         const SENDER: &[Param] = &[opt("sender", Uri)];
         const UE: &[Param] = &[arg("uri", Uri), arg("event", Str).eg("\"presence\"")];
         const AUTH: &[Param] = &[arg("watcher", Uri), arg("presentity", Uri)];
@@ -331,7 +334,7 @@ impl Module for Presence {
             m,
             "handle_subscribe",
             |a: &[Arg]| if a.len() > 1 { Err("expected [watcher_uri]".to_string()) } else { Ok(()) },
-            move |ctx: &mut Ctx, _: &()| me.handle_subscribe(ctx),
+            move |ctx: &mut Ctx, (): &()| me.handle_subscribe(ctx),
         );
         let two = |a: &[Arg]| -> Result<Vec<DynStr>, String> {
             if a.len() < 2 || a.len() > 3 {
@@ -356,7 +359,7 @@ impl Module for Presence {
                 1
             });
         }
-        reg.export(m, "pres_auth_status", |a: &[Arg]| want_args(a, 2), |_: &mut Ctx, _: &()| 1);
+        reg.export(m, "pres_auth_status", |a: &[Arg]| want_args(a, 2), |_: &mut Ctx, (): &()| 1);
         // RPC
         let me = self.clone();
         reg.rpc.add("presence.presentity_list", "Presentities with publications", move |_| {
@@ -455,7 +458,10 @@ impl Module for PresenceXml {
     }
 
     fn functions(&self) -> Option<Vec<sip_core::sig::FnSig>> {
-        use sip_core::sig::{ArgTy::*, Param, Ret, arg, sig};
+        use sip_core::sig::{
+            ArgTy::{Enum, Str, Uri},
+            Param, Ret, arg, sig,
+        };
         const BASIC: &[Param] = &[arg("uri", Uri), arg("status", Enum(&["open", "closed"]))];
         const ACT: &[Param] = &[arg("uri", Uri), arg("activity", Str).eg("\"busy\"")];
         Some(vec![
@@ -534,7 +540,7 @@ impl Module for PresenceXml {
 
 // ----------------------------------------------------- presence_dialoginfo --
 
-/// Rank of a dialog-info state (for force_single_dialog).
+/// Rank of a dialog-info state (for `force_single_dialog`).
 fn state_rank(d: &str) -> u8 {
     match xml::inner(d, "state").map(str::trim) {
         Some("confirmed") => 4,
@@ -772,7 +778,8 @@ mod tests {
 
     #[test]
     fn pres_check_helpers_parse_the_state() {
-        let doc = r#"<presence><tuple><status><basic> Open </basic></status></tuple><dm:person><rpid:activities><rpid:busy/></rpid:activities></dm:person></presence>"#;
+        let doc =
+            r"<presence><tuple><status><basic> Open </basic></status></tuple><dm:person><rpid:activities><rpid:busy/></rpid:activities></dm:person></presence>";
         assert!(xml::all(doc, "basic").iter().any(|b| xml::inner(b, "basic").is_some_and(|x| x.trim().eq_ignore_ascii_case("open"))));
         assert!(xml::all(doc, "activities").iter().any(|a| xml::element(a, "busy", 0).is_some()));
         assert!(!xml::all(doc, "activities").iter().any(|a| xml::element(a, "away", 0).is_some()));

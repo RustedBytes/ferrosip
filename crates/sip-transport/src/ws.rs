@@ -1,6 +1,6 @@
 //! WebSocket codec (RFC 6455) and the SIP-over-WebSocket handshake rules of
-//! RFC 7118 — the equivalent of Kamailio's `websocket` module (ws_handshake.c,
-//! ws_frame.c). Pure functions, no I/O: the TCP layer feeds bytes in.
+//! RFC 7118 — the equivalent of Kamailio's `websocket` module (`ws_handshake.c`,
+//! `ws_frame.c`). Pure functions, no I/O: the TCP layer feeds bytes in.
 
 use flate2::{Compress, Compression, Decompress, FlushCompress, FlushDecompress, Status};
 use memchr::memmem;
@@ -462,7 +462,7 @@ fn consumed(before: u64, after: u64) -> usize {
 }
 
 /// Compress one outgoing message with this thread's compressor (fresh window
-/// per message: server_no_context_takeover) and pass the payload to `f`.
+/// per message: `server_no_context_takeover`) and pass the payload to `f`.
 /// `None` (and `f` not called) if the compressor fails: send uncompressed.
 pub fn with_deflated<R>(data: &[u8], f: impl FnOnce(&[u8]) -> R) -> Option<R> {
     DEFLATER.with(|cell| {
@@ -617,13 +617,13 @@ Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nSec-
         let mut inf = Inflater::new(Deflate { client_no_context_takeover: false });
         let mut out = Vec::new();
         for _ in 0..3 {
-            let c = with_deflated(&msg, |c| c.to_vec()).unwrap();
+            let c = with_deflated(&msg, <[u8]>::to_vec).unwrap();
             assert!(c.len() < msg.len() / 4, "compressed {} of {}", c.len(), msg.len());
             inf.inflate(&c, 1 << 20, &mut out).unwrap();
             assert_eq!(out, msg);
         }
         // Size limit applies to the *decompressed* size.
-        let bomb = with_deflated(&vec![0u8; 1 << 20], |c| c.to_vec()).unwrap();
+        let bomb = with_deflated(&vec![0u8; 1 << 20], <[u8]>::to_vec).unwrap();
         assert_eq!(inf.inflate(&bomb, 64 * 1024, &mut out), Err((close::TOO_BIG, "decompressed message too big")));
         let mut inf = Inflater::new(Deflate { client_no_context_takeover: true });
         assert!(inf.inflate(b"\xff\xff\xff garbage", 1 << 20, &mut out).is_err());
@@ -659,9 +659,9 @@ mod codec_tests {
 
     #[test]
     fn frame_header_bytes() {
-        let m = Some([0xa, 0xb, 0xc, 0xd]);
         // (fin, opcode, payload length, mask, header bytes)
         type Case = (bool, u8, usize, Option<[u8; 4]>, &'static [u8]);
+        let m = Some([0xa, 0xb, 0xc, 0xd]);
         let cases: &[Case] = &[
             (true, op::TEXT, 0, None, &[0x81, 0x00]),
             (false, op::BINARY, 125, None, &[0x02, 125]),

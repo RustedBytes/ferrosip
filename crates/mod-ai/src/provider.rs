@@ -2,7 +2,7 @@
 //! after connecting, how caller audio goes up, and what the provider's
 //! messages mean for the call. No I/O here.
 //!
-//! - OpenAI Realtime (GA protocol): `wss://api.openai.com/v1/realtime?model=…`,
+//! - `OpenAI` Realtime (GA protocol): `wss://api.openai.com/v1/realtime?model=…`,
 //!   `Authorization: Bearer`. G.711 µ-law both ways, so no resampling.
 //!   The beta event names (`response.audio.delta`) are accepted too.
 //! - Gemini Live: `BidiGenerateContent` with `?key=`. 16 kHz PCM up,
@@ -185,7 +185,7 @@ impl Session {
         }
     }
 
-    /// Tell OpenAI how much of an interrupted answer the caller heard.
+    /// Tell `OpenAI` how much of an interrupted answer the caller heard.
     pub fn truncate(&self, item: &str, heard_ms: u64) -> Option<String> {
         (self.kind == Kind::OpenAi)
             .then(|| json!({"type": "conversation.item.truncate", "item_id": item, "content_index": 0, "audio_end_ms": heard_ms}).to_string())
@@ -463,9 +463,9 @@ mod tests {
 
     #[test]
     fn websocket_targets() {
-        let c = |url: &str, model: &str, key: &str| Cfg { url: url.into(), model: model.into(), key: key.into(), voice: String::new() };
         // (kind, cfg, URL, headers)
         type Case = (Kind, Cfg, &'static str, Vec<(&'static str, String)>);
+        let c = |url: &str, model: &str, key: &str| Cfg { url: url.into(), model: model.into(), key: key.into(), voice: String::new() };
         let cases: Vec<Case> = vec![
             (
                 Kind::OpenAi,
@@ -588,7 +588,7 @@ mod tests {
             (r#"{"type":"error","error":{"code":"item_truncate_invalid_item_id","message":"gone"}}"#, vec![]),
             (r#"{"type":"session.created"}"#, vec![]),
             (r#"{"no_type":1}"#, vec![]),
-            (r#"[1,2]"#, vec![]),
+            (r"[1,2]", vec![]),
             ("not json", vec![Action::Log("not JSON: not json".into())]),
         ];
         for (msg, want) in cases {

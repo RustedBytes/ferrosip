@@ -30,7 +30,7 @@ pub struct Spt {
 #[derive(Clone, Debug)]
 pub struct Ifc {
     pub priority: i32,
-    /// Conjunctive normal form (AND of ORed groups); else DNF.
+    /// Conjunctive normal form (AND of `ORed` groups); else DNF.
     pub cnf: bool,
     pub spts: Vec<Spt>,
     pub server: String,
@@ -170,7 +170,8 @@ mod tests {
             .map(|(p, tp)| {
                 format!("<InitialFilterCriteria><Priority>{p}</Priority><TriggerPoint>{tp}</TriggerPoint><ApplicationServer><ServerName>sip:as{p}@x</ServerName><DefaultHandling>1</DefaultHandling></ApplicationServer></InitialFilterCriteria>")
             })
-            .collect();
+            .collect::<Vec<_>>()
+            .concat();
         format!(
             "<IMSSubscription><PrivateID> bob@x </PrivateID><ServiceProfile><PublicIdentity><Identity>sip:bob@x</Identity></PublicIdentity>{f}</ServiceProfile></IMSSubscription>"
         )
@@ -265,12 +266,12 @@ mod tests {
 
     #[test]
     fn ifc() {
-        let s = parse(DOC).unwrap();
-        assert_eq!(s.public_ids, vec!["sip:alice@ims.test", "tel:+4930111"]);
-        assert_eq!(s.ifcs.len(), 1);
         fn req(m: &str, c: u8) -> Request<'_> {
             Request { method: m, ruri: "sip:bob@ims.test", headers: &[], body: "", session_case: c }
         }
+        let s = parse(DOC).unwrap();
+        assert_eq!(s.public_ids, vec!["sip:alice@ims.test", "tel:+4930111"]);
+        assert_eq!(s.ifcs.len(), 1);
         assert!(s.ifcs[0].matches(&req("INVITE", 0)));
         assert!(!s.ifcs[0].matches(&req("MESSAGE", 0)));
         assert!(!s.ifcs[0].matches(&req("INVITE", 1)));

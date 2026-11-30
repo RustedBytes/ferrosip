@@ -10,6 +10,7 @@ use sip_core::{Ctx, Dest, Outbound, ShardedMap, fx_hash};
 use sip_parser::uri::{name_addr, param, split_list};
 use sip_parser::{HdrFlags, HdrKind};
 use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -137,7 +138,7 @@ impl Notifier {
     }
 
     /// Handle a SUBSCRIBE for one of `events`; answers it. `pres_uri`
-    /// overrides the resource (default: the R-URI's AoR). `pending` → 202.
+    /// overrides the resource (default: the R-URI's `AoR`). `pending` → 202.
     pub fn subscribe(&self, ctx: &mut Ctx<'_, '_>, events: &[&str], pres_uri: Option<String>, pending: bool) -> Result<Outcome, i32> {
         if ctx.msg.parse_headers(HdrFlags::EOH).is_err() {
             let _ = ctx.reply(400, "Bad Request");
@@ -158,7 +159,7 @@ impl Notifier {
         };
         let callid = s(cid.body);
         let (furi, fparams) = name_addr(from.body);
-        let from_tag = param(fparams, b"tag").map(s).unwrap_or_default();
+        let from_tag = param(fparams, b"tag").map_or_default(s);
         let to_tag = param(name_addr(to.body).1, b"tag").map(s);
         let watcher_uri = s(furi);
         let remote_cseq = std::str::from_utf8(cseq.body).ok().and_then(|c| c.split_whitespace().next()?.parse().ok()).unwrap_or(0);
@@ -170,13 +171,14 @@ impl Notifier {
         let exp_hdr = m.headers.iter().find(|h| h.name.eq_ignore_ascii_case(b"expires")).map(|h| String::from_utf8_lossy(h.body).trim().to_string());
         let expires = match exp_hdr.as_deref() {
             None | Some("") => self.default_expires.load(Ordering::Relaxed),
-            Some(v) => match v.parse::<u64>() {
-                Ok(e) => e,
-                Err(_) => {
+            Some(v) => {
+                if let Ok(e) = v.parse::<u64>() {
+                    e
+                } else {
                     let _ = ctx.reply(400, "Bad Expires");
                     return Err(-1);
                 }
-            },
+            }
         };
         let min = self.min_expires.load(Ordering::Relaxed);
         if expires != 0 && expires < min {
@@ -213,12 +215,9 @@ impl Notifier {
             let _ = ctx.reply(400, "Missing Contact");
             return Err(-1);
         };
-        let pres_uri = match pres_uri.or_else(|| aor(ctx.ruri())) {
-            Some(p) => p,
-            None => {
-                let _ = ctx.reply(400, "Bad Request-URI");
-                return Err(-1);
-            }
+        let Some(pres_uri) = pres_uri.or_else(|| aor(ctx.ruri())) else {
+            let _ = ctx.reply(400, "Bad Request-URI");
+            return Err(-1);
         };
         // Same tag as the stateless reply generator would put on the 200.
         let to_tag = format!("{:016x}", fx_hash(callid.as_bytes()));
@@ -269,10 +268,10 @@ impl Notifier {
                 self.contact(&g.src)
             );
             if !g.route.is_empty() {
-                h.push_str(&format!("Route: {}\r\n", g.route.join(",")));
+                let _ = write!(h, "Route: {}\r\n", g.route.join(","));
             }
             if let Some(ct) = ctype.filter(|_| !body.is_empty()) {
-                h.push_str(&format!("Content-Type: {ct}\r\n"));
+                let _ = write!(h, "Content-Type: {ct}\r\n");
             }
             h.push_str(headers);
             let dst = match g.route.first() {

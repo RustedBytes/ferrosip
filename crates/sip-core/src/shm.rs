@@ -13,9 +13,9 @@ use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hash, Hasher};
 use std::sync::{Mutex, MutexGuard};
 
-/// Small, fast non-cryptographic hasher (FxHash). SipHash (std default) is
+/// Small, fast non-cryptographic hasher (`FxHash`). `SipHash` (std default) is
 /// DoS-resistant but slower; keys here are mostly random branch/call-ids.
-/// Kamailio does the same with its own hash functions (hash_func.c).
+/// Kamailio does the same with its own hash functions (`hash_func.c`).
 #[derive(Default, Clone, Copy)]
 pub struct FxHasher(u64);
 
@@ -43,11 +43,11 @@ impl Hasher for FxHasher {
     }
     #[inline]
     fn write_u64(&mut self, i: u64) {
-        self.add(i)
+        self.add(i);
     }
     #[inline]
     fn write_usize(&mut self, i: usize) {
-        self.add(i as u64)
+        self.add(i as u64);
     }
     /// Raw Fx output has weak low bits (they only depend on the low bytes of
     /// each word) and hashbrown picks buckets from the low bits. SIP branch
@@ -153,14 +153,14 @@ impl<K: Hash + Eq, V> ShardedMap<K, V> {
 
     /// Keep only entries for which `f` returns true (one shard at a time).
     pub fn retain(&self, mut f: impl FnMut(&K, &mut V) -> bool) {
-        for s in self.shards.iter() {
+        for s in &self.shards {
             lock(s).retain(|k, v| f(k, v));
         }
     }
 
     /// Visit every entry, one shard lock at a time (rare, whole-table work).
     pub fn for_each_mut(&self, mut f: impl FnMut(&K, &mut V)) {
-        for s in self.shards.iter() {
+        for s in &self.shards {
             for (k, v) in lock(s).iter_mut() {
                 f(k, v);
             }

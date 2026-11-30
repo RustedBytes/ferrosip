@@ -32,7 +32,7 @@ pub fn with_msg<R>(raw: &str, f: impl FnOnce(&mut Ctx<'_, '_>) -> R) -> R {
 /// A request: the start line, the usual headers, `extra` header lines
 /// (each ending in `\n`) and `body`.
 pub fn request(method: &str, ruri: &str, to_tag: Option<&str>, extra: &str, body: &str) -> String {
-    let tt = to_tag.map(|t| format!(";tag={t}")).unwrap_or_default();
+    let tt = to_tag.map_or_default(|t| format!(";tag={t}"));
     format!(
         "{method} {ruri} SIP/2.0\nVia: SIP/2.0/UDP 192.0.2.9;branch=z9hG4bK1\nFrom: <sip:watcher@ex.com>;tag=ft\nTo: <{ruri}>{tt}\n\
          Call-ID: cid-1\nCSeq: 2 {method}\nContact: <sip:watcher@192.0.2.9>\n{extra}Content-Length: {}\n\n{body}",

@@ -2,7 +2,7 @@
 //! the registry the script compiler resolves names against.
 //!
 //! Kamailio equivalent: `struct sip_msg` + `cmd_export_t` (name, function,
-//! fixup) + `mod_init`/`child_init` (src/core/sr_module.h).
+//! fixup) + `mod_init`/`child_init` (`src/core/sr_module.h`).
 
 use crate::lumps::Lumps;
 use crate::net::{Dest, Outbound, Proto, TransportEvent};
@@ -67,7 +67,7 @@ fn sl_stats() -> &'static [&'static std::sync::atomic::AtomicI64; 7] {
 /// routes, failure routes) — corex `is_faked_msg()`.
 pub struct FakedMsg;
 
-/// The winning reply while a failure_route runs (uac_auth reads the
+/// The winning reply while a `failure_route` runs (`uac_auth` reads the
 /// challenge from it).
 #[derive(Clone, Debug, Default)]
 pub struct FailureReply(pub Vec<u8>);
@@ -120,7 +120,7 @@ pub type ReplyHookFn = std::sync::Arc<dyn Fn(u16, &[u8]) + Send + Sync>;
 /// Kamailio's do (sl.c:296-303 and 360-364 call tm's `t_reply` /
 /// `t_reply_error` when `t_gett()` finds a transaction). Called with each
 /// reply [`Ctx::send_reply`] built, before it is sent: false when the
-/// transaction already has its final (t_reply.c `_reply_light()`: "can't
+/// transaction already has its final (`t_reply.c` `_reply_light()`: "can't
 /// generate %d reply when a final %d was sent out"), and nothing is sent.
 #[derive(Clone)]
 pub struct TxnReply(pub TxnReplyFn);
@@ -160,7 +160,7 @@ pub fn set_force_rport(on: bool) {
 /// Kamailio's core `max_branches` (`sr_dst_max_branches`, default 12): the
 /// most branches of a transaction, the R-URI's included. The destination
 /// set holds one less (`Ctx::append_branch`). Set by the core parameter
-/// and by tm's `max_branches`; 1..30 (tm.c mod_init() refuses more).
+/// and by tm's `max_branches`; 1..30 (tm.c `mod_init()` refuses more).
 static MAX_BRANCHES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(12);
 
 pub fn max_branches() -> usize {
@@ -202,7 +202,7 @@ pub struct Ctx<'a, 'm> {
     /// Per-message state that modules attach (one value per type); empty
     /// unless used, so it costs nothing on the fast path.
     pub ext: Vec<Box<dyn Any + Send>>,
-    /// A final reply went out statelessly (Kamailio's FL_FINAL_REPLY, set
+    /// A final reply went out statelessly (Kamailio's `FL_FINAL_REPLY`, set
     /// by sl's own finals only). A field, not an `ext` entry: every
     /// stateless reply sets it, and `ext` would allocate.
     pub answered: bool,
@@ -303,13 +303,13 @@ impl<'a, 'm> Ctx<'a, 'm> {
     }
 
     /// Per-message module state of type `T`, created on first use.
+    #[allow(clippy::missing_panics_doc, reason = "can't panic: the slot is found by type or just pushed")]
     pub fn ext_mut<T: Any + Send + Default>(&mut self) -> &mut T {
-        let i = match self.ext.iter().position(|b| b.is::<T>()) {
-            Some(i) => i,
-            None => {
-                self.ext.push(Box::new(T::default()));
-                self.ext.len().saturating_sub(1)
-            }
+        let i = if let Some(i) = self.ext.iter().position(|b| b.is::<T>()) {
+            i
+        } else {
+            self.ext.push(Box::new(T::default()));
+            self.ext.len().saturating_sub(1)
         };
         #[allow(clippy::expect_used, reason = "slot i holds a T: found by `is::<T>()` or just pushed")]
         self.ext.get_mut(i).and_then(|b| b.downcast_mut::<T>()).expect("type checked above")
@@ -390,7 +390,7 @@ impl<'a, 'm> Ctx<'a, 'm> {
         let body_start = self.msg.body().map_or(buf.len(), |x| self.msg.offset_of(x));
         self.lumps.replace(body_start, buf.len().saturating_sub(body_start), b.body.clone());
         let mut hdrs = Vec::new();
-        for h in self.msg.headers.iter() {
+        for h in &self.msg.headers {
             let ct = h.name.eq_ignore_ascii_case(b"content-type") || h.name.eq_ignore_ascii_case(b"c");
             if h.kind == HdrKind::ContentLength || (ct && b.ctype.is_some()) {
                 self.lumps.delete(h.start, h.end.saturating_sub(h.start));
@@ -539,7 +539,7 @@ impl<'a, 'm> Ctx<'a, 'm> {
     /// `append_branch()`). It holds at most `max_branches - 1` entries, the
     /// R-URI being branch 0 (dset.c:479): past that the branch is refused,
     /// logged ("max nr of branches exceeded"), the error is
-    /// E_TOO_MANY_BRANCHES (for `sl_reply_error()`), and this is false.
+    /// `E_TOO_MANY_BRANCHES` (for `sl_reply_error()`), and this is false.
     pub fn append_branch(&mut self, b: Branch) -> bool {
         if self.branches.len() >= max_branches().saturating_sub(1) {
             crate::elog!("max nr of branches exceeded");
@@ -678,7 +678,7 @@ pub trait Module: Send + Sync + 'static {
     /// module's in-dialog matching hooks).
     fn observe_request(&self, _ctx: &mut Ctx<'_, '_>) {}
     /// Sees every reply before `reply_route` and before tm consumes it
-    /// (Kamailio: tm callbacks such as TMCB_RESPONSE_IN).
+    /// (Kamailio: tm callbacks such as `TMCB_RESPONSE_IN`).
     fn observe_reply(&self, _ctx: &mut Ctx<'_, '_>) {}
     /// Work in flight that a graceful shutdown should wait for (tm: requests
     /// still waiting for their final reply).
@@ -784,9 +784,10 @@ impl Registry {
     {
         let fixup: FixupFn = Arc::new(move |args| fixup(args).map(|a| Box::new(a) as Fixed));
         let fname = format!("{module}.{name}");
-        let func: ExportFn = Arc::new(move |ctx: &mut Ctx<'_, '_>, a: &(dyn Any + Send + Sync)| match a.downcast_ref::<A>() {
-            Some(a) => func(ctx, a),
-            None => {
+        let func: ExportFn = Arc::new(move |ctx: &mut Ctx<'_, '_>, a: &(dyn Any + Send + Sync)| {
+            if let Some(a) = a.downcast_ref::<A>() {
+                func(ctx, a)
+            } else {
                 crate::elog!("ferrosip: BUG: {fname}() called with arguments from another function's fixup");
                 -1
             }
@@ -857,7 +858,7 @@ mod registry_tests {
         }
         fn register(self: Arc<Self>, reg: &mut Registry) -> Result<(), String> {
             for _ in 0..2 {
-                reg.export("twice", "twice_fn", |_: &[Arg]| Ok(()), |_: &mut Ctx, _: &()| 1);
+                reg.export("twice", "twice_fn", |_: &[Arg]| Ok(()), |_: &mut Ctx, (): &()| 1);
                 reg.pv("twice_pv", crate::pv::PvSpec::ro(|_, _| crate::pv::Val::Null));
             }
             Ok(())
@@ -889,8 +890,8 @@ mod dset_tests {
         }
     }
 
-    /// Kamailio core dset.c append_branch(): at most max_branches - 1
-    /// entries (the R-URI is branch 0), then -1 with E_TOO_MANY_BRANCHES.
+    /// Kamailio core dset.c `append_branch()`: at most `max_branches` - 1
+    /// entries (the R-URI is branch 0), then -1 with `E_TOO_MANY_BRANCHES`.
     #[test]
     fn destination_set_holds_max_branches_minus_one() {
         let req = b"OPTIONS sip:a@x SIP/2.0\r\nVia: SIP/2.0/UDP 127.0.0.1;branch=z9hG4bKd\r\nFrom: <sip:b@x>;tag=1\r\n\
@@ -921,9 +922,9 @@ To: <sip:a@x>\r\nCall-ID: d\r\nCSeq: 1 OPTIONS\r\nContent-Length: 0\r\n\r\n";
         }
     }
 
-    /// sl's send_reply() goes through the transaction while tm answers for
-    /// the request: one final (t_reply.c _reply_light()), not an sl final
-    /// (FL_FINAL_REPLY). Script-end callbacks run once, in order.
+    /// sl's `send_reply()` goes through the transaction while tm answers for
+    /// the request: one final (`t_reply.c` _`reply_light()`), not an sl final
+    /// (`FL_FINAL_REPLY`). Script-end callbacks run once, in order.
     #[test]
     fn send_reply_through_the_transaction() {
         let req = b"MESSAGE sip:a@x SIP/2.0\r\nVia: SIP/2.0/UDP 127.0.0.1;branch=z9hG4bKd\r\nFrom: <sip:b@x>;tag=1\r\n\

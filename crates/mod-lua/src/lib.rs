@@ -25,6 +25,7 @@ use sip_core::sync::lock;
 use sip_core::{Arg, Ctx, Module, Registry, RouteHub};
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -212,29 +213,28 @@ impl AppLua {
                         let key = fixup_key(&fname, &rest);
                         let fixed = {
                             let mut c = fixups.borrow_mut();
-                            match c.get(&key) {
-                                Some(f) => f.clone(),
-                                None => {
-                                    let mut args = Vec::with_capacity(rest.len());
-                                    for v in &rest {
-                                        args.push(match v {
-                                            Value::Integer(i) => Arg::Int(*i),
-                                            Value::Number(n) => Arg::Int(num_to_int(*n)),
-                                            Value::Boolean(b) => Arg::Int(i64::from(*b)),
-                                            Value::String(s) => {
-                                                let s = s.to_string_lossy();
-                                                match table.filter(|_| s.contains('$')).map(|t| parse_fmt(&s, t)) {
-                                                    Some(Ok(f)) => Arg::Fmt(Arc::new(f)),
-                                                    _ => Arg::Str(s),
-                                                }
+                            if let Some(f) = c.get(&key) {
+                                f.clone()
+                            } else {
+                                let mut args = Vec::with_capacity(rest.len());
+                                for v in &rest {
+                                    args.push(match v {
+                                        Value::Integer(i) => Arg::Int(*i),
+                                        Value::Number(n) => Arg::Int(num_to_int(*n)),
+                                        Value::Boolean(b) => Arg::Int(i64::from(*b)),
+                                        Value::String(s) => {
+                                            let s = s.to_string_lossy();
+                                            match table.filter(|_| s.contains('$')).map(|t| parse_fmt(&s, t)) {
+                                                Some(Ok(f)) => Arg::Fmt(Arc::new(f)),
+                                                _ => Arg::Str(s),
                                             }
-                                            _ => Arg::Str(String::new()),
-                                        });
-                                    }
-                                    let f: Arc<Fixed> = Arc::new((ex.fixup)(&args).map_err(|e| mlua::Error::RuntimeError(format!("KSR.{fname}: {e}")))?);
-                                    c.insert(key, f.clone());
-                                    f
+                                        }
+                                        _ => Arg::Str(String::new()),
+                                    });
                                 }
+                                let f: Arc<Fixed> = Arc::new((ex.fixup)(&args).map_err(|e| mlua::Error::RuntimeError(format!("KSR.{fname}: {e}")))?);
+                                c.insert(key, f.clone());
+                                f
                             }
                         };
                         let rc = (ex.func)(&mut ctx.borrow_mut(), &**fixed);
@@ -284,7 +284,9 @@ fn fixup_key(fname: &str, args: &[Value]) -> String {
     for v in args {
         key.push('\u{0}');
         match v {
-            Value::Integer(_) | Value::Number(_) | Value::Boolean(_) | Value::String(_) => key.push_str(&format!("{v:?}")),
+            Value::Integer(_) | Value::Number(_) | Value::Boolean(_) | Value::String(_) => {
+                let _ = write!(key, "{v:?}");
+            }
             _ => key.push('_'),
         }
     }
@@ -317,7 +319,7 @@ impl Module for AppLua {
     }
 
     fn functions(&self) -> Option<Vec<FnSig>> {
-        use sip_core::sig::{ArgTy::*, Ret, arg, ctx, opt, sig};
+        use sip_core::sig::{ArgTy::Str, Ret, arg, ctx, opt, sig};
         const RUN: &[Param] = &[arg("function", Str).eg("\"route\""), opt("p1", Str), opt("p2", Str), opt("p3", Str)];
         const CODE: &[Param] = &[arg("code", Str).eg("\"return 1\"")];
         const PATH: &[Param] = &[arg("path", Str).eg("\"/etc/ferrosip/route.lua\"")];
@@ -646,7 +648,7 @@ mod ksr_tests {
         app.generation.store(NEXT.fetch_add(1, Ordering::Relaxed), Ordering::Relaxed);
     }
 
-    /// The route return code of `func(args)` (an app_lua export), with the
+    /// The route return code of `func(args)` (an `app_lua` export), with the
     /// test exports `t_args(…)` (records its arguments, returns 1) and
     /// `t_rc(n)` (returns n) callable from Lua.
     fn run_with(app: Arc<AppLua>, func: &str, args: &[Arg], seen: &Arc<Seen>) -> i32 {

@@ -18,6 +18,7 @@ use sip_parser::uri::{name_addr, param};
 use sip_parser::util::split_once;
 use sip_parser::{HdrFlags, HdrKind, parse_uri};
 use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::OnceLock;
 
@@ -143,7 +144,7 @@ fn digest_field(body: &[u8], field: AuthField) -> Option<Vec<u8>> {
     })
 }
 
-/// Kamailio's `pv_get_authattr()` (pv_core.c): from the first
+/// Kamailio's `pv_get_authattr()` (`pv_core.c)`: from the first
 /// Proxy-Authorization header, else the first Authorization; null for
 /// ACK / CANCEL, without credentials, or for an empty `$adu`.
 fn auth_attr(c: &mut Ctx<'_, '_>, field: AuthField) -> Val {
@@ -199,7 +200,8 @@ pub fn rebuild_uri(uri: &[u8], user: Option<Option<&str>>, host: Option<&str>, p
     }
     out.push_str(&host);
     if let Some(p) = port {
-        out.push_str(&format!(":{p}"));
+        #[allow(clippy::let_underscore_must_use, reason = "writing into memory can't fail")]
+        let _ = write!(out, ":{p}");
     }
     if !u.params.is_empty() {
         out.push(';');
@@ -212,7 +214,7 @@ pub fn rebuild_uri(uri: &[u8], user: Option<Option<&str>>, host: Option<&str>, p
 /// names are resolved (blocking) — fine for config-time and rare paths.
 pub fn dest_from_uri(uri: &[u8]) -> Option<Dest> {
     let u = parse_uri(uri)?;
-    let t = u.param(b"transport").map(|t| t.to_ascii_lowercase());
+    let t = u.param(b"transport").map(<[u8]>::to_ascii_lowercase);
     let proto = match t.as_deref() {
         Some(b"tcp") if u.is_sips() => Proto::Tls,
         Some(b"tcp") => Proto::Tcp,
@@ -235,13 +237,16 @@ pub fn dest_from_uri(uri: &[u8]) -> Option<Dest> {
 pub fn dest_to_uri(d: &Dest) -> String {
     let host = match d.addr.ip() {
         IpAddr::V6(ip) => format!("[{ip}]"),
-        ip => ip.to_string(),
+        ip @ IpAddr::V4(_) => ip.to_string(),
     };
     let scheme = if d.proto == Proto::Tls { "sips" } else { "sip" };
     let mut s = format!("{scheme}:{host}:{}", d.addr.port());
     match d.proto {
         Proto::Udp | Proto::Tls => {}
-        p => s.push_str(&format!(";transport={}", p.via_name().to_ascii_lowercase())),
+        p => {
+            #[allow(clippy::let_underscore_must_use, reason = "writing into memory can't fail")]
+            let _ = write!(s, ";transport={}", p.via_name().to_ascii_lowercase());
+        }
     }
     s
 }
@@ -250,7 +255,7 @@ fn req_ruri(ctx: &Ctx<'_, '_>) -> Option<Vec<u8>> {
     ctx.msg.is_request().then(|| ctx.ruri().to_vec())
 }
 
-fn avp_index(v: &[Val], idx: &Option<PvIdx>) -> Option<usize> {
+fn avp_index(v: &[Val], idx: Option<&PvIdx>) -> Option<usize> {
     match idx {
         None => v.len().checked_sub(1),
         Some(PvIdx::N(n)) if *n >= 0 => usize::try_from(*n).ok().and_then(|n| v.len().checked_sub(n.checked_add(1)?)),
@@ -505,12 +510,14 @@ pub(crate) fn register(reg: &mut Registry) {
     });
     ro(reg, "rm", |c| match c.msg.first {
         sip_parser::FirstLine::Request { method_raw, .. } => Val::str(method_raw),
-        _ => header_body(c, HdrKind::CSeq).map_or(Val::Null, |b| Val::str(String::from_utf8_lossy(&b).split_whitespace().nth(1).unwrap_or(""))),
+        sip_parser::FirstLine::Response { .. } => {
+            header_body(c, HdrKind::CSeq).map_or(Val::Null, |b| Val::str(String::from_utf8_lossy(&b).split_whitespace().nth(1).unwrap_or("")))
+        }
     });
     ro(reg, "rs", |c| c.msg.status().map_or(Val::Null, |s| Val::Int(i64::from(s))));
     ro(reg, "rr", |c| match c.msg.first {
         sip_parser::FirstLine::Response { reason, .. } => Val::str(reason),
-        _ => Val::Null,
+        sip_parser::FirstLine::Request { .. } => Val::Null,
     });
     ro(reg, "ua", |c| Val::opt(header_body(c, HdrKind::UserAgent)));
     ro(reg, "ct", |c| Val::opt(header_body(c, HdrKind::Contact)));
@@ -536,7 +543,7 @@ pub(crate) fn register(reg: &mut Registry) {
                 #[allow(clippy::let_underscore_must_use, reason = "a malformed header is then simply not found")]
                 let _ = c.msg.parse_headers(HdrFlags::EOH);
                 let vias: Vec<&[u8]> =
-                    c.msg.headers.iter().filter(|h| h.kind == HdrKind::Via).flat_map(|h| h.body.split(|&b| b == b',')).map(|v| v.trim_ascii()).collect();
+                    c.msg.headers.iter().filter(|h| h.kind == HdrKind::Via).flat_map(|h| h.body.split(|&b| b == b',')).map(<[u8]>::trim_ascii).collect();
                 Val::opt(vias.get(n.saturating_sub(1)).copied())
             }
             Some(Select::Pv(r)) => r.get(c),
@@ -661,7 +668,7 @@ pub(crate) fn register(reg: &mut Registry) {
                 if p.idx == Some(PvIdx::All) {
                     return Val::Str(v.iter().rev().map(|x| x.as_str().into_owned()).collect::<Vec<_>>().join(","));
                 }
-                avp_index(v, &p.idx).and_then(|i| v.get(i)).cloned().unwrap_or_default()
+                avp_index(v, p.idx.as_ref()).and_then(|i| v.get(i)).cloned().unwrap_or_default()
             },
             |c, p, v| {
                 let list = c.ext_mut::<TxnVars>().avps.entry(p.name.clone()).or_default();
@@ -670,7 +677,7 @@ pub(crate) fn register(reg: &mut Registry) {
                     (Some(PvIdx::All), false) => *list = vec![v],
                     (None, false) => list.push(v),
                     (idx, null) => {
-                        if let Some(i) = avp_index(list, idx).filter(|&i| i < list.len()) {
+                        if let Some(i) = avp_index(list, idx.as_ref()).filter(|&i| i < list.len()) {
                             if null {
                                 list.remove(i);
                             } else if let Some(slot) = list.get_mut(i) {
@@ -776,7 +783,7 @@ mod tests {
         assert_eq!(dest_from_uri(b"sips:10.0.0.1").unwrap().addr.port(), 5061);
     }
 
-    /// strip_tail() on an R-URI whose user part has a multi-byte character
+    /// `strip_tail()` on an R-URI whose user part has a multi-byte character
     /// removes whole characters, never slicing inside one.
     #[test]
     fn strip_tail_inside_a_multibyte_user() {
@@ -1171,9 +1178,9 @@ From: <sip:a@b>;tag=1\r\nTo: \"Carol\" <sip:c@d>;tag=2\r\nCall-ID: x\r\nCSeq: 7 
             (Some(PvIdx::All), None),
         ];
         for (idx, want) in cases {
-            assert_eq!(avp_index(&v, idx), *want, "{idx:?}");
+            assert_eq!(avp_index(&v, idx.as_ref()), *want, "{idx:?}");
         }
-        assert_eq!(avp_index(&[], &None), None);
+        assert_eq!(avp_index(&[], None), None);
     }
 
     #[test]

@@ -2,6 +2,7 @@
 
 use crate::ids::SipDialogId;
 use crate::msg::uri_of;
+use std::fmt::Write as _;
 
 /// A `Replaces` header: the dialog to replace, **from the point of view of
 /// the UA that receives the INVITE** (its local tag is `to_tag`).
@@ -64,7 +65,7 @@ fn escape(s: &str) -> String {
         if unreserved(c) {
             out.push(char::from(c));
         } else {
-            out.push_str(&format!("%{c:02X}"));
+            let _ = write!(out, "%{c:02X}");
         }
     }
     out

@@ -153,7 +153,7 @@ fn pg_fail(c: &postgres::Client, e: postgres::Error) -> DbError {
 impl PgDb {
     pub fn open(url: &str) -> Result<Self, DbError> {
         let (mut url, p) = take_params(url, &["sslrootcert", "sslmode"]);
-        let mode = p.get("sslmode").map(String::as_str).unwrap_or("disable");
+        let mode = p.get("sslmode").map_or("disable", String::as_str);
         let tls = match mode {
             "disable" | "allow" | "prefer" => None,
             "require" | "verify-ca" | "verify-full" => {

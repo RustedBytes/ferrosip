@@ -847,7 +847,9 @@ fn sanity_params_select_default_checks_autodrop_and_noreply() {
     };
     // Default 3047 includes the CSeq value check (64).
     assert_eq!(run(&[]), (0, 1));
-    assert_eq!(run(&[("default_checks", 3047 & !64)]), (1, 0));
+    #[allow(clippy::decimal_bitwise_operands, reason = "Kamailio documents default_checks in decimal")]
+    let without_cseq = 3047 & !64;
+    assert_eq!(run(&[("default_checks", without_cseq)]), (1, 0));
     assert_eq!(run(&[("autodrop", 0)]), (-1, 1));
     assert_eq!(run(&[("noreply", 1)]), (0, 0));
     let m = module("sanity").unwrap();

@@ -24,16 +24,13 @@ fn vars() -> &'static RwLock<BTreeMap<String, Var>> {
 /// followed by `desc "…"`.
 pub fn parse_decl(v: &str) -> Result<(Val, String), String> {
     let v = v.trim();
-    let (val, rest) = match v.chars().next() {
-        Some(q @ ('"' | '\'')) => {
-            let (text, rest) = v.strip_prefix(q).and_then(|b| b.split_once(q)).ok_or_else(|| format!("unterminated string in {v:?}"))?;
-            (Val::Str(text.to_string()), rest)
-        }
-        _ => {
-            let (num, rest) = v.split_once(char::is_whitespace).unwrap_or((v, ""));
-            let n = num.parse::<i64>().map_err(|_| format!("expected a string or integer, got {num:?}"))?;
-            (Val::Int(n), rest)
-        }
+    let (val, rest) = if let Some(q @ ('"' | '\'')) = v.chars().next() {
+        let (text, rest) = v.strip_prefix(q).and_then(|b| b.split_once(q)).ok_or_else(|| format!("unterminated string in {v:?}"))?;
+        (Val::Str(text.to_string()), rest)
+    } else {
+        let (num, rest) = v.split_once(char::is_whitespace).unwrap_or((v, ""));
+        let n = num.parse::<i64>().map_err(|_| format!("expected a string or integer, got {num:?}"))?;
+        (Val::Int(n), rest)
     };
     let rest = rest.trim();
     let desc = match rest.strip_prefix("desc") {

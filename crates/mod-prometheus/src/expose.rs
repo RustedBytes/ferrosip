@@ -114,7 +114,7 @@ fn fmt_f64(v: f64) -> String {
         "NaN".into()
     } else if v.is_infinite() {
         if v > 0.0 { "+Inf".into() } else { "-Inf".into() }
-    } else if v == v.trunc() && v.abs() < 1e15 {
+    } else if v.fract() == 0.0 && v.abs() < 1e15 {
         #[allow(clippy::cast_possible_truncation, reason = "a whole number below 1e15 fits i64 exactly")]
         let i = v as i64;
         format!("{i}")
@@ -140,16 +140,13 @@ pub fn render(prefix: &str, groups: &[String]) -> String {
         if !groups.is_empty() && !groups.iter().any(|x| x == &g) {
             continue;
         }
-        match map(&g, &n) {
-            Some((fam, ty, help, l)) => {
-                let l = l.into_iter().map(|(k, v)| (k.to_string(), v)).collect();
-                add(format!("{prefix}{fam}"), ty, help, Sample::Value(l, v as f64));
-            }
-            None => {
-                let base = sanitize(&format!("{prefix}{g}_{n}"));
-                let (name, ty) = if counter { (format!("{base}_total"), Ty::Counter) } else { (base, Ty::Gauge) };
-                add(name, ty, &format!("Statistic {g}:{n}"), Sample::Value(Vec::new(), v as f64));
-            }
+        if let Some((fam, ty, help, l)) = map(&g, &n) {
+            let l = l.into_iter().map(|(k, v)| (k.to_string(), v)).collect();
+            add(format!("{prefix}{fam}"), ty, help, Sample::Value(l, v as f64));
+        } else {
+            let base = sanitize(&format!("{prefix}{g}_{n}"));
+            let (name, ty) = if counter { (format!("{base}_total"), Ty::Counter) } else { (base, Ty::Gauge) };
+            add(name, ty, &format!("Statistic {g}:{n}"), Sample::Value(Vec::new(), v as f64));
         }
     }
     for (n, help, l, v) in stats::labeled_counters() {
@@ -223,11 +220,11 @@ mod tests {
 
     #[test]
     fn page() {
+        static B: &[u64] = &[1_000, 10_000];
         let c = stats::counter("tm", "2xx");
         stats::inc(c);
         stats::counter("exptest", "odd-name");
         stats::gauge("exptest", "level", || 7);
-        static B: &[u64] = &[1_000, 10_000];
         let h = stats::histogram("exptest_seconds", "test", &[("method", "INVITE")], B);
         h.observe_us(500);
         h.observe_us(20_000);
@@ -252,7 +249,7 @@ mod tests {
         // Each family has exactly one HELP and TYPE.
         let types: Vec<&str> = p.lines().filter(|l| l.starts_with("# TYPE ")).collect();
         let mut dedup = types.clone();
-        dedup.sort();
+        dedup.sort_unstable();
         dedup.dedup();
         assert_eq!(types.len(), dedup.len());
         // Group filter: only the listed groups' statistics.

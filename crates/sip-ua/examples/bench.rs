@@ -163,7 +163,7 @@ fn main() {
     if let (Some(b), Some(a)) = (before, after) {
         println!(
             "RSS growth            {:.1} MiB, ~{} bytes per call (one UAC + one UAS leg, incl. allocator overhead)",
-            (a.saturating_sub(b)) as f64 / 1048576.0,
+            (a.saturating_sub(b)) as f64 / 1_048_576.0,
             a.saturating_sub(b) / concurrent as u64
         );
     }

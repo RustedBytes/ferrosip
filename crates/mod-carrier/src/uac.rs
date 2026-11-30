@@ -6,7 +6,7 @@
 //!   `restore_ttl` seconds (Kamailio encodes them into a Record-Route
 //!   parameter instead). `uac_restore_from()` / `uac_restore_to()` exist
 //!   for "manual" mode configs.
-//! * `uac_auth()` in a failure_route answers a 401/407: credentials from
+//! * `uac_auth()` in a `failure_route` answers a 401/407: credentials from
 //!   `modparam("uac", "credential", "user:realm:password")` or from
 //!   `auth_username_avp` / `auth_password_avp` / `auth_realm_avp`.
 //! * `uac_req_send()` sends the request described by `$uac_req(method|ruri|
@@ -30,6 +30,7 @@ use sip_core::time::unix_secs;
 use sip_core::{Arg, Ctx, Module, Outbound, Registry, ShardedMap, want_args};
 use sip_parser::uri::{name_addr, param};
 use sip_parser::{HdrFlags, HdrKind, parse_uri};
+use std::fmt::Write as _;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
@@ -80,7 +81,7 @@ impl DigestAlg {
             DigestAlg::Sha256 => ring::digest::digest(&ring::digest::SHA256, joined.as_bytes()).as_ref().to_vec(),
             DigestAlg::Sha512_256 => ring::digest::digest(&ring::digest::SHA512_256, joined.as_bytes()).as_ref().to_vec(),
         };
-        bytes.iter().map(|b| format!("{b:02x}")).collect()
+        sip_core::hex::lower(&bytes)
     }
 
     fn token(self, sess: bool) -> String {
@@ -179,15 +180,15 @@ fn digest_answer_with(challenge: &str, user: &str, pass: &str, method: &str, uri
     let mut h = format!("Digest username=\"{user}\", realm=\"{realm}\", nonce=\"{nonce}\", uri=\"{uri}\", algorithm={}", alg.token(sess));
     if qop.is_some() {
         let resp = alg.hex(&[&ha1, &nonce, "00000001", cnonce, "auth", &ha2]);
-        h.push_str(&format!(", qop=auth, nc=00000001, cnonce=\"{cnonce}\", response=\"{resp}\""));
+        let _ = write!(h, ", qop=auth, nc=00000001, cnonce=\"{cnonce}\", response=\"{resp}\"");
     } else {
         if sess {
-            h.push_str(&format!(", cnonce=\"{cnonce}\""));
+            let _ = write!(h, ", cnonce=\"{cnonce}\"");
         }
-        h.push_str(&format!(", response=\"{}\"", alg.hex(&[&ha1, &nonce, &ha2])));
+        let _ = write!(h, ", response=\"{}\"", alg.hex(&[&ha1, &nonce, &ha2]));
     }
     if let Some(o) = opaque {
-        h.push_str(&format!(", opaque=\"{o}\""));
+        let _ = write!(h, ", opaque=\"{o}\"");
     }
     Some(h)
 }
@@ -400,7 +401,7 @@ impl Uac {
         };
         let method = match ctx.msg.first {
             sip_parser::FirstLine::Request { method_raw, .. } => String::from_utf8_lossy(method_raw).into_owned(),
-            _ => return -1,
+            sip_parser::FirstLine::Response { .. } => return -1,
         };
         let uri = String::from_utf8_lossy(ctx.ruri()).into_owned();
         let Some(ans) = digest_answer(&ch, &user, &pass, &method, &uri) else { return -1 };
@@ -420,7 +421,7 @@ impl Uac {
         let old: Vec<Reg> = read(&self.regs).iter().map(|r| lock(r).clone()).collect();
         let mut v = Vec::new();
         for r in rows.rows {
-            let t = |i: usize| r.get(i).map(sip_db::DbVal::text).unwrap_or_default();
+            let t = |i: usize| r.get(i).map_or_default(sip_db::DbVal::text);
             let flags = r.get(10).and_then(sip_db::DbVal::int).unwrap_or(0);
             let prev = old.iter().find(|o| o.l_uuid == t(0));
             v.push(Arc::new(Mutex::new(Reg {
@@ -487,13 +488,12 @@ impl Uac {
                             let user = if r.auth_username.is_empty() { r.r_username.clone() } else { r.auth_username.clone() };
                             pick_challenge(reply, ch, |_| true).and_then(|(c, _)| digest_answer(&c, &user, &r.auth_password, "REGISTER", &ruri))
                         };
-                        match ans {
-                            Some(a) => me.send_register(&rg, Some(format!("{ah}: {a}\r\n"))),
-                            None => {
-                                let mut r = lock(&rg);
-                                r.state = RegState::AuthFailed;
-                                r.next_at = unix_secs().saturating_add(retry);
-                            }
+                        if let Some(a) = ans {
+                            me.send_register(&rg, Some(format!("{ah}: {a}\r\n")));
+                        } else {
+                            let mut r = lock(&rg);
+                            r.state = RegState::AuthFailed;
+                            r.next_at = unix_secs().saturating_add(retry);
                         }
                     }
                     401 | 407 => {
@@ -541,7 +541,10 @@ impl Uac {
 
 impl Module for Uac {
     fn functions(&self) -> Option<Vec<FnSig>> {
-        use sip_core::sig::{ArgTy::*, Ret, arg, ctx, sig};
+        use sip_core::sig::{
+            ArgTy::{Str, Uri, Var},
+            Ret, arg, ctx, sig,
+        };
         const NAMED: &[Param] = &[arg("display", Str), arg("uri", Uri)];
         const LOOKUP: &[Param] = &[arg("uuid", Str), arg("out", Var)];
         const URI: &[Param] = &[arg("uri", Uri)];
@@ -653,7 +656,7 @@ impl Module for Uac {
                 m,
                 name,
                 |a: &[Arg]| want_args(a, 0),
-                move |ctx: &mut Ctx, _: &()| {
+                move |ctx: &mut Ctx, (): &()| {
                     if !me.auto_restore.load(Ordering::Relaxed) {
                         me.restore(ctx);
                     }
@@ -666,7 +669,7 @@ impl Module for Uac {
             m,
             "uac_auth",
             |a: &[Arg]| if a.len() > 1 { Err("expected at most 1 argument".to_string()) } else { Ok(()) },
-            move |ctx: &mut Ctx, _: &()| me.uac_auth(ctx),
+            move |ctx: &mut Ctx, (): &()| me.uac_auth(ctx),
         );
         // $uac_req(key) + uac_req_send()
         reg.pv(
@@ -712,7 +715,7 @@ impl Module for Uac {
             m,
             "uac_req_send",
             |a: &[Arg]| want_args(a, 0),
-            move |ctx: &mut Ctx, _: &()| {
+            move |ctx: &mut Ctx, (): &()| {
                 let (Some(r), Some(tm)) = (ctx.ext::<ReqSpec>(), me.tm.get()) else { return -1 };
                 if r.method.is_empty() || r.ruri.is_empty() {
                     return -1;
@@ -1031,7 +1034,7 @@ mod tests {
         let reply = |chs: &[&str]| {
             let mut r = String::from("SIP/2.0 401 Unauthorized\r\n");
             for c in chs {
-                r.push_str(&format!("WWW-Authenticate: {c}\r\n"));
+                let _ = write!(r, "WWW-Authenticate: {c}\r\n");
             }
             r.push_str("\r\n");
             r.into_bytes()
@@ -1274,7 +1277,7 @@ auth_username(string) auth_password(string) auth_proxy(string) expires(int,null)
 
     fn state(reg: &Registry, uuid: &str) -> String {
         let dump = rpc(reg, "uac.reg_dump", json!([])).unwrap();
-        dump.as_array().unwrap().iter().find(|r| r["l_uuid"] == uuid).map(|r| r["state"].as_str().unwrap().to_string()).unwrap_or_default()
+        dump.as_array().unwrap().iter().find(|r| r["l_uuid"] == uuid).map_or_default(|r| r["state"].as_str().unwrap().to_string())
     }
 
     #[test]

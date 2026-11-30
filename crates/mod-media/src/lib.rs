@@ -54,7 +54,7 @@ struct Node {
     url: String,
     addr: SocketAddr,
     weight: u32,
-    /// Unix seconds until which the node is disabled (0 = enabled; u64::MAX = by admin).
+    /// Unix seconds until which the node is disabled (0 = enabled; `u64::MAX` = by admin).
     disabled_until: AtomicU64,
 }
 
@@ -251,7 +251,7 @@ impl Rtpengine {
     }
 
     fn all_nodes(&self) -> Vec<Arc<Node>> {
-        self.sets.get().map(|s| s.values().flatten().cloned().collect()).unwrap_or_default()
+        self.sets.get().map_or_default(|s| s.values().flatten().cloned().collect())
     }
 
     /// Nodes to try for a call, sticky one first, then by weighted hash.
@@ -337,7 +337,7 @@ impl Rtpengine {
             dict.push((b"received-from".to_vec(), B::List(vec![B::s(fam), B::s(ip.to_string())])));
         }
         match parse_flags(flags, &mut dict).as_deref() {
-            Some("1") | Some("auto") => {
+            Some("1" | "auto") => {
                 if let Some(b) = &branch {
                     dict.push((b"via-branch".to_vec(), B::s(b)));
                 }
@@ -348,34 +348,30 @@ impl Rtpengine {
         let req = B::Dict(dict);
         let set = ctx.ext::<SelectedSet>().map_or(self.default_set.load(Ordering::Relaxed), |s| s.0);
         for node in self.candidates(set, &callid) {
-            match self.exchange(&node, &req) {
-                Some(resp) => {
-                    if resp.get("result").and_then(B::str) != Some(b"ok") {
-                        let why = resp.get("error-reason").and_then(B::str).map(|e| String::from_utf8_lossy(e).into_owned()).unwrap_or_default();
-                        sip_core::log::log(sip_core::log::L_ERR, &format!("rtpengine: {} on {} failed: {why}", op.command(), node.url));
-                        return None;
-                    }
-                    if op == Op::Delete {
-                        self.sticky.remove(callid.as_str());
-                    } else {
-                        self.sticky.insert(callid.clone(), (node.url.clone(), unix_secs()));
-                    }
-                    if wants_sdp && let Some(sdp) = resp.get("sdp").and_then(B::str) {
-                        ctx.set_body(sdp.to_vec(), None);
-                    }
-                    return Some(resp);
+            if let Some(resp) = self.exchange(&node, &req) {
+                if resp.get("result").and_then(B::str) != Some(b"ok") {
+                    let why = resp.get("error-reason").and_then(B::str).map_or_default(|e| String::from_utf8_lossy(e).into_owned());
+                    sip_core::log::log(sip_core::log::L_ERR, &format!("rtpengine: {} on {} failed: {why}", op.command(), node.url));
+                    return None;
                 }
-                None => {
-                    sip_core::log::log(sip_core::log::L_WARN, &format!("rtpengine: {} timed out, disabling it", node.url));
-                    node.disabled_until.store(unix_secs().saturating_add(self.disable_tout.load(Ordering::Relaxed)), Ordering::Relaxed);
+                if op == Op::Delete {
+                    self.sticky.remove(callid.as_str());
+                } else {
+                    self.sticky.insert(callid.clone(), (node.url.clone(), unix_secs()));
                 }
+                if wants_sdp && let Some(sdp) = resp.get("sdp").and_then(B::str) {
+                    ctx.set_body(sdp.to_vec(), None);
+                }
+                return Some(resp);
             }
+            sip_core::log::log(sip_core::log::L_WARN, &format!("rtpengine: {} timed out, disabling it", node.url));
+            node.disabled_until.store(unix_secs().saturating_add(self.disable_tout.load(Ordering::Relaxed)), Ordering::Relaxed);
         }
         sip_core::log::log(sip_core::log::L_ERR, "rtpengine: no rtpengine node available");
         None
     }
 
-    /// rtpengine_manage(): offer / answer / delete depending on the message.
+    /// `rtpengine_manage()`: offer / answer / delete depending on the message.
     fn manage(&self, ctx: &mut Ctx<'_, '_>, flags: &str) -> i32 {
         let has_sdp = !ctx.body().is_empty();
         let op = if ctx.msg.is_request() {
@@ -383,7 +379,7 @@ impl Rtpengine {
                 // INVITE/UPDATE with SDP: an offer; ACK with SDP: the answer.
                 Some(Method::Invite | Method::Update) if has_sdp => Some(Op::Offer),
                 Some(Method::Ack) if has_sdp => Some(Op::Answer),
-                Some(Method::Bye) | Some(Method::Cancel) => Some(Op::Delete),
+                Some(Method::Bye | Method::Cancel) => Some(Op::Delete),
                 _ => None,
             }
         } else {
@@ -442,13 +438,16 @@ fn flags_fix(a: &[Arg]) -> Result<Option<DynStr>, String> {
     }
 }
 
-fn eval(ctx: &mut Ctx<'_, '_>, f: &Option<DynStr>) -> String {
-    f.as_ref().map(|f| f.eval(ctx).into_owned()).unwrap_or_default()
+fn eval(ctx: &mut Ctx<'_, '_>, f: Option<&DynStr>) -> String {
+    f.map_or_default(|f| f.eval(ctx).into_owned())
 }
 
 impl Module for Rtpengine {
     fn functions(&self) -> Option<Vec<FnSig>> {
-        use sip_core::sig::{ArgTy::*, Ret, arg, ctx, opt, sig};
+        use sip_core::sig::{
+            ArgTy::{Int, Str, Var},
+            Ret, arg, ctx, opt, sig,
+        };
         const FLAGS: &[Param] = &[opt("flags", Str)];
         const ANY: u8 = ctx::ROUTE | ctx::REPLY;
         const OUT: &[Param] = &[arg("out", Var)];
@@ -536,18 +535,18 @@ impl Module for Rtpengine {
         ] {
             let me = self.clone();
             reg.export(m, name, flags_fix, move |ctx: &mut Ctx, f: &Option<DynStr>| {
-                let f = eval(ctx, f);
+                let f = eval(ctx, f.as_ref());
                 if me.call(ctx, op, &f).is_some() { 1 } else { -1 }
             });
         }
         let me = self.clone();
         reg.export(m, "rtpengine_manage", flags_fix, move |ctx: &mut Ctx, f: &Option<DynStr>| {
-            let f = eval(ctx, f);
+            let f = eval(ctx, f.as_ref());
             me.manage(ctx, &f)
         });
         let me = self.clone();
         reg.export(m, "rtpengine_query", flags_fix, move |ctx: &mut Ctx, f: &Option<DynStr>| {
-            let f = eval(ctx, f);
+            let f = eval(ctx, f.as_ref());
             match me.call(ctx, Op::Query, &f) {
                 Some(r) => {
                     ctx.ext.retain(|e| !e.is::<QueryResult>());
@@ -695,7 +694,7 @@ mod node_tests {
 
     fn engine(specs: &[&str]) -> Rtpengine {
         let r = Rtpengine::default();
-        let _ = r.sets.set(parse_socks(&specs.iter().map(|s| s.to_string()).collect::<Vec<_>>()).unwrap());
+        let _ = r.sets.set(parse_socks(&specs.iter().map(std::string::ToString::to_string).collect::<Vec<_>>()).unwrap());
         r
     }
 

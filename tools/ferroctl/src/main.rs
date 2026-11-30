@@ -2,11 +2,11 @@
 //! (like Kamailio's `kamcmd`).
 //!
 //!   ferroctl [-s /tmp/ferrosip-rpc.sock] <method> [params…]
-//!   ferroctl stats.get_statistics tm:
+//!   ferroctl `stats.get_statistics` tm:
 //!   ferroctl ul.dump
 //!   ferroctl system.listMethods
 //!   ferroctl fmt [--check] [FILE…]      # format routing scripts (local, no socket)
-//!   ferroctl webui-hash [PASSWORD]      # password_hash for the webui module (reads stdin without an argument)
+//!   ferroctl webui-hash [PASSWORD]      # `password_hash` for the webui module (reads stdin without an argument)
 //!
 //! Parameters that parse as JSON (numbers, true/false, objects) are sent as
 //! such; everything else as a string. Prints the result as pretty JSON and
@@ -24,7 +24,7 @@ fn main() {
     if let [flag, path, ..] = args.as_slice()
         && flag == "-s"
     {
-        sock = path.clone();
+        sock.clone_from(path);
         args.drain(..2);
     }
     let Some((method, rest)) = args.split_first() else {
@@ -68,18 +68,25 @@ fn main() {
 /// `ferroctl webui-hash [PASSWORD]`: prints `sha256:<salt>:<hex>` for
 /// `modparam("webui", "password_hash", …)`, with a random salt. Without an
 /// argument the password is read from stdin (keeps it out of shell history).
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().fold(String::new(), |mut s, b| {
+        s.push(char::from_digit(u32::from(b >> 4), 16).unwrap_or('0'));
+        s.push(char::from_digit(u32::from(b & 0x0f), 16).unwrap_or('0'));
+        s
+    })
+}
+
 fn webui_hash(arg: Option<&String>) -> i32 {
     use ring::rand::SecureRandom;
-    let password = match arg {
-        Some(p) => p.clone(),
-        None => {
-            let mut line = String::new();
-            if std::io::stdin().read_line(&mut line).is_err() {
-                eprintln!("ferroctl: can't read the password from stdin");
-                return 2;
-            }
-            line.trim_end_matches(['\r', '\n']).to_string()
+    let password = if let Some(p) = arg {
+        p.clone()
+    } else {
+        let mut line = String::new();
+        if std::io::stdin().read_line(&mut line).is_err() {
+            eprintln!("ferroctl: can't read the password from stdin");
+            return 2;
         }
+        line.trim_end_matches(['\r', '\n']).to_string()
     };
     if password.is_empty() {
         eprintln!("ferroctl: empty password");
@@ -90,11 +97,11 @@ fn webui_hash(arg: Option<&String>) -> i32 {
         eprintln!("ferroctl: no random source");
         return 1;
     }
-    let salt: String = salt.iter().map(|b| format!("{b:02x}")).collect();
+    let salt = hex(&salt);
     let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
     ctx.update(salt.as_bytes());
     ctx.update(password.as_bytes());
-    let hex: String = ctx.finish().as_ref().iter().map(|b| format!("{b:02x}")).collect();
+    let hex = hex(ctx.finish().as_ref());
     println!("sha256:{salt}:{hex}");
     0
 }

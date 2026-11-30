@@ -102,14 +102,11 @@ fn keyed_originate_is_one_logical_call_at_every_crash_boundary() {
         let first = keyed(&mut net, A, "call-42", originate("10.0.0.2", Some(sdp("o"))));
         // The caller can't tell what happened: it retries with the same key.
         let retry = keyed(&mut net, A, "call-42", originate("10.0.0.2", Some(sdp("o")))).unwrap();
-        match boundary {
-            // Never persisted: the retry is the first real attempt.
-            Boundary::PreCommit => assert!(!retry.replayed, "{boundary:?}"),
-            // Persisted: the retry finds it, nothing new is sent.
-            _ => {
-                assert!(retry.replayed, "{boundary:?}");
-                assert_eq!(retry.leg, first.unwrap().leg);
-            }
+        if boundary == Boundary::PreCommit {
+            assert!(!retry.replayed, "{boundary:?}");
+        } else {
+            assert!(retry.replayed, "{boundary:?}");
+            assert_eq!(retry.leg, first.unwrap().leg);
         }
         assert!(net.run_until(2_000, |n| n.incoming_leg(B).is_some()), "{boundary:?}");
         net.run_until(1_000, |_| false);

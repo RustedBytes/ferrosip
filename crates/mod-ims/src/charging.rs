@@ -252,7 +252,10 @@ impl Module for Charging {
     }
 
     fn functions(&self) -> Option<Vec<sip_core::sig::FnSig>> {
-        use sip_core::sig::{ArgTy::*, Param, Ret, arg, opt, sig};
+        use sip_core::sig::{
+            ArgTy::{Enum, Int, Str},
+            Param, Ret, arg, opt, sig,
+        };
         const CCR: &[Param] = &[arg("direction", Enum(&["orig", "term"])).lit(), arg("units", Int), opt("incoming_trunk", Str), opt("outgoing_trunk", Str)];
         Some(vec![
             sig(
@@ -328,7 +331,7 @@ impl Module for Charging {
         reg.rpc.add("ro.sessions", "Ro sessions", move |_| {
             let mut v = Vec::new();
             me.sessions.for_each_mut(|k, s| {
-                v.push(json!({"callid": k, "session_id": s.sid, "granted": s.granted, "answered": s.started.is_some(), "requests": s.number}))
+                v.push(json!({"callid": k, "session_id": s.sid, "granted": s.granted, "answered": s.started.is_some(), "requests": s.number}));
             });
             Ok(json!(v))
         });

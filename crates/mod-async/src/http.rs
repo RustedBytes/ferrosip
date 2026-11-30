@@ -63,7 +63,7 @@ pub fn perform(url: &str, r: &HttpReq, default_timeout: Duration) -> HttpReply {
     let started = Instant::now();
     let elapsed = || u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     let failed = |err: String| HttpReply { ok: false, err, ms: elapsed(), ..Default::default() };
-    let timeout = r.timeout_ms.map(Duration::from_millis).unwrap_or(default_timeout);
+    let timeout = r.timeout_ms.map_or(default_timeout, Duration::from_millis);
     // 4xx/5xx are replies like any other: the script reads $http_rs.
     let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(timeout)).max_redirects(3).http_status_as_error(false).build().into();
     let method = r.method.clone().unwrap_or_else(|| if r.body.is_empty() { "GET".into() } else { "POST".into() }).to_ascii_uppercase();
@@ -102,7 +102,7 @@ pub fn set_req(r: &mut HttpReq, key: &str, v: Val) -> Result<(), String> {
         "body" => r.body = s(),
         "hdr" => {
             if !matches!(v, Val::Null) {
-                r.hdrs.push(s())
+                r.hdrs.push(s());
             }
         }
         "timeout" => r.timeout_ms = v.as_int().map(|t| u64::try_from(t).unwrap_or(0).max(1)),
@@ -176,7 +176,10 @@ impl Module for HttpAsync {
     }
 
     fn functions(&self) -> Option<Vec<FnSig>> {
-        use sip_core::sig::{ArgTy::*, Ret, arg, opt, opt_or, sig};
+        use sip_core::sig::{
+            ArgTy::{Duration, Str},
+            Ret, arg, opt, opt_or, sig,
+        };
         const GET: &[sip_core::sig::Param] = &[arg("url", Str), opt_or("headers", Str, ""), opt("timeout", Duration(sip_core::schema::Unit::Ms))];
         const POST: &[sip_core::sig::Param] = &[
             arg("url", Str),
@@ -255,7 +258,7 @@ impl Module for HttpAsync {
                     })
                 },
                 move |ctx: &mut Ctx, (method, url, body, ctype, hdrs, ms): &Q| {
-                    let ev = |d: &Option<DynStr>, ctx: &mut Ctx| d.as_ref().map(|d| d.eval(ctx).into_owned()).unwrap_or_default();
+                    let ev = |d: &Option<DynStr>, ctx: &mut Ctx| d.as_ref().map_or_default(|d| d.eval(ctx).into_owned());
                     let url = ev(url, ctx);
                     let mut req = HttpReq { method: Some(ev(method, ctx)).filter(|m| !m.is_empty()), body: ev(body, ctx), ..Default::default() };
                     let ct = ev(ctype, ctx);
@@ -443,7 +446,7 @@ mod tests {
 /// `http_client_query(url, [post, [hdrs,]] $res)` returns the status code
 /// (negative on transport errors, then `$curlerror(error)`);
 /// `http_connect(con, path, [content_type, data,] $res)` uses a named
-/// connection (`httpcon` "name=>base_url"). With `query_result` 1 (the
+/// connection (`httpcon` "`name=>base_url`"). With `query_result` 1 (the
 /// default, as in Kamailio) only the first line of the body is returned.
 pub struct HttpClient {
     cons: std::sync::Mutex<std::collections::HashMap<String, String>>,
@@ -455,7 +458,7 @@ pub struct HttpClient {
 impl Default for HttpClient {
     fn default() -> Self {
         Self {
-            cons: Default::default(),
+            cons: std::sync::Mutex::default(),
             timeout_ms: AtomicU64::new(4000),
             first_line: std::sync::atomic::AtomicBool::new(true),
             agent: std::sync::Mutex::new("ferrosip (http_client)".into()),
@@ -463,7 +466,7 @@ impl Default for HttpClient {
     }
 }
 
-/// Last http_client error of this message (`$curlerror(error)`).
+/// Last `http_client` error of this message (`$curlerror(error)`).
 #[derive(Default)]
 struct CurlError(String);
 
@@ -515,7 +518,10 @@ impl Module for HttpClient {
     }
 
     fn functions(&self) -> Option<Vec<FnSig>> {
-        use sip_core::sig::{ArgTy::*, Ret, arg, ctx, hidden, sig};
+        use sip_core::sig::{
+            ArgTy::{Str, Var},
+            Ret, arg, ctx, hidden, sig,
+        };
         const GET: &[Param] = &[arg("url", Str), arg("result", Var)];
         const POST: &[Param] = &[arg("url", Str), arg("body", Str), arg("result", Var)];
         const QUERY: &[Param] = &[arg("url", Str), arg("body", Str), arg("headers", Str), arg("result", Var)];
@@ -543,8 +549,9 @@ impl Module for HttpClient {
 
     fn register(self: Arc<Self>, reg: &mut Registry) -> Result<(), String> {
         use crate::json::out_pv;
-        reg.pv("curlerror", PvSpec::ro(|c, _| c.ext::<CurlError>().filter(|e| !e.0.is_empty()).map_or(Val::Null, |e| Val::Str(e.0.clone()))).with_param());
+        type C = (String, DynStr, Option<(DynStr, DynStr)>, sip_core::pv::PvRef);
         type Q = (DynStr, Option<DynStr>, Option<DynStr>, sip_core::pv::PvRef);
+        reg.pv("curlerror", PvSpec::ro(|c, _| c.ext::<CurlError>().filter(|e| !e.0.is_empty()).map_or(Val::Null, |e| Val::Str(e.0.clone()))).with_param());
         let fix = |a: &[Arg]| -> Result<Q, String> {
             match a {
                 [url, dst] => Ok((url.dyn_str()?, None, None, out_pv(dst)?)),
@@ -575,7 +582,6 @@ impl Module for HttpClient {
                 me.run(ctx, &url, req, dst)
             });
         }
-        type C = (String, DynStr, Option<(DynStr, DynStr)>, sip_core::pv::PvRef);
         let me = self.clone();
         reg.export(
             "http_client",

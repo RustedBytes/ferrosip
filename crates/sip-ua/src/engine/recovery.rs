@@ -36,6 +36,7 @@ pub(super) mod ack_serde {
         dest: DestRecord,
     }
 
+    #[allow(clippy::ref_option, reason = "serde's serialize_with signature")]
     pub fn serialize<S: serde::Serializer>(v: &Option<AckCache>, s: S) -> Result<S::Ok, S::Error> {
         v.as_ref().map(|(c, b, d)| AckRec { cseq: *c, bytes: b64::encode(b), dest: to_record(d) }).serialize(s)
     }
@@ -375,7 +376,7 @@ fn rel_timers(v: &mut Value, now: u64) {
 fn abs_timers(v: &mut Value, now: u64, downtime: u64, overdue: &mut Vec<String>) {
     if let Some(a) = v.as_array_mut() {
         for t in a {
-            let name = t.get(0).map(|k| k.to_string().trim_matches('"').to_string()).unwrap_or_default();
+            let name = t.get(0).map_or_default(|k| k.to_string().trim_matches('"').to_string());
             if let Some(rem) = t.get(1).and_then(Value::as_u64)
                 && let Some(slot) = t.get_mut(1)
             {
@@ -389,15 +390,12 @@ fn abs_timers(v: &mut Value, now: u64, downtime: u64, overdue: &mut Vec<String>)
 }
 
 fn downtime(anchor: ClockAnchor, wall_ms: u64, report: &mut RestoreReport) -> u64 {
-    match wall_ms.checked_sub(anchor.wall_ms) {
-        Some(d) => {
-            report.downtime_ms = report.downtime_ms.max(d);
-            d
-        }
-        None => {
-            report.clock_skew = true;
-            0
-        }
+    if let Some(d) = wall_ms.checked_sub(anchor.wall_ms) {
+        report.downtime_ms = report.downtime_ms.max(d);
+        d
+    } else {
+        report.clock_skew = true;
+        0
     }
 }
 
@@ -633,12 +631,11 @@ impl UaEngine {
                 continue;
             }
             if let Some(c) = &mut leg.creds {
-                match opts.credentials.and_then(|p| p(&c.username, c.realm.as_deref())) {
-                    Some(pw) => c.password = pw,
-                    None => {
-                        rep.notes.push(format!("{}: credentials for {} not supplied; authentication retries disabled", leg.id, c.username));
-                        leg.creds = None;
-                    }
+                if let Some(pw) = opts.credentials.and_then(|p| p(&c.username, c.realm.as_deref())) {
+                    c.password = pw;
+                } else {
+                    rep.notes.push(format!("{}: credentials for {} not supplied; authentication retries disabled", leg.id, c.username));
+                    leg.creds = None;
                 }
             }
             max_id = max_id.max(leg.id.0).max(leg.origin_op.map_or(0, |o| o.0));

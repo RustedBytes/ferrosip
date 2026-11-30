@@ -198,12 +198,11 @@ pub fn register(reg: &mut Registry, h: &Arc<Harness>, mocks: &[(String, i64)]) -
         },
         move |ctx: &mut Ctx, (text, from): &(DynStr, DynStr)| {
             let (text, from) = (text.eval(ctx).into_owned(), from.eval(ctx).into_owned());
-            let addr: SocketAddr = match from.parse() {
-                Ok(a) => a,
-                Err(_) => {
-                    hs.fail(format!("send(): from {from:?} is not ip:port"));
-                    return -1;
-                }
+            let addr: SocketAddr = if let Ok(a) = from.parse() {
+                a
+            } else {
+                hs.fail(format!("send(): from {from:?} is not ip:port"));
+                return -1;
             };
             let raw = match hs.complete(&text, addr) {
                 Ok(r) => r,

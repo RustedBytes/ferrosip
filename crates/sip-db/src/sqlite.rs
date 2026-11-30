@@ -68,20 +68,20 @@ fn where_clause(filter: Filter<'_>, first: usize) -> Result<String, DbError> {
 
 impl SqliteDb {
     fn select(&self, sql: &str, params: &[rusqlite::types::Value]) -> Result<Rows, DbError> {
-        let c = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let c = self.conn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut st = c.prepare(sql).map_err(sqlite_err)?;
-        let cols: Vec<String> = st.column_names().map(|s| s.to_string()).collect();
+        let cols: Vec<String> = st.column_names().map(std::string::ToString::to_string).collect();
         let n = cols.len();
         let mut q = st.query(rusqlite::params_from_iter(params)).map_err(sqlite_err)?;
         let mut rows = Vec::new();
         while let Some(r) = q.next().map_err(sqlite_err)? {
-            rows.push((0..n).map(|i| r.get_ref(i).map(from_sql).unwrap_or(DbVal::Null)).collect());
+            rows.push((0..n).map(|i| r.get_ref(i).map_or(DbVal::Null, from_sql)).collect());
         }
         Ok(Rows { cols, rows })
     }
 
     fn exec(&self, sql: &str, params: &[rusqlite::types::Value]) -> Result<usize, DbError> {
-        let c = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let c = self.conn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         c.execute(sql, rusqlite::params_from_iter(params)).map_err(sqlite_err)
     }
 }
@@ -116,7 +116,7 @@ impl DbConn for SqliteDb {
         if t.starts_with("select") || t.starts_with("with") || t.starts_with("pragma") {
             self.select(sql, &[])
         } else {
-            let c = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+            let c = self.conn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             c.execute_batch(sql).map_err(sqlite_err)?;
             Ok(Rows { cols: vec!["affected".into()], rows: vec![vec![DbVal::Int(crate::count_i64(c.changes()))]] })
         }

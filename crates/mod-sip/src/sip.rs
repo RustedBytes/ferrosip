@@ -25,7 +25,10 @@ impl Module for Sl {
     }
 
     fn functions(&self) -> Option<Vec<FnSig>> {
-        use sip_core::sig::{ArgTy::*, Ret, arg, ctx, sig};
+        use sip_core::sig::{
+            ArgTy::{Int, Str},
+            Ret, arg, ctx, sig,
+        };
         const REPLY: &[Param] = &[arg("code", Int).eg("404"), arg("reason", Str)];
         Some(vec![
             // Kamailio exports sl_send_reply / sl_reply_error for REQUEST_ROUTE
@@ -80,7 +83,7 @@ impl Module for Sl {
             "sl",
             "send_reply_error",
             |a: &[Arg]| want_args(a, 0),
-            |ctx: &mut Ctx, _: &()| {
+            |ctx: &mut Ctx, (): &()| {
                 if ctx.answered() {
                     return -2;
                 }
@@ -97,7 +100,7 @@ impl Module for Sl {
                 rc(ctx.reply(code, &reason).is_ok())
             },
         );
-        reg.export("sl", "sl_forward_reply", |a: &[Arg]| want_args(a, 0), |_: &mut Ctx, _: &()| -1);
+        reg.export("sl", "sl_forward_reply", |a: &[Arg]| want_args(a, 0), |_: &mut Ctx, (): &()| -1);
         Ok(())
     }
 }
@@ -120,7 +123,7 @@ fn is_e164(s: &str) -> bool {
 /// case-insensitive, port, transport/user/ttl/method/maddr params).
 fn uri_eq(a: &[u8], b: &[u8]) -> bool {
     let (Some(x), Some(y)) = (parse_uri(a), parse_uri(b)) else { return false };
-    let p = |u: &sip_parser::Uri<'_>, n: &[u8]| u.param(n).map(|v| v.to_ascii_lowercase());
+    let p = |u: &sip_parser::Uri<'_>, n: &[u8]| u.param(n).map(<[u8]>::to_ascii_lowercase);
     x.scheme.eq_ignore_ascii_case(y.scheme)
         && x.user == y.user
         && x.host.eq_ignore_ascii_case(y.host)
@@ -138,7 +141,10 @@ impl Module for SipUtils {
     }
 
     fn functions(&self) -> Option<Vec<FnSig>> {
-        use sip_core::sig::{ArgTy::*, Ret, arg, ctx, opt, sig};
+        use sip_core::sig::{
+            ArgTy::{Str, Uri, Var},
+            Ret, arg, ctx, opt, sig,
+        };
         const S: &[Param] = &[arg("s", Str)];
         const USER: &[Param] = &[arg("user", Str)];
         const URI: &[Param] = &[arg("uri", Uri)];
@@ -188,7 +194,7 @@ impl Module for SipUtils {
             m,
             "is_first_hop",
             |a: &[Arg]| want_args(a, 0),
-            |ctx: &mut Ctx, _: &()| {
+            |ctx: &mut Ctx, (): &()| {
                 if ctx.msg.parse_headers(HdrFlags::EOH).is_err() {
                     return -1;
                 }
@@ -213,7 +219,7 @@ impl Module for SipUtils {
             m,
             "has_totag",
             |a: &[Arg]| want_args(a, 0),
-            |ctx: &mut Ctx, _: &()| {
+            |ctx: &mut Ctx, (): &()| {
                 let to = hdr_body(ctx, HdrKind::To).unwrap_or_default();
                 rc(sip_parser::uri::param(name_addr(&to).1, b"tag").is_some_and(|t| !t.is_empty()))
             },
@@ -332,8 +338,8 @@ impl Module for SipUtils {
                 },
             );
         }
-        reg.export(m, "is_request", |a: &[Arg]| want_args(a, 0), |ctx: &mut Ctx, _: &()| rc(ctx.msg.is_request()));
-        reg.export(m, "is_reply", |a: &[Arg]| want_args(a, 0), |ctx: &mut Ctx, _: &()| rc(!ctx.msg.is_request()));
+        reg.export(m, "is_request", |a: &[Arg]| want_args(a, 0), |ctx: &mut Ctx, (): &()| rc(ctx.msg.is_request()));
+        reg.export(m, "is_reply", |a: &[Arg]| want_args(a, 0), |ctx: &mut Ctx, (): &()| rc(!ctx.msg.is_request()));
         reg.export(
             m,
             "is_supported",
@@ -350,7 +356,7 @@ impl Module for SipUtils {
             },
         );
         // options_reply(): answer OPTIONS addressed to us (no user part).
-        reg.export(m, "options_reply", |a: &[Arg]| want_args(a, 0), |ctx: &mut Ctx, _: &()| {
+        reg.export(m, "options_reply", |a: &[Arg]| want_args(a, 0), |ctx: &mut Ctx, (): &()| {
             if ctx.msg.method() != Some(Method::Options) || parse_uri(ctx.ruri()).and_then(|u| u.user).is_some() {
                 return -1;
             }
@@ -422,7 +428,7 @@ fn sanity(ctx: &mut Ctx<'_, '_>, checks: u32, uri_checks: u32) -> Option<(u16, &
     let is_req = ctx.msg.is_request();
     let method = match ctx.msg.first {
         sip_parser::FirstLine::Request { method_raw, .. } => Some(method_raw.to_vec()),
-        _ => None,
+        sip_parser::FirstLine::Response { .. } => None,
     };
     if is_req && checks & bit::RURI_SCHEME != 0 {
         let ok = parse_uri(ctx.ruri()).is_some_and(|u| [&b"sip"[..], b"sips", b"tel", b"tels", b"urn"].iter().any(|s| u.scheme.eq_ignore_ascii_case(s)));
@@ -547,7 +553,7 @@ impl Module for Sanity {
     }
 
     fn functions(&self) -> Option<Vec<FnSig>> {
-        use sip_core::sig::{ArgTy::*, Ret, ctx, opt, sig};
+        use sip_core::sig::{ArgTy::Int, Ret, ctx, opt, sig};
         const CHECKS: &[Param] = &[opt("checks", Int).lit(), opt("uri_checks", Int).lit()];
         // Replies too (Kamailio: request and onreply routes); a reply is never answered.
         Some(vec![

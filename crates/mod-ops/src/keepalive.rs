@@ -151,7 +151,7 @@ impl Module for Keepalive {
     }
 
     fn functions(&self) -> Option<Vec<FnSig>> {
-        use sip_core::sig::{ArgTy::*, Ret, arg, ctx, sig};
+        use sip_core::sig::{ArgTy::Uri, Ret, arg, ctx, sig};
         const URI: &[Param] = &[arg("uri", Uri)];
         Some(vec![
             sig("is_alive", "is_alive", URI, Ret::Bool, "The destination answered its last OPTIONS probe (false: down, or not probed yet)").allowed(ctx::ANY),

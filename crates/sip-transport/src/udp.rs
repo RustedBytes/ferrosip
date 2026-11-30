@@ -1,10 +1,10 @@
 //! UDP: N workers, each with its *own* socket bound to the same address via
-//! SO_REUSEPORT. The kernel hashes each source 4-tuple to one socket, so all
+//! `SO_REUSEPORT`. The kernel hashes each source 4-tuple to one socket, so all
 //! packets of a given peer hit the same worker (good cache locality, no
 //! cross-worker handoff, no dispatcher thread).
 //!
 //! Kamailio: `children=N` forks N processes per listen socket, each blocking in
-//! `udp_rcv_loop()` (src/core/udp_server.c).
+//! `udp_rcv_loop()` (`src/core/udp_server.c`).
 
 use crate::{Scratch, dispatch};
 use sip_core::{Dest, Handler, Outbound, Proto};

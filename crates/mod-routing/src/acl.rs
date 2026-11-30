@@ -1,7 +1,7 @@
 //! Table-driven access control and identity lookups, data from `db_url`
 //! (`text:///dir` or `sqlite:///file`), Kamailio schema:
-//! * `permissions` — `address` (grp, ip_addr, mask, port, tag) and
-//!   `trusted` (src_ip, proto, from_pattern, ruri_pattern, tag, priority),
+//! * `permissions` — `address` (grp, `ip_addr`, mask, port, tag) and
+//!   `trusted` (`src_ip`, proto, `from_pattern`, `ruri_pattern`, tag, priority),
 //!   cached in memory, reloaded by RPC.
 //! * `domain` — local domains (`domain` table), cached, reloaded by RPC.
 //! * `alias_db` — `dbaliases`, queried per lookup.
@@ -108,7 +108,7 @@ fn parse_rules(text: &str) -> Result<Rules, String> {
                 c if c.is_whitespace() => {}
                 c => {
                     let mut w = c.to_string();
-                    while it.peek().is_some_and(|c| c.is_ascii_alphanumeric()) {
+                    while it.peek().is_some_and(char::is_ascii_alphanumeric) {
                         w.push(it.next().unwrap_or(' '));
                     }
                     toks.push(w.to_ascii_uppercase());
@@ -210,7 +210,7 @@ impl Permissions {
         let rows = crate::load_table(&self.url()?, &lock(&self.address_table), &["grp", "ip_addr", "mask", "port", "tag"])?;
         let mut v = Vec::with_capacity(rows.len());
         for r in rows {
-            let ip = r.get(1).map(DbVal::text).unwrap_or_default();
+            let ip = r.get(1).map_or_default(DbVal::text);
             let (net, m) = parse_net(&ip).ok_or_else(|| format!("permissions: bad ip_addr {ip:?}"))?;
             let mask = r.get(2).and_then(DbVal::int).map_or(m, |x| u8::try_from(x.clamp(0, 128)).unwrap_or(128));
             let port = r.get(3).and_then(DbVal::int).unwrap_or(0);
@@ -219,7 +219,7 @@ impl Permissions {
                 continue;
             };
             let grp = r.first().and_then(DbVal::int).unwrap_or(0);
-            v.push(AddrRule { grp, net, mask, port, tag: r.get(4).map(DbVal::text).unwrap_or_default() });
+            v.push(AddrRule { grp, net, mask, port, tag: r.get(4).map_or_default(DbVal::text) });
         }
         let n = v.len();
         *write(&self.address) = Arc::new(v);
@@ -236,9 +236,9 @@ impl Permissions {
             }
         };
         for r in rows {
-            let ip = r.first().map(DbVal::text).unwrap_or_default();
+            let ip = r.first().map_or_default(DbVal::text);
             let (src, mask) = parse_net(&ip).ok_or_else(|| format!("permissions: bad src_ip {ip:?}"))?;
-            let p = r.get(1).map(DbVal::text).unwrap_or_default();
+            let p = r.get(1).map_or_default(DbVal::text);
             let proto = match p.to_ascii_lowercase().as_str() {
                 "" | "any" => None,
                 x => Some(proto_from_name(x).ok_or_else(|| format!("permissions: bad proto {x:?}"))?),
@@ -249,7 +249,7 @@ impl Permissions {
                 proto,
                 from: re(r.get(2))?,
                 ruri: re(r.get(3))?,
-                tag: r.get(4).map(DbVal::text).unwrap_or_default(),
+                tag: r.get(4).map_or_default(DbVal::text),
                 priority: r.get(5).and_then(DbVal::int).unwrap_or(0),
             });
         }
@@ -273,7 +273,7 @@ impl Permissions {
 
     fn allow_trusted(&self, ctx: &mut Ctx<'_, '_>, ip: IpAddr, proto: Option<Proto>, ruri: Option<String>) -> i32 {
         let rules = read(&self.trusted).clone();
-        let from = hdr_uri(ctx, HdrKind::From).map(|u| String::from_utf8_lossy(&u).into_owned()).unwrap_or_default();
+        let from = hdr_uri(ctx, HdrKind::From).map_or_default(|u| String::from_utf8_lossy(&u).into_owned());
         let ruri = ruri.unwrap_or_else(|| String::from_utf8_lossy(ctx.ruri()).into_owned());
         for r in rules.iter() {
             if !in_subnet(ip, r.src, r.mask) || r.proto.is_some_and(|p| Some(p) != proto) {
@@ -307,7 +307,10 @@ impl Module for Permissions {
     }
 
     fn functions(&self) -> Option<Vec<FnSig>> {
-        use sip_core::sig::{ArgTy::*, Ret, arg, ctx, opt, sig};
+        use sip_core::sig::{
+            ArgTy::{Int, Str, Uri},
+            Ret, arg, ctx, opt, sig,
+        };
         const BASENAME: &[Param] = &[opt("basename", Str).lit().eg("\"/nonexistent/p\"")];
         const NEED_BASENAME: &[Param] = &[arg("basename", Str).lit().eg("\"/nonexistent/p\"")];
         const FILES: &[Param] = &[arg("allow_file", Str).lit().eg("\"/nonexistent/p.allow\""), arg("deny_file", Str).lit().eg("\"/nonexistent/p.deny\"")];
@@ -451,7 +454,7 @@ impl Module for Permissions {
             m,
             "allow_source_address_group",
             |a: &[Arg]| want_args(a, 0),
-            move |ctx: &mut Ctx, _: &()| match me.match_addr(None, ctx.src.addr.ip(), ctx.src.addr.port()) {
+            move |ctx: &mut Ctx, (): &()| match me.match_addr(None, ctx.src.addr.ip(), ctx.src.addr.port()) {
                 Some(r) => {
                     me.set_tag(ctx, &r.tag);
                     grp_rc(r.grp)
@@ -575,7 +578,7 @@ impl Module for Domain {
     }
 
     fn functions(&self) -> Option<Vec<FnSig>> {
-        use sip_core::sig::{ArgTy::*, Ret, arg, ctx, sig};
+        use sip_core::sig::{ArgTy::Str, Ret, arg, ctx, sig};
         const DOMAIN: &[Param] = &[arg("domain", Str).eg("\"example.com\"")];
         Some(vec![
             sig("is_domain_local", "is_local", DOMAIN, Ret::Bool, "The domain (or a URI's host) is in the domain table").allowed(ctx::ANY),
@@ -618,14 +621,14 @@ impl Module for Domain {
             m,
             "is_from_local",
             |a: &[Arg]| want_args(a, 0),
-            move |ctx: &mut Ctx, _: &()| rc(hdr_uri(ctx, HdrKind::From).and_then(|u| user_host(&u)).is_some_and(|(_, h)| me.is_local(&h))),
+            move |ctx: &mut Ctx, (): &()| rc(hdr_uri(ctx, HdrKind::From).and_then(|u| user_host(&u)).is_some_and(|(_, h)| me.is_local(&h))),
         );
         let me = self.clone();
         reg.export(
             m,
             "is_uri_host_local",
             |a: &[Arg]| want_args(a, 0),
-            move |ctx: &mut Ctx, _: &()| rc(user_host(ctx.ruri()).is_some_and(|(_, h)| me.is_local(&h))),
+            move |ctx: &mut Ctx, (): &()| rc(user_host(ctx.ruri()).is_some_and(|(_, h)| me.is_local(&h))),
         );
         let me = self.clone();
         reg.rpc.add("domain.reload", "Reload the domain table", move |_| me.reload().map(|n| json!(n)));
@@ -658,7 +661,7 @@ impl Default for AliasDb {
 }
 
 impl AliasDb {
-    /// alias_db_lookup(table[, flags]): flags `d` ignore the domain, `r`
+    /// `alias_db_lookup(table`[, flags]): flags `d` ignore the domain, `r`
     /// reverse (user → alias), `m` all matches (extra ones as branches).
     fn lookup(&self, ctx: &mut Ctx<'_, '_>, table: &str, flags: &str) -> i32 {
         let url = lock(&self.db_url).clone().unwrap_or_else(|| sip_db::DEFAULT_URL.to_string());
@@ -675,7 +678,7 @@ impl AliasDb {
         let mut it = rows.rows.into_iter();
         let Some(first) = it.next() else { return -1 };
         let mk = |r: &[DbVal]| {
-            let col = |i: usize| r.get(i).map(DbVal::text).unwrap_or_default();
+            let col = |i: usize| r.get(i).map_or_default(DbVal::text);
             format!("sip:{}@{}", col(0), col(1)).into_bytes()
         };
         ctx.new_ruri = Some(mk(&first));
@@ -705,7 +708,7 @@ impl Module for AliasDb {
     }
 
     fn functions(&self) -> Option<Vec<FnSig>> {
-        use sip_core::sig::{ArgTy::*, Ret, arg, opt, sig};
+        use sip_core::sig::{ArgTy::Str, Ret, arg, opt, sig};
         const LOOKUP: &[Param] = &[arg("table", Str).eg("\"dbaliases\""), opt("flags", Str).lit().eg("\"dm\"")];
         Some(vec![sig(
             "alias_db_lookup",
@@ -848,7 +851,10 @@ impl Module for Group {
     }
 
     fn functions(&self) -> Option<Vec<FnSig>> {
-        use sip_core::sig::{ArgTy::*, Ret, arg, sig};
+        use sip_core::sig::{
+            ArgTy::{Enum, Str, Uri},
+            Ret, arg, sig,
+        };
         const WHO: &[Param] = &[arg("who", Enum(&["Request-URI", "To", "From", "Credentials"])), arg("group", Str)];
         const URI: &[Param] = &[arg("uri", Uri), arg("group", Str)];
         Some(vec![

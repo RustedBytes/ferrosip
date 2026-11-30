@@ -23,6 +23,7 @@ use sip_core::sync::{lock, read, write};
 use sip_core::time::unix_secs;
 use sip_core::{Arg, Ctx, Module, Outbound, Registry};
 use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Duration;
 
@@ -64,7 +65,7 @@ impl Rls {
             if r.get(1).and_then(sip_db::DbVal::int) != Some(6) {
                 continue;
             }
-            for (uri, members) in parse_services(&r.first().map(sip_db::DbVal::text).unwrap_or_default()) {
+            for (uri, members) in parse_services(&r.first().map_or_default(sip_db::DbVal::text)) {
                 let key = aor(uri.as_bytes()).unwrap_or(uri);
                 lists.insert(key, members.iter().map(|m| aor(m.as_bytes()).unwrap_or_else(|| m.clone())).collect());
             }
@@ -85,10 +86,10 @@ impl Rls {
         let mut parts = Vec::new();
         for (i, m) in members.iter().enumerate() {
             let state = self.pres.get().and_then(|p| p.state(m, event)).filter(|(_, b)| !b.is_empty());
-            rlmi.push_str(&format!("<resource uri=\"{}\">", xml::escape(m)));
+            let _ = write!(rlmi, "<resource uri=\"{}\">", xml::escape(m));
             if let Some((ct, b)) = state {
                 let cid = format!("{i}.{boundary}@ferrosip");
-                rlmi.push_str(&format!("<instance id=\"{i}\" state=\"active\" cid=\"{cid}\"/>"));
+                let _ = write!(rlmi, "<instance id=\"{i}\" state=\"active\" cid=\"{cid}\"/>");
                 parts.push((cid, ct, b));
             }
             rlmi.push_str("</resource>");
@@ -121,7 +122,7 @@ impl Rls {
         // Contact, not the list (Kamailio's rls matches the dialog first).
         if self.notifier.owns(ctx) {
             match self.notifier.subscribe(ctx, &["presence", "dialog"], None, false) {
-                Ok(Outcome::New(s)) | Ok(Outcome::Refreshed(s)) => self.notify(&s, "active"),
+                Ok(Outcome::New(s) | Outcome::Refreshed(s)) => self.notify(&s, "active"),
                 Ok(Outcome::Ended(s)) => self.notify(&s, "terminated;reason=timeout"),
                 Err(_) => {}
             }
@@ -137,7 +138,7 @@ impl Rls {
             return 1;
         }
         match self.notifier.subscribe(ctx, &["presence", "dialog"], Some(list), false) {
-            Ok(Outcome::New(s)) | Ok(Outcome::Refreshed(s)) => self.notify(&s, "active"),
+            Ok(Outcome::New(s) | Outcome::Refreshed(s)) => self.notify(&s, "active"),
             Ok(Outcome::Ended(s)) => self.notify(&s, "terminated;reason=timeout"),
             // Already answered (4xx/5xx) by the notifier.
             Err(_) => sip_core::log::log(sip_core::log::L_WARN, "rls: SUBSCRIBE refused"),
@@ -218,7 +219,7 @@ impl Module for Rls {
             "rls",
             "rls_handle_subscribe",
             |a: &[Arg]| if a.len() > 1 { Err("expected [watcher_uri]".to_string()) } else { Ok(()) },
-            move |ctx: &mut Ctx, _: &()| me.handle_subscribe(ctx),
+            move |ctx: &mut Ctx, (): &()| me.handle_subscribe(ctx),
         );
         let me = self.clone();
         reg.rpc.add("rls.reload", "Reload the resource lists", move |_| me.reload().map(|n| json!(n)));

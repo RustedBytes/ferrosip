@@ -168,7 +168,7 @@ fn a_takeover_needs_a_newer_epoch() {
     }
 }
 
-/// Two FileJournal handles on one directory (two processes, in effect:
+/// Two `FileJournal` handles on one directory (two processes, in effect:
 /// the lock is per open file).
 #[test]
 fn file_journal_fences_the_old_owner_across_handles() {

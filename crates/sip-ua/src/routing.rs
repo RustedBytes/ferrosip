@@ -26,11 +26,11 @@ pub struct Target {
 impl Target {
     /// Fill the routing fields of `o`.
     pub fn apply_to(&self, o: &mut OriginateRequest) {
-        o.request_uri = self.request_uri.clone();
+        o.request_uri.clone_from(&self.request_uri);
         o.next_hop = self.next_hop;
-        o.route_set = self.route_set.clone();
+        o.route_set.clone_from(&self.route_set);
         if self.credentials.is_some() {
-            o.credentials = self.credentials.clone();
+            o.credentials.clone_from(&self.credentials);
         }
     }
 }
@@ -100,7 +100,7 @@ impl TrunkRouter for PrefixTrunks {
     }
 }
 
-/// ferrosip's registrar store (`mod-location`): contacts of an AoR, by
+/// ferrosip's registrar store (`mod-location`): contacts of an `AoR`, by
 /// q (highest first), then most recently refreshed.
 #[cfg(feature = "location")]
 pub struct UsrlocContacts(pub std::sync::Arc<mod_location::store::Usrloc>);
@@ -120,7 +120,7 @@ impl ContactLookup for UsrlocContacts {
             .into_iter()
             .filter_map(|c| {
                 let uri = String::from_utf8(c.uri).ok().filter(|u| is_safe_value(u))?;
-                let route_set = c.path.and_then(|p| String::from_utf8(p).ok()).map(|p| crate::msg::split_values(&p)).unwrap_or_default();
+                let route_set = c.path.and_then(|p| String::from_utf8(p).ok()).map_or_default(|p| crate::msg::split_values(&p));
                 Some(Target { request_uri: uri, next_hop: Some(c.received), route_set, credentials: None })
             })
             .collect()

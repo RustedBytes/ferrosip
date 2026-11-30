@@ -174,11 +174,11 @@ impl Module for SecFilter {
             m,
             "secf_check_ua",
             |a: &[Arg]| want_args(a, 0),
-            move |ctx: &mut Ctx, _: &()| {
+            move |ctx: &mut Ctx, (): &()| {
                 if ctx.msg.parse_headers(HdrFlags::EOH).is_err() {
                     return -1;
                 }
-                let ua = ctx.msg.get(HdrKind::UserAgent).map(|h| String::from_utf8_lossy(h.body).to_ascii_lowercase()).unwrap_or_default();
+                let ua = ctx.msg.get(HdrKind::UserAgent).map_or_default(|h| String::from_utf8_lossy(h.body).to_ascii_lowercase());
                 if ua.is_empty() {
                     return 1;
                 }
@@ -187,14 +187,14 @@ impl Module for SecFilter {
         );
         for (name, kind) in [("secf_check_from_hdr", HdrKind::From), ("secf_check_to_hdr", HdrKind::To), ("secf_check_contact_hdr", HdrKind::Contact)] {
             let me = self.clone();
-            reg.export(m, name, |a: &[Arg]| want_args(a, 0), move |ctx: &mut Ctx, _: &()| me.check_hdr(ctx, kind));
+            reg.export(m, name, |a: &[Arg]| want_args(a, 0), move |ctx: &mut Ctx, (): &()| me.check_hdr(ctx, kind));
         }
         let me = self.clone();
         reg.export(
             m,
             "secf_check_ip",
             |a: &[Arg]| want_args(a, 0),
-            move |ctx: &mut Ctx, _: &()| {
+            move |ctx: &mut Ctx, (): &()| {
                 let ip = ctx.src.addr.ip().to_string();
                 // Entries match whole addresses or prefixes ("10.0.").
                 me.count(me.lists().verdict(T_IP, |d| ip == d || (d.ends_with('.') || d.ends_with(':')) && ip.starts_with(d)))
@@ -233,7 +233,7 @@ impl Module for SecFilter {
             m,
             "secf_check_sqli_all",
             |a: &[Arg]| want_args(a, 0),
-            move |ctx: &mut Ctx, _: &()| {
+            move |ctx: &mut Ctx, (): &()| {
                 if ctx.msg.parse_headers(HdrFlags::EOH).is_err() {
                     return -1;
                 }
@@ -384,7 +384,7 @@ fn entries(table: &str, rows: Result<sip_db::Rows, sip_db::DbError>) -> Vec<(Str
 }
 
 fn ruri_user(ctx: &Ctx<'_, '_>) -> String {
-    parse_uri(ctx.ruri()).and_then(|u| u.user).map(|u| String::from_utf8_lossy(u).into_owned()).unwrap_or_default()
+    parse_uri(ctx.ruri()).and_then(|u| u.user).map_or_default(|u| String::from_utf8_lossy(u).into_owned())
 }
 
 impl Module for UserBlocklist {
@@ -448,8 +448,9 @@ impl Module for UserBlocklist {
                 move |ctx: &mut Ctx, a: &Vec<DynStr>| {
                     let [user, dom, rest @ ..] = a.as_slice() else { return -1 };
                     let (user, dom) = (user.eval(ctx).into_owned(), dom.eval(ctx).into_owned());
+                    #[allow(clippy::map_unwrap_or, reason = "both closures borrow ctx mutably")]
                     let num = rest.first().map(|n| n.eval(ctx).into_owned()).unwrap_or_else(|| ruri_user(ctx));
-                    let table = rest.get(1).map(|t| t.eval(ctx).into_owned()).unwrap_or_else(|| lock(&me.table).clone());
+                    let table = rest.get(1).map_or_else(|| lock(&me.table).clone(), |t| t.eval(ctx).into_owned());
                     let r = longest(&me.user_entries(&table, &user, &dom), &num);
                     if allow { rc(r == Some(true)) } else { rc(r != Some(false)) }
                 },

@@ -97,8 +97,7 @@ impl Module for Prometheus {
             .groups
             .as_deref()
             .filter(|g| g.trim() != "all")
-            .map(|g| g.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect())
-            .unwrap_or_default();
+            .map_or_default(|g| g.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect());
         // Counters that only appear when something goes wrong: create them
         // now (at 0) so they are exported from the first scrape.
         for (g, n) in

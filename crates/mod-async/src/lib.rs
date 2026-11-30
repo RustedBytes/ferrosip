@@ -142,8 +142,8 @@ impl Timer {
                         }
                     }
                     g = match g.0.peek().map(|t| t.0.saturating_duration_since(now)) {
-                        Some(d) => me.cv.wait_timeout(g, d).unwrap_or_else(|e| e.into_inner()).0,
-                        None => me.cv.wait(g).unwrap_or_else(|e| e.into_inner()),
+                        Some(d) => me.cv.wait_timeout(g, d).unwrap_or_else(std::sync::PoisonError::into_inner).0,
+                        None => me.cv.wait(g).unwrap_or_else(std::sync::PoisonError::into_inner),
                     };
                 }
             })
@@ -163,7 +163,7 @@ impl Timer {
 
 /// The longest a timer waits (ten years): longer script delays are clamped
 /// to it, so the deadline always fits in an `Instant`.
-const MAX_DELAY: Duration = Duration::from_secs(315_360_000);
+const MAX_DELAY: Duration = Duration::from_hours(87600);
 
 /// When a timer started at `now` with delay `d` fires.
 fn deadline(now: Instant, d: Duration) -> Instant {
@@ -240,7 +240,7 @@ impl Module for Async {
 
     fn functions(&self) -> Option<Vec<FnSig>> {
         use sip_core::schema::Unit;
-        use sip_core::sig::{ArgTy::*, Ret, arg, ctx, hidden, sig};
+        use sip_core::sig::{ArgTy::Duration, Ret, arg, ctx, hidden, sig};
         const SLEEP: &[Param] = &[arg("duration", Duration(Unit::Ms))];
         Some(vec![
             sig("async_ms_sleep", "sleep", SLEEP, Ret::Void, "Pause this request (the transaction waits, the worker doesn't), then go on")

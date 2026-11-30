@@ -56,7 +56,7 @@ impl Rtpflux {
                 let (b, _) = B::decode(rest).ok_or("ng: undecodable reply")?;
                 return match b.get("result").and_then(B::str) {
                     Some(b"ok" | b"pong") => Ok(b),
-                    _ => Err(format!("ng: {}", b.get("error-reason").and_then(B::str).map(String::from_utf8_lossy).unwrap_or_default())),
+                    _ => Err(format!("ng: {}", b.get("error-reason").and_then(B::str).map_or_default(String::from_utf8_lossy))),
                 };
             }
         }

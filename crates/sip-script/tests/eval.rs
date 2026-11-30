@@ -58,7 +58,7 @@ fn run(src: &str) -> Vec<String> {
 
 /// The value of each expression, logged through `$var(r)`.
 fn values(exprs: &[&str]) -> Vec<String> {
-    let body: String = exprs.iter().map(|e| format!("$var(r) = {e}; note(\"$var(r)\");\n")).collect();
+    let body: String = exprs.iter().map(|e| format!("$var(r) = {e}; note(\"$var(r)\");\n")).collect::<Vec<_>>().concat();
     run(&format!("request_route {{\n{body}}}"))
 }
 

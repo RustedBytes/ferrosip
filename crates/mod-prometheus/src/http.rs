@@ -2,6 +2,7 @@
 //! connections (one thread each; the next gets 503), request heads capped
 //! at 8 KiB, keep-alive with an idle timeout, optional Bearer token.
 
+use std::fmt::Write as _;
 use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::Arc;
@@ -112,7 +113,7 @@ impl Server {
             return text(200, "ok\n");
         }
         if let Some(t) = &self.token {
-            let given = req.header("authorization").and_then(|a| a.strip_prefix("Bearer ")).map(str::trim).unwrap_or("");
+            let given = req.header("authorization").and_then(|a| a.strip_prefix("Bearer ")).map_or("", str::trim);
             if !same(given.as_bytes(), t.as_bytes()) {
                 let mut r = text(401, "a bearer token is required\n");
                 r.extra.push(("WWW-Authenticate", "Bearer realm=\"ferrosip metrics\"".into()));
@@ -221,7 +222,7 @@ fn write_response(s: &mut TcpStream, r: &Response, keep: bool, head_only: bool) 
         if keep { "keep-alive" } else { "close" }
     );
     for (n, v) in &r.extra {
-        h.push_str(&format!("{n}: {v}\r\n"));
+        let _ = write!(h, "{n}: {v}\r\n");
     }
     h.push_str("\r\n");
     s.write_all(h.as_bytes())?;

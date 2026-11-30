@@ -19,7 +19,7 @@
 //!   `prefix_route.reload`, `prefix_route.dump`.
 //! * `speeddial` — `sd_lookup(table[, owner])`: R-URI user is a speed-dial
 //!   short code of the caller (`speed_dial`: username, domain,
-//!   sd_username, sd_domain, new_uri) → new R-URI.
+//!   `sd_username`, `sd_domain`, `new_uri`) → new R-URI.
 
 use crate::ruri_user;
 use sip_core::module::{DynStr, rc};
@@ -152,7 +152,7 @@ struct CopyFlags {
     to_str: bool,
 }
 
-/// `avp_check`'s `op/value[/flags]` (Kamailio avpops parse_check_value):
+/// `avp_check`'s `op/value[/flags]` (Kamailio avpops `parse_check_value)`:
 /// the flags are the part after the last `/` when it is made of `g` (every
 /// value, not just the newest) and `i` (case-insensitive `eq`/`ne`/`fm`),
 /// so a regex value may itself contain `/`.
@@ -166,11 +166,11 @@ fn parse_check(spec: &str) -> Option<(&str, &str, bool, bool)> {
     Some((op, value, has('g'), has('i')))
 }
 
-/// One avp_check comparison (Kamailio avpops_impl.c ops_check_avp): numbers
+/// One `avp_check` comparison (Kamailio `avpops_impl.c` `ops_check_avp)`: numbers
 /// compare as numbers (`band`/`bor`/`bxor`: the bitwise result is non-zero);
 /// strings with `eq`/`ne` case-sensitively unless `ci`, with `lt`…`ge`
 /// always case-insensitively (strncasecmp), `re` always case-insensitively
-/// (REG_ICASE), and `fm` as a glob, case-insensitive with `ci`.
+/// (`REG_ICASE`), and `fm` as a glob, case-insensitive with `ci`.
 fn check(v: &Val, op: &str, rhs: &str, ci: bool) -> bool {
     let a = v.as_str();
     let num = |s: &str| s.trim().parse::<i64>().ok();
@@ -460,7 +460,7 @@ impl Module for AvpOps {
             m,
             "avp_print",
             |a: &[Arg]| sip_core::want_args(a, 0),
-            |ctx: &mut Ctx, _: &()| {
+            |ctx: &mut Ctx, (): &()| {
                 if let Some(t) = ctx.ext::<TxnVars>() {
                     for (k, v) in &t.avps {
                         sip_core::log::log(sip_core::log::L_INFO, &format!("avp {k} = {v:?}"));
@@ -523,7 +523,10 @@ impl Module for SqlOps {
     }
 
     fn functions(&self) -> Option<Vec<FnSig>> {
-        use sip_core::sig::{ArgTy::*, Ret, arg, ctx, opt, sig};
+        use sip_core::sig::{
+            ArgTy::{Str, Var},
+            Ret, arg, ctx, opt, sig,
+        };
         const QUERY: &[Param] = &[arg("connection", Str).lit(), arg("query", Str), opt("result", Str).lit()];
         const ASYNC: &[Param] = &[arg("connection", Str).lit(), arg("query", Str)];
         const XQUERY: &[Param] = &[arg("connection", Str).lit(), arg("query", Str), arg("xavp", Str).lit()];
@@ -725,7 +728,7 @@ impl MTree {
         let Some((_, map)) = trees.get(tree) else { return vec![] };
         let mut hits: Vec<(usize, Vec<String>)> = (1..=s.len()).filter_map(|l| s.get(..l)).filter_map(|p| map.get(p).map(|v| (p.len(), v.clone()))).collect();
         hits.sort_by_key(|h| std::cmp::Reverse(h.0));
-        if all { hits.into_iter().flat_map(|h| h.1).collect() } else { hits.into_iter().next().map(|h| h.1).unwrap_or_default() }
+        if all { hits.into_iter().flat_map(|h| h.1).collect() } else { hits.into_iter().next().map_or_default(|h| h.1) }
     }
 }
 
@@ -764,7 +767,10 @@ impl Module for MTree {
     }
 
     fn functions(&self) -> Option<Vec<FnSig>> {
-        use sip_core::sig::{ArgTy::*, Ret, arg, ctx, opt_or, sig};
+        use sip_core::sig::{
+            ArgTy::{Int, Str},
+            Ret, arg, ctx, opt_or, sig,
+        };
         const MATCH: &[Param] = &[arg("tree", Str), arg("value", Str), opt_or("mode", Int, "0").lit()];
         Some(vec![
             sig("mt_match", "lookup", MATCH, Ret::Bool, "Look `value` up in the tree (mode 0: longest prefix, 1: all prefixes); values into `pv_value`")
@@ -882,7 +888,7 @@ impl Module for PrefixRoute {
     }
 
     fn functions(&self) -> Option<Vec<FnSig>> {
-        use sip_core::sig::{ArgTy::*, Ret, opt, sig};
+        use sip_core::sig::{ArgTy::Str, Ret, opt, sig};
         const USER: &[Param] = &[opt("user", Str)];
         Some(vec![sig("prefix_route", "run", USER, Ret::Bool, "Run the route of the longest prefix of `user` (default: the R-URI user) in the prefix table")])
     }
@@ -912,12 +918,11 @@ impl Module for PrefixRoute {
                 };
                 let Some(route) = route else { return -1 };
                 let Some(runner) = me.hub.get().and_then(|h| h.runner()) else { return -1 };
-                match runner.route_index(&route) {
-                    Some(i) => runner.run_route(i, ctx),
-                    None => {
-                        sip_core::log::log(sip_core::log::L_ERR, &format!("prefix_route: no route[{route}] in the script"));
-                        -1
-                    }
+                if let Some(i) = runner.route_index(&route) {
+                    runner.run_route(i, ctx)
+                } else {
+                    sip_core::log::log(sip_core::log::L_ERR, &format!("prefix_route: no route[{route}] in the script"));
+                    -1
                 }
             },
         );
@@ -960,7 +965,10 @@ impl Module for SpeedDial {
     }
 
     fn functions(&self) -> Option<Vec<FnSig>> {
-        use sip_core::sig::{ArgTy::*, Ret, ctx, opt, opt_or, sig};
+        use sip_core::sig::{
+            ArgTy::{Str, Uri},
+            Ret, ctx, opt, opt_or, sig,
+        };
         const LOOKUP: &[Param] = &[opt_or("table", Str, "speed_dial"), opt("owner", Uri)];
         Some(vec![
             sig("sd_lookup", "lookup", LOOKUP, Ret::Bool, "The R-URI user is a speed-dial code of `owner` (default: the caller): rewrite the R-URI")
@@ -982,15 +990,11 @@ impl Module for SpeedDial {
             move |ctx: &mut Ctx, (t, owner): &(DynStr, Option<DynStr>)| {
                 let Ok(db) = db(&me.db_url, "speeddial") else { return -1 };
                 let table = t.eval(ctx).into_owned();
-                let owner = match owner {
-                    Some(o) => o.eval(ctx).into_owned(),
-                    None => {
-                        let _ = ctx.msg.parse_headers(sip_parser::HdrFlags::EOH);
-                        ctx.msg
-                            .get(sip_parser::HdrKind::From)
-                            .map(|h| String::from_utf8_lossy(sip_parser::uri::name_addr(h.body).0).into_owned())
-                            .unwrap_or_default()
-                    }
+                let owner = if let Some(o) = owner {
+                    o.eval(ctx).into_owned()
+                } else {
+                    let _ = ctx.msg.parse_headers(sip_parser::HdrFlags::EOH);
+                    ctx.msg.get(sip_parser::HdrKind::From).map_or_default(|h| String::from_utf8_lossy(sip_parser::uri::name_addr(h.body).0).into_owned())
                 };
                 let Some((ou, od)) = uri_parts(&owner) else { return -1 };
                 let sd = ruri_user(ctx);
@@ -1019,7 +1023,7 @@ mod tests {
 
     fn tree(entries: &[(&str, &[&str])]) -> MTree {
         let t = MTree::default();
-        let map = entries.iter().map(|(p, v)| (p.to_string(), v.iter().map(|x| x.to_string()).collect())).collect();
+        let map = entries.iter().map(|(p, v)| (p.to_string(), v.iter().map(std::string::ToString::to_string).collect())).collect();
         write(&t.trees).insert("gw".into(), ("mtree".into(), map));
         t
     }
@@ -1197,8 +1201,7 @@ mod tests {
             ctx.ext_mut::<TxnVars>().avps.insert(k.to_string(), v.to_vec());
         }
         let rc = (e.func)(&mut ctx, &*fixed);
-        let avps =
-            ctx.ext::<TxnVars>().map(|t| t.avps.iter().filter(|(_, v)| !v.is_empty()).map(|(k, v)| (k.clone(), v.clone())).collect()).unwrap_or_default();
+        let avps = ctx.ext::<TxnVars>().map_or_default(|t| t.avps.iter().filter(|(_, v)| !v.is_empty()).map(|(k, v)| (k.clone(), v.clone())).collect());
         Ok((rc, avps, ctx.new_ruri.map(|u| String::from_utf8_lossy(&u).into_owned())))
     }
 
@@ -1288,7 +1291,7 @@ mod db_tests {
 
     const PREFS: &str = "CREATE TABLE usr_preferences (uuid TEXT, username TEXT, domain TEXT, attribute TEXT, type INTEGER, value TEXT)";
 
-    /// An avpops registry on a fresh database with the usr_preferences table.
+    /// An avpops registry on a fresh database with the `usr_preferences` table.
     fn avpops(use_domain: bool) -> (TempFile, Registry) {
         let f = TempFile::new("avp");
         f.sql(PREFS);
@@ -1305,7 +1308,7 @@ mod db_tests {
     }
 
     fn avps(ctx: &Ctx<'_, '_>) -> BTreeMap<String, Vec<Val>> {
-        ctx.ext::<TxnVars>().map(|t| t.avps.iter().map(|(k, v)| (k.clone(), v.clone())).collect()).unwrap_or_default()
+        ctx.ext::<TxnVars>().map_or_default(|t| t.avps.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
     }
 
     /// The table's rows as text, sorted.

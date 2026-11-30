@@ -131,7 +131,7 @@ fn read_nested(r: &mut impl BufRead, depth: usize) -> std::io::Result<Reply> {
     })
 }
 
-/// Timeouts shared by every server (Kamailio's ndb_redis parameters).
+/// Timeouts shared by every server (Kamailio's `ndb_redis` parameters).
 struct Limits {
     connect_ms: AtomicU64,
     cmd_ms: AtomicU64,
@@ -227,7 +227,7 @@ impl Server {
                 Some(c) => c,
                 slot @ None => slot.insert(self.connect()?),
             };
-            let res = c.get_mut().write_all(&encode(&args)).and_then(|_| read_reply(c));
+            let res = c.get_mut().write_all(&encode(&args)).and_then(|()| read_reply(c));
             match res {
                 Ok(r) => return Ok(r),
                 // A dropped connection: reconnect and try once more. A
@@ -263,9 +263,9 @@ fn tokens(fmt: &str, args: &[String]) -> Vec<Vec<u8>> {
                 let mut out = String::new();
                 let mut chars = t.chars().peekable();
                 while let Some(c) = chars.next() {
-                    if c == '%' && matches!(chars.peek(), Some('s') | Some('d') | Some('b')) {
+                    if c == '%' && matches!(chars.peek(), Some('s' | 'd' | 'b')) {
                         chars.next();
-                        out.push_str(it.next().map(String::as_str).unwrap_or(""));
+                        out.push_str(it.next().map_or("", String::as_str));
                     } else {
                         out.push(c);
                     }
@@ -307,7 +307,7 @@ impl Module for NdbRedis {
     }
 
     fn functions(&self) -> Option<Vec<FnSig>> {
-        use sip_core::sig::{ArgTy::*, Ret, arg, ctx, sig};
+        use sip_core::sig::{ArgTy::Str, Ret, arg, ctx, sig};
         const EXEC: &[Param] = &[arg("server", Str).lit(), arg("command", Str), arg("result", Str).lit()];
         const EXEC1: &[Param] = &[arg("server", Str).lit(), arg("command", Str), arg("arg", Str), arg("result", Str).lit()];
         const EXEC2: &[Param] = &[arg("server", Str).lit(), arg("command", Str), arg("arg1", Str), arg("arg2", Str), arg("result", Str).lit()];
@@ -545,10 +545,10 @@ mod table_tests {
 
     #[test]
     fn tokens_split_on_whitespace_and_fill_placeholders_whole() {
-        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
-        let b = |v: &[&str]| v.iter().map(|x| x.as_bytes().to_vec()).collect::<Vec<_>>();
         // (command, arguments, tokens)
         type Case<'a> = (&'a str, Vec<String>, Vec<Vec<u8>>);
+        let s = |v: &[&str]| v.iter().map(std::string::ToString::to_string).collect::<Vec<_>>();
+        let b = |v: &[&str]| v.iter().map(|x| x.as_bytes().to_vec()).collect::<Vec<_>>();
         let cases: &[Case] = &[
             ("GET k", s(&[]), b(&["GET", "k"])),
             ("  GET   k  ", s(&[]), b(&["GET", "k"])),
@@ -587,9 +587,8 @@ mod server_tests {
             let mut replies = replies.into_iter();
             while let Ok(cmd) = read_reply(&mut r) {
                 let _ = tx.send(cmd);
-                match replies.next() {
-                    Some(rep) => w.write_all(rep).unwrap(),
-                    None => continue,
+                if let Some(rep) = replies.next() {
+                    w.write_all(rep).unwrap();
                 }
             }
         });

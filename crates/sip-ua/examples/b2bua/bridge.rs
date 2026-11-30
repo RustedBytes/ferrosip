@@ -24,7 +24,7 @@ impl<T: MediaAdapter + ?Sized> MediaAdapter for Box<T> {
         (**self).answer(call, from, sdp)
     }
     fn release(&mut self, call: u64) {
-        (**self).release(call)
+        (**self).release(call);
     }
 }
 
@@ -181,25 +181,22 @@ impl<M: MediaAdapter> Bridge<M> {
             }
             None => None,
         };
-        let user = sip_parser::parse_uri(ii.request_uri.as_bytes()).and_then(|u| u.user).map(|u| String::from_utf8_lossy(u).into_owned()).unwrap_or_default();
+        let user = sip_parser::parse_uri(ii.request_uri.as_bytes()).and_then(|u| u.user).map_or_default(|u| String::from_utf8_lossy(u).into_owned());
         let ruri = if user.is_empty() { format!("sip:{}", self.target) } else { format!("sip:{user}@{}", self.target) };
         let o = OriginateRequest { request_uri: ruri, from: strip_tag(&ii.from), sdp, ..Default::default() };
-        match submit(UaCommand::Originate(Box::new(o))) {
-            Ok(acc) => {
-                self.peer.insert(inb, (acc.leg, call));
-                self.peer.insert(acc.leg, (inb, call));
-                self.inbound.insert(inb);
-                self.calls.insert(inb, call);
-                self.calls.insert(acc.leg, call);
-                if ii.sdp.is_none() {
-                    self.delayed.insert(inb);
-                }
-                self.alive.insert(call, 2);
+        if let Ok(acc) = submit(UaCommand::Originate(Box::new(o))) {
+            self.peer.insert(inb, (acc.leg, call));
+            self.peer.insert(acc.leg, (inb, call));
+            self.inbound.insert(inb);
+            self.calls.insert(inb, call);
+            self.calls.insert(acc.leg, call);
+            if ii.sdp.is_none() {
+                self.delayed.insert(inb);
             }
-            Err(_) => {
-                self.media.release(call);
-                let _ = submit(UaCommand::Reject(RejectRequest { leg: inb, code: 503, reason: None, headers: vec![] }));
-            }
+            self.alive.insert(call, 2);
+        } else {
+            self.media.release(call);
+            let _ = submit(UaCommand::Reject(RejectRequest { leg: inb, code: 503, reason: None, headers: vec![] }));
         }
     }
 

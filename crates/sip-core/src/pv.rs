@@ -11,6 +11,7 @@ use std::any::Any;
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt;
+use std::fmt::Write as _;
 use std::sync::Arc;
 
 /// A script value.
@@ -189,7 +190,8 @@ impl ReSubst {
         while let Some(c) = it.next() {
             match c {
                 '\\' if it.peek().is_some_and(char::is_ascii_digit) => {
-                    repl_out.push_str(&format!("${{{}}}", it.next().unwrap_or('0')));
+                    #[allow(clippy::let_underscore_must_use, reason = "writing into memory can't fail")]
+                    let _ = write!(repl_out, "${{{}}}", it.next().unwrap_or('0'));
                 }
                 '$' => repl_out.push_str("$$"),
                 c => repl_out.push(c),
@@ -533,7 +535,7 @@ pub fn apply_tr(t: &Tr, v: Val) -> Val {
         _ => {}
     }
     let s = v.as_str().into_owned();
-    let a = |i: usize| t.args.get(i).map(String::as_str).unwrap_or("");
+    let a = |i: usize| t.args.get(i).map_or("", String::as_str);
     let ai = |i: usize| a(i).trim().parse::<i64>().unwrap_or(0);
     let uri = || crate::pv::uri_parts(&s);
     match t.op.as_str() {
@@ -548,7 +550,7 @@ pub fn apply_tr(t: &Tr, v: Val) -> Val {
         // One matching pair of `"` or `'` (Kamailio pv_trans.c TR_S_UNQUOTE).
         "s.unquote" => Val::Str(match s.as_bytes() {
             [q @ (b'"' | b'\''), .., last] if last == q => s.get(1..s.len().saturating_sub(1)).unwrap_or_default().to_string(),
-            _ => s.to_string(),
+            _ => s.clone(),
         }),
         "s.substr" => {
             let (off, len) = (ai(0), ai(1));
@@ -670,7 +672,7 @@ mod tests {
 
     #[test]
     fn transformations() {
-        let tr = |op: &str, args: &[&str], v: &str| apply_tr(&Tr::new(op, args.iter().map(|s| s.to_string()).collect()), Val::Str(v.into()));
+        let tr = |op: &str, args: &[&str], v: &str| apply_tr(&Tr::new(op, args.iter().map(std::string::ToString::to_string).collect()), Val::Str(v.into()));
         assert_eq!(tr("s.substr", &["1", "3"], "abcdef"), Val::Str("bcd".into()));
         let ru = parse_pv("$(ru{re.subst,/;transport=([a-z]+)/;t=\\1/g})", &PvTable::from([("ru".into(), PvSpec::ro(|_, _| Val::Null))])).unwrap();
         assert_eq!(apply_tr(&ru.trs[0], Val::Str("sip:a@b;transport=tcp;x;transport=udp".into())), Val::Str("sip:a@b;t=tcp;x;t=udp".into()));
@@ -873,8 +875,8 @@ mod tr_tests {
 
     #[test]
     fn variable_syntax() {
-        let t = table();
         type Case = (&'static str, Option<(&'static str, Option<PvIdx>)>);
+        let t = table();
         let cases: &[Case] = &[
             ("$p(a)", Some(("a", None))),
             ("$p( a b )", Some(("a b", None))),

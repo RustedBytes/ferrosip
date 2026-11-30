@@ -40,7 +40,10 @@ impl Module for Xlog {
     }
 
     fn functions(&self) -> Option<Vec<FnSig>> {
-        use sip_core::sig::{ArgTy::*, Ret, arg, ctx, sig};
+        use sip_core::sig::{
+            ArgTy::{Enum, Str},
+            Ret, arg, ctx, sig,
+        };
         const LEVEL_TEXT: &[Param] = &[arg("level", Enum(&["error", "warn", "notice", "info", "debug", "alert", "critical", "bug"])).lit(), arg("text", Str)];
         const TEXT: &[Param] = &[arg("text", Str)];
         let at = |name, fsr, doc| sig(name, fsr, TEXT, Ret::Void, doc).ns("log").allowed(ctx::ANY);
@@ -66,7 +69,7 @@ impl Module for Xlog {
                     let l = match level {
                         Arg::Str(s) => Level::Fixed(log::parse(s).ok_or_else(|| format!("unknown log level {s:?}"))?),
                         Arg::Int(i) => Level::Fixed(i32::try_from(*i).map_err(|_| format!("log level {i} out of range"))?),
-                        x => Level::Dyn(x.dyn_str()?),
+                        x @ Arg::Fmt(_) => Level::Dyn(x.dyn_str()?),
                     };
                     Ok((l, fmt.dyn_str()?))
                 }
@@ -154,7 +157,10 @@ impl Module for CfgUtils {
     }
 
     fn functions(&self) -> Option<Vec<FnSig>> {
-        use sip_core::sig::{ArgTy::*, Ret, arg, ctx, sig};
+        use sip_core::sig::{
+            ArgTy::{Duration, Int, Str},
+            Ret, arg, ctx, sig,
+        };
         const PERCENT: &[Param] = &[arg("percent", Int).lit().eg("50")];
         const SECS: &[Param] = &[arg("time", Duration(Unit::Sec))];
         const MICROS: &[Param] = &[arg("microseconds", Int)];
@@ -193,7 +199,7 @@ impl Module for CfgUtils {
     fn register(self: Arc<Self>, reg: &mut Registry) -> Result<(), String> {
         let m = "cfgutils";
         let me = self.clone();
-        reg.export(m, "rand_event", |a: &[Arg]| want_args(a, 0), move |_: &mut Ctx, _: &()| rc(rand_u32() % 100 < me.prob.load(Ordering::Relaxed)));
+        reg.export(m, "rand_event", |a: &[Arg]| want_args(a, 0), move |_: &mut Ctx, (): &()| rc(rand_u32() % 100 < me.prob.load(Ordering::Relaxed)));
         let me = self.clone();
         reg.export(
             m,
@@ -212,7 +218,7 @@ impl Module for CfgUtils {
             m,
             "rand_reset_prob",
             |a: &[Arg]| want_args(a, 0),
-            move |_: &mut Ctx, _: &()| {
+            move |_: &mut Ctx, (): &()| {
                 me.prob.store(me.initial.load(Ordering::Relaxed), Ordering::Relaxed);
                 1
             },
@@ -222,7 +228,7 @@ impl Module for CfgUtils {
             m,
             "rand_get_prob",
             |a: &[Arg]| want_args(a, 0),
-            move |_: &mut Ctx, _: &()| i32::try_from(me.prob.load(Ordering::Relaxed)).unwrap_or(i32::MAX),
+            move |_: &mut Ctx, (): &()| i32::try_from(me.prob.load(Ordering::Relaxed)).unwrap_or(i32::MAX),
         );
         for (name, scale) in [("sleep", 1_000_000u64), ("usleep", 1)] {
             reg.export(
@@ -252,7 +258,7 @@ impl Module for CfgUtils {
                 let k = k.eval(ctx).into_owned();
                 let mut l = lock(&me.locks);
                 while l.contains(&k) {
-                    l = me.unlocked.wait(l).unwrap_or_else(|e| e.into_inner());
+                    l = me.unlocked.wait(l).unwrap_or_else(std::sync::PoisonError::into_inner);
                 }
                 l.insert(k);
                 1
@@ -329,7 +335,10 @@ impl Module for Corex {
     }
 
     fn functions(&self) -> Option<Vec<FnSig>> {
-        use sip_core::sig::{ArgTy::*, Ret, arg, ctx, opt, sig};
+        use sip_core::sig::{
+            ArgTy::{Int, Str, Uri, Var},
+            Ret, arg, ctx, opt, sig,
+        };
         const DATA: &[Param] = &[arg("to", Uri), arg("data", Str)];
         const TO: &[Param] = &[opt("to", Uri)];
         const XFLAG: &[Param] = &[arg("flag", Int).lit()];
@@ -390,12 +399,12 @@ impl Module for Corex {
             1
         });
         reg.export(m, "isxflagset", flag_bit, |ctx: &mut Ctx, b: &u64| rc(ctx.ext::<XFlags>().is_some_and(|x| x.0 & b != 0)));
-        reg.export(m, "is_faked_msg", |a: &[Arg]| want_args(a, 0), |ctx: &mut Ctx, _: &()| rc(ctx.ext::<FakedMsg>().is_some()));
+        reg.export(m, "is_faked_msg", |a: &[Arg]| want_args(a, 0), |ctx: &mut Ctx, (): &()| rc(ctx.ext::<FakedMsg>().is_some()));
         reg.export(
             m,
             "has_ruri_user",
             |a: &[Arg]| want_args(a, 0),
-            |ctx: &mut Ctx, _: &()| rc(sip_parser::parse_uri(ctx.ruri()).and_then(|u| u.user).is_some_and(|u| !u.is_empty())),
+            |ctx: &mut Ctx, (): &()| rc(sip_parser::parse_uri(ctx.ruri()).and_then(|u| u.user).is_some_and(|u| !u.is_empty())),
         );
         reg.export(
             m,
@@ -445,7 +454,10 @@ impl Module for Kex {
     }
 
     fn functions(&self) -> Option<Vec<FnSig>> {
-        use sip_core::sig::{ArgTy::*, Ret, arg, ctx, opt, sig};
+        use sip_core::sig::{
+            ArgTy::{Int, Str, Uri, Var},
+            Ret, arg, ctx, opt, sig,
+        };
         const SFLAG: &[Param] = &[arg("flag", Int).lit()];
         const URI: &[Param] = &[arg("uri", Uri)];
         const PRINTF: &[Param] = &[arg("into", Var), arg("text", Str)];
@@ -498,12 +510,12 @@ impl Module for Kex {
             m,
             "resetdsturi",
             |a: &[Arg]| want_args(a, 0),
-            |ctx: &mut Ctx, _: &()| {
+            |ctx: &mut Ctx, (): &()| {
                 ctx.dst = None;
                 1
             },
         );
-        reg.export(m, "isdsturiset", |a: &[Arg]| want_args(a, 0), |ctx: &mut Ctx, _: &()| rc(ctx.dst.is_some()));
+        reg.export(m, "isdsturiset", |a: &[Arg]| want_args(a, 0), |ctx: &mut Ctx, (): &()| rc(ctx.dst.is_some()));
         reg.export(
             m,
             "pv_printf",
@@ -547,7 +559,7 @@ impl Module for Kex {
             m,
             "resetdebug",
             |a: &[Arg]| want_args(a, 0),
-            |_: &mut Ctx, _: &()| {
+            |_: &mut Ctx, (): &()| {
                 log::set_level(log::L_INFO);
                 1
             },
@@ -584,7 +596,10 @@ impl Module for Statistics {
     }
 
     fn functions(&self) -> Option<Vec<FnSig>> {
-        use sip_core::sig::{ArgTy::*, Ret, arg, ctx, sig};
+        use sip_core::sig::{
+            ArgTy::{Int, Str},
+            Ret, arg, ctx, sig,
+        };
         const UPDATE: &[Param] = &[arg("name", Str).eg("\"calls:active\""), arg("by", Int)];
         const NAME: &[Param] = &[arg("name", Str).eg("\"calls:active\"")];
         Some(vec![
@@ -661,7 +676,10 @@ impl Module for Counters {
     }
 
     fn functions(&self) -> Option<Vec<FnSig>> {
-        use sip_core::sig::{ArgTy::*, Ret, arg, ctx, sig};
+        use sip_core::sig::{
+            ArgTy::{Int, Str},
+            Ret, arg, ctx, sig,
+        };
         const NAME: &[Param] = &[arg("name", Str).eg("\"calls.failed\"")];
         const ADD: &[Param] = &[arg("name", Str).eg("\"calls.failed\""), arg("by", Int)];
         Some(vec![
@@ -731,7 +749,10 @@ impl Module for PvMod {
     }
 
     fn functions(&self) -> Option<Vec<FnSig>> {
-        use sip_core::sig::{ArgTy::*, Ret, arg, ctx, sig};
+        use sip_core::sig::{
+            ArgTy::{Enum, Str, Var},
+            Ret, arg, ctx, sig,
+        };
         const VAR: &[Param] = &[arg("var", Var)];
         const TYPE: &[Param] = &[arg("var", Var), arg("type", Enum(&["int", "str", "null"])).lit()];
         const EXPLODE: &[Param] = &[arg("params", Str).eg("\"a=1;b=2\""), arg("xavp", Str)];
@@ -840,7 +861,7 @@ impl Module for IpOps {
     }
 
     fn functions(&self) -> Option<Vec<FnSig>> {
-        use sip_core::sig::{ArgTy::*, Ret, arg, ctx, sig};
+        use sip_core::sig::{ArgTy::Str, Ret, arg, ctx, sig};
         const IP: &[Param] = &[arg("ip", Str).eg("\"10.0.0.1\"")];
         const TWO: &[Param] = &[arg("a", Str).eg("\"10.0.0.1\""), arg("b", Str).eg("\"10.0.0.1\"")];
         const SUBNET: &[Param] = &[arg("ip", Str).eg("\"10.0.0.1\""), arg("subnets", Str).eg("\"10.0.0.0/8,192.168.0.0/16\"")];
@@ -1002,7 +1023,7 @@ impl Module for Blst {
     }
 
     fn functions(&self) -> Option<Vec<FnSig>> {
-        use sip_core::sig::{ArgTy::*, Ret, arg, ctx, opt, sig};
+        use sip_core::sig::{ArgTy::Duration, Ret, arg, ctx, opt, sig};
         const SECS: &[Param] = &[opt("time", Duration(Unit::Sec))];
         const RANGE: &[Param] = &[arg("min", Duration(Unit::Sec)), arg("max", Duration(Unit::Sec))];
         Some(vec![
@@ -1063,7 +1084,7 @@ impl Module for Blst {
             "blst",
             "blst_del",
             |a: &[Arg]| want_args(a, 0),
-            |ctx: &mut Ctx, _: &()| match blst_target(ctx) {
+            |ctx: &mut Ctx, (): &()| match blst_target(ctx) {
                 Some(d) => rc(sip_core::blst::blocklist().del(&d)),
                 None => -1,
             },
@@ -1072,7 +1093,7 @@ impl Module for Blst {
             "blst",
             "blst_is_blocklisted",
             |a: &[Arg]| want_args(a, 0),
-            |ctx: &mut Ctx, _: &()| match blst_target(ctx) {
+            |ctx: &mut Ctx, (): &()| match blst_target(ctx) {
                 Some(d) => rc(sip_core::blst::blocklist().is_blocked(&d)),
                 None => -1,
             },

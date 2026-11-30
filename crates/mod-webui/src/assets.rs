@@ -17,7 +17,7 @@ fn all() -> &'static [Asset] {
     A.get_or_init(|| {
         let mk = |path, ctype, bytes: &'static [u8], gzipped| {
             let d = ring::digest::digest(&ring::digest::SHA256, bytes);
-            let etag = format!("\"{}\"", d.as_ref().iter().take(12).map(|b| format!("{b:02x}")).collect::<String>());
+            let etag = format!("\"{}\"", sip_core::hex::lower(d.as_ref().get(..12).unwrap_or_default()));
             Asset { path, ctype, bytes, gzipped, etag }
         };
         vec![

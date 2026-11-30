@@ -1,7 +1,7 @@
 //! Database layer (Kamailio `lib/srdb1` + `db_text` + `db_sqlite`).
 //!
 //! Modules talk to one `DbConn` trait; the driver is chosen by `db_url`:
-//! * `text:///var/lib/ferrosip/db` — Kamailio db_text files: one file per
+//! * `text:///var/lib/ferrosip/db` — Kamailio `db_text` files: one file per
 //!   table, a typed header line (`id(int,auto) username(string) …`), rows of
 //!   `:`-separated values (`\:` and `\\` escaped, empty = NULL for nullable
 //!   columns). Files are re-read when they change on disk and rewritten
@@ -129,11 +129,11 @@ pub struct Rows {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DbError {
     /// The database can't be reached: connecting failed, the connection
-    /// broke (after one retry on a fresh one), or a db_text file can't be
+    /// broke (after one retry on a fresh one), or a `db_text` file can't be
     /// read or written. Retrying later may work.
     Conn(String),
     /// The statement was refused: unknown table or column, bad identifier,
-    /// an SQL error or a constraint, a malformed db_text table.
+    /// an SQL error or a constraint, a malformed `db_text` table.
     Stmt(String),
     /// The `db_url` can't be used: bad URL or options, unknown scheme, a
     /// driver left out of this build.
@@ -263,7 +263,7 @@ pub fn connect(url: &str) -> Result<Arc<dyn DbConn>, DbError> {
     Err(DbError::Config(format!("unsupported db_url {url:?} (use text:///dir, sqlite:///file, mysql://… or postgres://…)")))
 }
 
-/// A db_url whose driver was left out of this build (Cargo features).
+/// A `db_url` whose driver was left out of this build (Cargo features).
 #[allow(dead_code, reason = "unused when every driver is built")]
 fn not_built(_url: &str, feature: &str) -> DbError {
     DbError::Config(format!("this ferrosip was built without the {feature} database driver (ferrosip cargo feature `db-{feature}`)"))
@@ -311,7 +311,7 @@ fn unescape_split(line: &str) -> Vec<(String, bool)> {
         }
     }
     out.push((cur, false));
-    for v in out.iter_mut() {
+    for v in &mut out {
         v.1 = v.0.is_empty();
     }
     out
@@ -385,7 +385,7 @@ impl TextDb {
     /// Runs `f` on the (re)loaded table; its errors are refused statements.
     fn with_table<R>(&self, table: &str, f: impl FnOnce(&mut Table) -> Result<(R, bool), String>) -> Result<R, DbError> {
         let path = self.path(table)?;
-        let mut tables = self.tables.lock().unwrap_or_else(|e| e.into_inner());
+        let mut tables = self.tables.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
         if tables.get(table).is_none_or(|t| t.mtime != mtime) {
             tables.insert(table.to_string(), Self::load(&path)?);
@@ -420,7 +420,7 @@ impl TextDb {
                 out.push('\n');
             }
             let tmp = path.with_extension("tmp");
-            std::fs::write(&tmp, out).and_then(|_| std::fs::rename(&tmp, &path)).map_err(|e| DbError::Conn(format!("{}: {e}", path.display())))?;
+            std::fs::write(&tmp, out).and_then(|()| std::fs::rename(&tmp, &path)).map_err(|e| DbError::Conn(format!("{}: {e}", path.display())))?;
             t.mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
         }
         Ok(r)
@@ -571,7 +571,7 @@ mod tests {
         assert!(db.query("bad;table", &[], &[]).is_err(), "identifiers are validated");
     }
 
-    /// A fresh db_text directory with `tables` (name, file contents);
+    /// A fresh `db_text` directory with `tables` (name, file contents);
     /// removed on drop.
     struct TextDir(PathBuf);
 

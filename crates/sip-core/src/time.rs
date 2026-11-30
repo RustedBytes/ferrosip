@@ -3,7 +3,7 @@
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// About a century: further than any timer here ever needs to reach.
-const CENTURY: Duration = Duration::from_secs(100 * 365 * 24 * 3600);
+const CENTURY: Duration = Duration::from_hours(876_000);
 
 /// `from + d` without overflow: a deadline beyond what `Instant` can hold
 /// (a configured or scripted timeout of ages) becomes one about a century
@@ -47,6 +47,6 @@ mod tests {
     fn deadlines_saturate() {
         let now = std::time::Instant::now();
         assert_eq!(super::deadline(now, std::time::Duration::from_secs(5)), now + std::time::Duration::from_secs(5));
-        assert!(super::deadline(now, std::time::Duration::MAX) > now + std::time::Duration::from_secs(50 * 365 * 24 * 3600));
+        assert!(super::deadline(now, std::time::Duration::MAX) > now + std::time::Duration::from_hours(438_000));
     }
 }

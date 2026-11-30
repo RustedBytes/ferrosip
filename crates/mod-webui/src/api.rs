@@ -41,7 +41,7 @@ fn same(v: Value) -> Value {
     v
 }
 
-/// `ul.dump` (`{aor: [contact]}`) → one row per AoR.
+/// `ul.dump` (`{aor: [contact]}`) → one row per `AoR`.
 fn registrations(v: Value) -> Value {
     let Value::Object(m) = v else { return json!([]) };
     let rows: Vec<Value> = m
@@ -250,24 +250,23 @@ impl Api {
         // The log tail and lookups are cheap and must be fresh.
         let cacheable = matches!(r.params, Params::None | Params::Fixed(_));
         let cached = cacheable.then(|| lock(&self.cache).get(&key).filter(|(t, _)| t.elapsed() < CACHE_TTL).map(|(_, v)| v.clone())).flatten();
-        let result = match cached {
-            Some(v) => v,
-            None => {
-                let resp = self.rpc.call(&json!({"jsonrpc": "2.0", "id": 1, "method": r.rpc, "params": params}));
-                if let Some(e) = resp.get("error") {
-                    let code = if e.get("code").and_then(Value::as_i64) == Some(-32601) { 404 } else { 502 };
-                    return (code, json!({"error": e.get("message")}));
-                }
-                let v = (r.shape)(resp.get("result").cloned().unwrap_or_default());
-                if cacheable {
-                    let mut c = lock(&self.cache);
-                    if c.len() > 256 {
-                        c.retain(|_, (t, _)| t.elapsed() < CACHE_TTL);
-                    }
-                    c.insert(key, (Instant::now(), v.clone()));
-                }
-                v
+        let result = if let Some(v) = cached {
+            v
+        } else {
+            let resp = self.rpc.call(&json!({"jsonrpc": "2.0", "id": 1, "method": r.rpc, "params": params}));
+            if let Some(e) = resp.get("error") {
+                let code = if e.get("code").and_then(Value::as_i64) == Some(-32601) { 404 } else { 502 };
+                return (code, json!({"error": e.get("message")}));
             }
+            let v = (r.shape)(resp.get("result").cloned().unwrap_or_default());
+            if cacheable {
+                let mut c = lock(&self.cache);
+                if c.len() > 256 {
+                    c.retain(|_, (t, _)| t.elapsed() < CACHE_TTL);
+                }
+                c.insert(key, (Instant::now(), v.clone()));
+            }
+            v
         };
         (200, page(result, q))
     }
@@ -360,7 +359,7 @@ mod tests {
         let st = ROUTES.iter().find(|r| r.rpc == "siptrace.status").unwrap();
         assert!(matches!(st.params, Params::Fixed(["check"])));
         let mut paths: Vec<_> = ROUTES.iter().map(|r| r.path).collect();
-        paths.sort();
+        paths.sort_unstable();
         paths.dedup();
         assert_eq!(paths.len(), ROUTES.len(), "route paths are unique");
     }
@@ -445,9 +444,9 @@ mod tests {
 
     #[test]
     fn page_wraps_rows_with_total_offset_and_limit() {
-        let rows = json!([1, 2, 3, 4, 5]);
         // (query, total, offset, limit, rows)
         type Case = (&'static [(&'static str, &'static str)], usize, usize, usize, Value);
+        let rows = json!([1, 2, 3, 4, 5]);
         let cases: &[Case] = &[
             (&[], 5, 0, 100, json!([1, 2, 3, 4, 5])),
             (&[("limit", "2")], 5, 0, 2, json!([1, 2])),

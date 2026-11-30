@@ -4,7 +4,7 @@
 //!   sipflood uas   udp:127.0.0.1:5070                     # answers 200 to everything
 //!   sipflood uas   tls:127.0.0.1:5072 --cert c.pem --key k.pem
 //!   sipflood bench tcp:127.0.0.1:5060 200000 [window] [METHOD] [ruri-user] [--ca ca.pem]
-//!   sipflood bench ws:127.0.0.1:8080  200000 …          # SIP over WebSocket client
+//!   sipflood bench <ws:127.0.0.1:8080>  200000 …          # SIP over WebSocket client
 #![allow(clippy::unwrap_used, reason = "a command-line tool: a failed unwrap ends it with a message, which is what it should do")]
 
 use bumpalo::Bump;
@@ -60,7 +60,7 @@ fn serve_stream(mut s: impl Read + Write) {
         }
         // One write per read: replies to pipelined requests are batched.
         if !out.is_empty() {
-            if s.write_all(&out).and_then(|_| s.flush()).is_err() {
+            if s.write_all(&out).and_then(|()| s.flush()).is_err() {
                 return;
             }
             out.clear();
@@ -276,7 +276,7 @@ impl Client {
                     }
                     Frame::Error(e) => return Err(io::Error::other(e)),
                     Frame::Incomplete => {
-                        let mut tmp = [0u8; 65536];
+                        let mut tmp = vec![0u8; 65536];
                         match s.read(&mut tmp) {
                             Ok(0) => return Err(ErrorKind::UnexpectedEof.into()),
                             Ok(n) => rbuf.extend_from_slice(tmp.get(..n).unwrap_or_default()),
@@ -408,7 +408,7 @@ fn main() {
             let window = a.get(4).and_then(|s| s.parse().ok()).unwrap_or(200);
             let method = a.get(5).map_or("OPTIONS", |s| s);
             let user = a.get(6).map_or("bench", |s| s);
-            bench(dest(a.get(2), "udp:127.0.0.1:5060"), total, window, method, user, tls)
+            bench(dest(a.get(2), "udp:127.0.0.1:5060"), total, window, method, user, tls);
         }
         _ => {
             eprintln!(

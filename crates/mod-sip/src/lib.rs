@@ -10,6 +10,7 @@ use sip_core::module::DynStr;
 use sip_core::pv::PvRef;
 use sip_core::{Arg, Ctx, Module};
 use sip_parser::{HdrFlags, HdrKind, kind_of};
+use std::fmt::Write as _;
 use std::sync::Arc;
 
 mod exec;
@@ -229,7 +230,9 @@ pub(crate) fn sed_repl(s: &str) -> String {
     while let Some(c) = chars.next() {
         match c {
             '\\' => match chars.next() {
-                Some(d) if d.is_ascii_digit() => o.push_str(&format!("${{{d}}}")),
+                Some(d) if d.is_ascii_digit() => {
+                    let _ = write!(o, "${{{d}}}");
+                }
                 Some('n') => o.push('\n'),
                 Some('r') => o.push('\r'),
                 Some('t') => o.push('\t'),
@@ -255,10 +258,10 @@ pub(crate) fn http_date(secs: u64) -> String {
     let rem = secs % 86400;
     let (h, m, s) = (rem / 3600, rem % 3600 / 60, rem % 60);
     // Civil from days (Howard Hinnant's algorithm).
-    let z = days + 719468;
-    let era = z.div_euclid(146097);
-    let doe = z.rem_euclid(146097);
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
     let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
     let mp = (5 * doy + 2) / 153;
     let d = doy - (153 * mp + 2) / 5 + 1;

@@ -129,7 +129,7 @@ fn a_fenced_owner_puts_nothing_on_the_wire() {
 #[test]
 fn sharded_engines_keep_each_call_on_one_shard() {
     use sip_ua::shard::{shard_of_call_id, shard_of_leg};
-    use std::collections::{BTreeMap, BTreeSet};
+    use std::collections::BTreeSet;
     const SHARDS: u32 = 4;
     const CALLS: usize = 120;
     let rt = || RuntimeConfig { shards: SHARDS, ..RuntimeConfig::default() };
@@ -170,7 +170,7 @@ fn sharded_engines_keep_each_call_on_one_shard() {
     }
     // A: hang up answered calls, cancel ringing ones (by Call-ID through the dialog in its events).
     let mut answered = BTreeSet::new();
-    let mut ringing: BTreeMap<UaLegId, ()> = BTreeMap::new();
+    let mut ringing = BTreeSet::new();
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     while answered.len() + ringing.len() < CALLS && std::time::Instant::now() < deadline {
         let Ok(e) = a.events().recv_timeout(Duration::from_secs(5)) else { break };
@@ -181,7 +181,7 @@ fn sharded_engines_keep_each_call_on_one_shard() {
                 a.submit(UaCommand::Hangup(HangupRequest { leg: e.leg, reason: None, code: None })).unwrap();
             }
             // B rings only the calls it will not answer.
-            UaEvent::Provisional(_) if ringing.insert(e.leg, ()).is_none() => {
+            UaEvent::Provisional(_) if ringing.insert(e.leg) => {
                 a.submit(UaCommand::Cancel(CancelRequest { leg: e.leg, reason: None })).unwrap();
             }
             _ => {}

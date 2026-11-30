@@ -132,7 +132,7 @@ pub enum MsgError {
     Encoding,
     /// Content-Length is missing a body or malformed.
     ContentLength,
-    /// A mandatory header (Via, From, To, Call-ID, CSeq) is missing or bad.
+    /// A mandatory header (Via, From, To, Call-ID, `CSeq`) is missing or bad.
     Missing(&'static str),
 }
 
@@ -327,7 +327,7 @@ impl SipMessage {
         };
         let mut headers = Vec::with_capacity(m.headers.len());
         let mut clen: Option<usize> = None;
-        for h in m.headers.iter() {
+        for h in &m.headers {
             if h.body.len() > limits.max_header_len {
                 return Err(MsgError::HeaderTooLong);
             }
@@ -475,7 +475,7 @@ impl SipMessage {
         self.header("Call-ID").map(str::trim).filter(|c| !c.is_empty())
     }
 
-    /// CSeq number and method.
+    /// `CSeq` number and method.
     pub fn cseq(&self) -> Option<(u32, Method)> {
         let v = self.header("CSeq")?;
         let mut it = v.split_ascii_whitespace();

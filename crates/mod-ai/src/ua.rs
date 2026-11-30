@@ -120,7 +120,7 @@ impl Ua {
                             st.sdp_version = st.sdp_version.saturating_add(1);
                             st.sdp_version
                         };
-                        let body = o.sdp.as_deref().map(String::from_utf8_lossy).unwrap_or_default();
+                        let body = o.sdp.as_deref().map_or_default(String::from_utf8_lossy);
                         if let Ok(offer) = crate::sdp::parse_offer(&body) {
                             call.send(Ev::Remote(offer.addr));
                         }

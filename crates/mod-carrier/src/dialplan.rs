@@ -115,7 +115,7 @@ impl Dialplan {
         let mut plans: Plans = BTreeMap::new();
         let mut n = 0usize;
         for r in rows.rows {
-            let txt = |i: usize| r.get(i).map(sip_db::DbVal::text).unwrap_or_default();
+            let txt = |i: usize| r.get(i).map_or_default(sip_db::DbVal::text);
             let int = |i: usize| r.get(i).and_then(sip_db::DbVal::int).unwrap_or(0);
             let (exp, subst) = (txt(3), txt(5));
             let m = match int(2) {
@@ -166,7 +166,10 @@ impl Dialplan {
 
 impl Module for Dialplan {
     fn functions(&self) -> Option<Vec<FnSig>> {
-        use sip_core::sig::{ArgTy::*, Ret, arg, sig};
+        use sip_core::sig::{
+            ArgTy::{Int, Str, Var},
+            Ret, arg, sig,
+        };
         const MATCH: &[Param] = &[arg("id", Int), arg("input", Str)];
         const REPLACE: &[Param] = &[arg("id", Int), arg("input", Str), arg("out", Var)];
         const ID: &[Param] = &[arg("id", Int)];
@@ -357,7 +360,7 @@ mod tests {
         let cases = [
             (Match::Eq("110".into()), 0, "110", true),
             (Match::Eq("110".into()), 0, "1100", false),
-            (Match::Eq("".into()), 0, "", true),
+            (Match::Eq(String::new()), 0, "", true),
             (re("^0[1-9]"), 0, "0301", true),
             (re("^0[1-9]"), 0, "0030", false),
             (re("1"), 0, "x1x", true),

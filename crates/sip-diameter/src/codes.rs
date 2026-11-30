@@ -73,8 +73,8 @@ pub const APP_COMMON: AppId = AppId(0);
 /// The Relay application: matches every application in a CER/CEA.
 pub const APP_RELAY: AppId = AppId(0xffff_ffff);
 pub const APP_CC: AppId = AppId(4); // Credit-Control (Ro)
-pub const APP_CX: AppId = AppId(16777216);
-pub const APP_RX: AppId = AppId(16777236);
+pub const APP_CX: AppId = AppId(16_777_216);
+pub const APP_RX: AppId = AppId(16_777_236);
 
 // Commands
 pub const CMD_CE: CmdCode = CmdCode(257);

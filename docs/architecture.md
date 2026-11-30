@@ -34,7 +34,7 @@ ferrosip/
 │   │                          failure_route[x], onreply_route[x], reply_route
 │   ├── sip-transport/
 │   │   ├── udp.rs             SO_REUSEPORT UDP workers, recv→parse→route→send loop
-│   │   ├── tcp.rs             tcp_main + reader threads, conn table, async writes/connects
+│   │   ├── tcp.rs (+ tcp/)    tcp_main + reader threads, conn table, async writes/connects
 │   │   ├── tls.rs             rustls (ring) server/client config
 │   │   ├── ws.rs              WebSocket codec + RFC 7118 handshake (pure, unit-tested)
 │   │   └── lib.rs             Net (send over any transport), dispatch, start()

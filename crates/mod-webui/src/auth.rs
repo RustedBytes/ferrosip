@@ -137,7 +137,7 @@ mod tests {
     use super::*;
 
     fn hex(d: &[u8]) -> String {
-        d.iter().map(|b| format!("{b:02x}")).collect()
+        sip_core::hex::lower(d)
     }
 
     #[test]
@@ -246,7 +246,7 @@ mod tests {
             (format!("Basic {}", b64(":pa:ss word")), false),
             (format!("Basic {}", b64("admin:pa:ss word\0")), false),
             ("Basic ".to_string(), false),
-            ("".to_string(), false),
+            (String::new(), false),
         ];
         for (h, ok) in cases {
             assert_eq!(c.check(Some(h)), *ok, "Authorization: {h}");

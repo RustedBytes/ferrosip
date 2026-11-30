@@ -1,5 +1,5 @@
-//! `sca` — Shared Call Appearances (BroadSoft SCA, the Kamailio `sca`
-//! module): phones sharing a line subscribe to its AoR for `call-info`
+//! `sca` — Shared Call Appearances (`BroadSoft` SCA, the Kamailio `sca`
+//! module): phones sharing a line subscribe to its `AoR` for `call-info`
 //! (appearance states) and `line-seize` (grab an appearance before
 //! dialing); calls on the line update the appearances.
 //!
@@ -32,6 +32,7 @@ use sip_core::time::unix_secs;
 use sip_core::{Arg, Ctx, Module, Outbound, Registry, ShardedMap};
 use sip_parser::uri::{name_addr, param};
 use sip_parser::{HdrFlags, HdrKind, Method};
+use std::fmt::Write as _;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -78,7 +79,7 @@ fn call_info(aor: &str, apps: &[Appearance]) -> String {
         .map(|a| {
             let mut s = format!("<{aor}>;appearance-index={};appearance-state={}", a.index, a.state);
             if !a.uri.is_empty() {
-                s.push_str(&format!(";appearance-uri=\"<{}>\"", a.uri));
+                let _ = write!(s, ";appearance-uri=\"<{}>\"", a.uri);
             }
             s
         })
@@ -134,7 +135,7 @@ impl Sca {
             return -1;
         }
         match self.notifier.subscribe(ctx, &["call-info", "line-seize"], Some(line.clone()), false) {
-            Ok(Outcome::New(s)) | Ok(Outcome::Refreshed(s)) if pkg == "call-info" => {
+            Ok(Outcome::New(s) | Outcome::Refreshed(s)) if pkg == "call-info" => {
                 let hdr = call_info(&line, &self.apps.get_cloned(&line).unwrap_or_default());
                 self.notifier.notify(&s, "active", None, b"", &hdr);
                 1
@@ -210,7 +211,7 @@ impl Sca {
         let (furi, fp) = name_addr(from.body);
         let (turi, tp) = name_addr(to.body);
         let (from_aor, to_aor) = (aor(furi).unwrap_or_default(), aor(turi).unwrap_or_default());
-        let (ftag, ttag) = (param(fp, b"tag").map(s).unwrap_or_default(), param(tp, b"tag").map(s));
+        let (ftag, ttag) = (param(fp, b"tag").map_or_default(s), param(tp, b"tag").map(s));
         let cseq_method = sip_parser::Method::from_cseq(cseq.body);
         let (furi, turi) = (s(furi), s(turi));
         let caller_side = mask & 1 != 0;
@@ -221,15 +222,14 @@ impl Sca {
             match method {
                 Some(Method::Invite) if ttag.is_none() && caller_side => {
                     let Some(idx) = Self::invite_index(ctx) else { return 1 };
-                    self.set(&from_aor, |v| match v.iter_mut().find(|a| a.index == idx) {
-                        Some(a) => {
+                    self.set(&from_aor, |v| {
+                        if let Some(a) = v.iter_mut().find(|a| a.index == idx) {
                             a.state = "progressing";
-                            a.uri = turi.clone();
-                            a.callid = callid.clone();
-                            a.from_tag = ftag.clone();
+                            a.uri.clone_from(&turi);
+                            a.callid.clone_from(&callid);
+                            a.from_tag.clone_from(&ftag);
                             true
-                        }
-                        None => {
+                        } else {
                             v.push(Appearance {
                                 index: idx,
                                 state: "progressing",
@@ -256,7 +256,7 @@ impl Sca {
                         });
                     }
                 }
-                Some(Method::Bye) | Some(Method::Cancel) => {
+                Some(Method::Bye | Method::Cancel) => {
                     for line in [&from_aor, &to_aor] {
                         self.set(line, |v| {
                             let n = v.len();
@@ -314,7 +314,7 @@ impl Sca {
                 if let Some(pv) = self.pai.get() {
                     let v = pv.get(ctx).as_str().into_owned();
                     if !v.is_empty() {
-                        h.push_str(&format!("P-Asserted-Identity: <{v}>\r\n"));
+                        let _ = write!(h, "P-Asserted-Identity: <{v}>\r\n");
                     }
                 }
                 let at = ctx.msg.eoh_offset().unwrap_or(ctx.msg.buf.len());
@@ -338,7 +338,7 @@ impl Module for Sca {
     }
 
     fn functions(&self) -> Option<Vec<sip_core::sig::FnSig>> {
-        use sip_core::sig::{ArgTy::*, Param, Ret, ctx, opt, sig};
+        use sip_core::sig::{ArgTy::Int, Param, Ret, ctx, opt, sig};
         const MASK: &[Param] = &[opt("mask", Int).lit().eg("3")];
         Some(vec![
             sig("sca_handle_subscribe", "handle_subscribe", &[], Ret::Action, "Handle a call-info / line-seize SUBSCRIBE and answer it").allowed(ctx::REQUEST),
@@ -385,7 +385,7 @@ impl Module for Sca {
             "sca",
             "sca_handle_subscribe",
             |a: &[Arg]| if a.len() > 2 { Err("too many arguments".to_string()) } else { Ok(()) },
-            move |ctx: &mut Ctx, _: &()| me.handle_subscribe(ctx),
+            move |ctx: &mut Ctx, (): &()| me.handle_subscribe(ctx),
         );
         let me = self.clone();
         reg.export(

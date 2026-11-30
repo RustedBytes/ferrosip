@@ -1,4 +1,4 @@
-//! `ims_ipsec_pcscf`: the RFC 3329 security-agreement side of IPsec at a
+//! `ims_ipsec_pcscf`: the RFC 3329 security-agreement side of `IPsec` at a
 //! P-CSCF (TS 33.203).
 //!
 //! * `ipsec_create("location")` runs in the onreply route of the 401 to a
@@ -12,7 +12,7 @@
 //! * RPC `ipsec.list`.
 //!
 //! With `ipsec_kernel=1` the four ESP transport-mode SAs and their policies
-//! are installed in the kernel with `ip xfrm` (iproute2; needs CAP_NET_ADMIN
+//! are installed in the kernel with `ip xfrm` (iproute2; needs `CAP_NET_ADMIN`
 //! and XFRM support), keyed from IK (integrity) and CK (encryption) as in
 //! TS 33.203, and removed by `ipsec_destroy`. Whether the kernel accepts
 //! them is probed at startup; if not, a warning is logged and messages use
@@ -79,7 +79,7 @@ fn xfrm_cmds(sa: &Sa, ue: IpAddr, pc: IpAddr, add: bool) -> Vec<Vec<String>> {
     ];
     let mut out = Vec::new();
     for (src, dst, spi, sport, dport, dir) in flows {
-        let v = |x: &[&str]| x.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let v = |x: &[&str]| x.iter().map(std::string::ToString::to_string).collect::<Vec<_>>();
         let (s, d, spi_hex, sp, dp) = (src.to_string(), dst.to_string(), format!("0x{spi:x}"), sport.to_string(), dport.to_string());
         let reqid = spi.to_string();
         if add {
@@ -311,9 +311,9 @@ impl Ipsec {
                     if k == "ck" || k == "ik" {
                         sa.has_keys = true;
                         if k == "ck" {
-                            sa.ck = v
+                            sa.ck = v;
                         } else {
-                            sa.ik = v
+                            sa.ik = v;
                         }
                         return false;
                     }
@@ -436,7 +436,7 @@ impl Module for Ipsec {
                 let n = v.int()?;
                 let n =
                     u32::try_from(n).ok().filter(|&n| n != 0).ok_or_else(|| format!("ims_ipsec_pcscf: ipsec_spi_id_start must be 1..{}, not {n}", u32::MAX))?;
-                self.spi.store(n, Ordering::Relaxed)
+                self.spi.store(n, Ordering::Relaxed);
             }
             "ipsec_listen_addr" => *lock(&self.listen) = Some(v.str()?.parse().map_err(|_| "ims_ipsec_pcscf: bad ipsec_listen_addr")?),
             "ipsec_kernel" => self.kernel.store(u8::from(v.int()? != 0), Ordering::Relaxed),
@@ -462,11 +462,11 @@ impl Module for Ipsec {
         };
         let m = "ims_ipsec_pcscf";
         let me = self.clone();
-        reg.export(m, "ipsec_create", table, move |ctx: &mut Ctx, _: &()| me.create(ctx));
+        reg.export(m, "ipsec_create", table, move |ctx: &mut Ctx, (): &()| me.create(ctx));
         let me = self.clone();
-        reg.export(m, "ipsec_forward", table, move |ctx: &mut Ctx, _: &()| me.forward(ctx));
+        reg.export(m, "ipsec_forward", table, move |ctx: &mut Ctx, (): &()| me.forward(ctx));
         let me = self.clone();
-        reg.export(m, "ipsec_destroy", table, move |ctx: &mut Ctx, _: &()| me.destroy(ctx));
+        reg.export(m, "ipsec_destroy", table, move |ctx: &mut Ctx, (): &()| me.destroy(ctx));
         let me = self.clone();
         reg.rpc.add("ipsec.list", "Security associations (no keys)", move |_| {
             Ok(lock(&me.sas)
@@ -494,12 +494,12 @@ impl Module for Ipsec {
         // Can we install SAs at all? (CAP_NET_ADMIN, kernel XFRM support)
         let probe = |add: bool| {
             let a = ["xfrm", "state", if add { "add" } else { "delete" }, "src", "127.0.0.1", "dst", "127.0.0.1", "proto", "esp", "spi", "0xfffffff0"];
-            let mut v: Vec<String> = a.iter().map(|s| s.to_string()).collect();
+            let mut v: Vec<String> = a.iter().map(std::string::ToString::to_string).collect();
             if add {
                 v.extend(
                     ["mode", "transport", "auth", "hmac(sha1)", "0x0000000000000000000000000000000000000000", "enc", "ecb(cipher_null)", ""]
                         .iter()
-                        .map(|s| s.to_string()),
+                        .map(std::string::ToString::to_string),
                 );
             }
             run_ip(&v)

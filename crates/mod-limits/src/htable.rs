@@ -81,7 +81,7 @@ impl Table {
                 _ => auto,
             };
             (Some(Item { val: v, expires: exp }), ())
-        })
+        });
     }
 
     /// Atomic add (`$shtinc`): returns the new value.
@@ -251,7 +251,7 @@ impl Htable {
             if exp != 0 && exp <= now {
                 continue;
             }
-            let raw = r.get(3).map(DbVal::text).unwrap_or_default();
+            let raw = r.get(3).map_or_default(DbVal::text);
             let val = if r.get(2).and_then(DbVal::int) == Some(1) { Val::Int(raw.trim().parse().unwrap_or(0)) } else { Val::Str(raw) };
             let Some(name) = r.first() else { continue };
             t.map.insert(name.text(), Item { val, expires: exp });
@@ -316,7 +316,7 @@ impl Htable {
         let (m, cv) = &self.locks;
         let mut held = lock(m);
         while held.contains(&k) {
-            held = cv.wait(held).unwrap_or_else(|e| e.into_inner());
+            held = cv.wait(held).unwrap_or_else(std::sync::PoisonError::into_inner);
         }
         held.insert(k);
     }
@@ -651,7 +651,7 @@ impl Module for Htable {
             match t.get(&sip_core::rpc::str_param(p, 1)?) {
                 Val::Null => Err("key not found".into()),
                 Val::Int(n) => Ok(json!(n)),
-                v => Ok(json!(v.as_str())),
+                v @ Val::Str(_) => Ok(json!(v.as_str())),
             }
         });
         for (name, int) in [("htable.sets", false), ("htable.seti", true)] {
@@ -680,15 +680,11 @@ impl Module for Htable {
         reg.rpc.add("htable.store", "htable.store <table>: write to the database", move |p| me.store_db(&*tp(p, 0)?).map(|n| json!(n)));
         let me = self.clone();
         reg.rpc.add("htable.listTables", "List the hash tables", move |_| {
-            let mut v: Vec<Value> = me
-                .tables
-                .get()
-                .map(|t| {
-                    t.values()
-                        .map(|t| json!({"name": t.name, "autoexpire": t.autoexpire, "dbtable": t.dbtable, "dbmode": t.dbmode, "items": t.items().len()}))
-                        .collect()
-                })
-                .unwrap_or_default();
+            let mut v: Vec<Value> = me.tables.get().map_or_default(|t| {
+                t.values()
+                    .map(|t| json!({"name": t.name, "autoexpire": t.autoexpire, "dbtable": t.dbtable, "dbmode": t.dbmode, "items": t.items().len()}))
+                    .collect()
+            });
             v.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
             Ok(json!(v))
         });
