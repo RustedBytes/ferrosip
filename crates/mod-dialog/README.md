@@ -229,7 +229,14 @@ fields and the declared `dialog var`s.
   - The timer thread checks dialogs every second.
 - **Keep-alives**: every `ka_interval` seconds,
   [OPTIONS](../../docs/glossary.md#options) goes to the sides marked
-  `ka-src` / `ka-dst`. A 408 or 481 answer ends the call with BYEs.
+  `ka-src` / `ka-dst`. A 408 or 481 answer ends the call with BYEs, and
+  so does a probe that can't be sent at all (tm's local 477).
+  - A side that reached us over WebSocket (a browser) gets its OPTIONS
+    and BYE over that same connection. If the connection is gone, they
+    fail; the proxy never dials the browser's address. So a closed tab
+    ends the call at the next probe. A browser that vanishes without
+    closing its connection is caught by the OPTIONS timeout
+    (`fr_timer`). UDP, TCP and TLS sides are sent to as before.
 - **Database**:
   - With `db_mode` 1, a row is written when the dialog is confirmed and
     again whenever `$dlg_var` changes. It is deleted when the dialog ends.

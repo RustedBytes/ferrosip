@@ -1,5 +1,5 @@
 // WebRTC gateway: SIP over WebSocket on one side, UDP on the other.
-import auth, location, nat, route_set
+import auth, location, nat, route_set, dialog
 import { features } from config
 
 route main(msg: Request) {
@@ -27,6 +27,18 @@ route main(msg: Request) {
     // Two Record-Routes when the call changes transport (enable_double_rr).
     route_set.record()
     guard location.lookup() else reply(NotFound, "Not registered")
+    if msg.method == INVITE {
+        dialog.manage()
+        // Media bypasses the proxy, so only signalling can tell that a
+        // browser is gone: probe each browser side with in-dialog OPTIONS
+        // (sent over its own WebSocket connection).
+        if msg.src.transport == WS || msg.src.transport == WSS {
+            dialog.set_property("ka-src")
+        }
+        if msg.ruri =~ ";transport=wss?" {
+            dialog.set_property("ka-dst")
+        }
+    }
     relay(msg)
 }
 

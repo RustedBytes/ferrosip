@@ -1,7 +1,8 @@
 """m06-webrtc-gateway: a browser over WebSocket (with an .invalid Contact
 and Via, like JsSIP / SIP.js) and a UDP phone register, call each other
 both ways; double Record-Route across the transports; BYE from either
-side; a closed WebSocket unregisters the browser."""
+side; a closed WebSocket unregisters the browser; dialog keep-alives reach
+a browser over its WebSocket, and a closed one ends the call with BYE."""
 import socket
 import time
 
@@ -44,9 +45,67 @@ def callee_bye(ua, inv, from_uri):
     return ua.final(call_id=cid, method="BYE")
 
 
+KA = 1  # ka_interval, seconds
+
+
+def close_tab(b):
+    """The browser vanishes without a BYE. shutdown() sends the FIN at once
+    (a bare close() of a socket another thread is reading from doesn't)."""
+    try:
+        b.t.s.shutdown(socket.SHUT_RDWR)
+    except OSError:
+        pass
+    b.close()
+
+
+def wait_for(cond, timeout):
+    end = time.time() + timeout
+    while time.time() < end:
+        if cond():
+            return True
+        time.sleep(0.05)
+    return cond()
+
+
+def keepalive_case(sc, ws, bob, caller_is_browser):
+    side = "browser → phone (ka-src)" if caller_is_browser else "phone → browser (ka-dst)"
+    dave = browser(sc, "dave", ws, password="secret-d").auto_answer()
+    r = dave.register()
+    if r is None or r.code != 200:
+        sc.check(f"{side}: dave registers over WebSocket", False, r)
+        return
+    r, _ = dave.call("sip:bob@example.com", timeout=6) if caller_is_browser else bob.call("sip:dave@example.com", timeout=6)
+    if r is None or r.code != 200:
+        sc.check(f"{side}: call established", False, r)
+        return
+    cid = r.get("call-id")
+    opts = lambda: [m for m in dave.received if m.method == "OPTIONS" and m.get("call-id") == cid]  # noqa: E731
+    byes = lambda: got(bob, cid, "BYE")  # noqa: E731
+    time.sleep(3.5 * KA)
+    sc.check(f"{side}: in-dialog OPTIONS reach the live browser over its WebSocket every ka_interval",
+             len(opts()) >= 3, [m.first for m in opts()])
+    sc.check(f"{side}: …answered 200 by the browser, the call stays up", not byes(), byes())
+    t0 = time.time()
+    close_tab(dave)
+    ended = wait_for(lambda: bool(byes()), 2 * KA + 1)
+    sc.check(f"{side}: …its WebSocket closed without a BYE: the phone gets a BYE within 2 x ka_interval",
+             ended, (time.time() - t0, [m.first for m in bob.received if m.get("call-id") == cid]))
+
+
+def keepalives(sc, ws, bob):
+    """ka-src / ka-dst towards a browser: OPTIONS over its WebSocket every
+    ka_interval while it answers; once its connection is closed the next
+    probe can't be sent, and the call ends with a BYE to the other side."""
+    for caller_is_browser in (True, False):
+        keepalive_case(sc, ws, bob, caller_is_browser)
+    log = sc.proxies[0].log or "".join(sc.proxies[0].lines)
+    sc.check("…and the proxy never dialled a browser's address", "Connection refused" not in log,
+             [l for l in log.splitlines() if "refused" in l][:3])
+
+
 def run(sc):
     sip, ws = sc.port(), sc.port()
-    sc.proxy(env=sc.env(SIP_PORT=sip, WS_PORT=ws))
+    sc.proxy(env=sc.env(SIP_PORT=sip, WS_PORT=ws, KA_INTERVAL=f"{KA}s"))
     alice = browser(sc, "alice", ws, password="secret-a").auto_answer()
     bob = sc.ua("bob", sip, password="secret-b").auto_answer()
 
@@ -155,3 +214,5 @@ def run(sc):
         r = bob.final(40, method="INVITE")
     sc.check("…so a call to her → 404 at once, not a timeout on the dead connection",
              r is not None and r.code == 404 and time.time() - t0 < 3, (r, time.time() - t0))
+
+    keepalives(sc, ws, bob)

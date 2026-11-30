@@ -35,13 +35,20 @@ reaches it. So:
   UDP side to reach. The other has `transport=ws` for the browser side.
 - `handle_lost_tcp = true`: a closed tab's binding is removed with its
   connection. So calls to it fail at once instead of timing out.
+- Dialog keep-alives (`ka_interval`, `KA_INTERVAL`, default 30s): the
+  media bypasses the proxy, so a browser that vanishes mid-call without a
+  BYE is found by in-dialog OPTIONS. `dialog.set_property("ka-src")` for a
+  browser caller, `"ka-dst"` for a browser callee. They go over the
+  browser's own WebSocket. Once that is closed the probe can't be sent,
+  and the call ends with a BYE to the phone (`send_bye`).
 
 **Shows**:
 - `[[listen]] proto = "ws"` next to UDP;
 - `msg.src.transport` / `r.src.transport` compared with `WS` / `WSS`;
 - `nat.add_contact_alias()`, `nat.handle_ruri_alias()`;
 - double Record-Route;
-- `handle_lost_tcp`.
+- `handle_lost_tcp`;
+- `dialog.manage()` with keep-alives towards the browser side.
 
 **Edge cases checked** (`tests/scenarios/m06_webrtc_gateway.py`). A local
 `Browser` UA uses the `.invalid` Contact and Via.
@@ -64,6 +71,11 @@ reaches it. So:
   browser rings: 487, and CANCEL over WS.
 - A closed WebSocket: the binding leaves `ul.dump`, and a call to that
   user gets 404 at once.
+- Keep-alives, browser → phone and phone → browser (`KA_INTERVAL=1s`):
+  OPTIONS reach the live browser over its WebSocket, it answers and the
+  call stays up. After its WebSocket is closed without a BYE, the phone
+  gets a BYE within 2 × `ka_interval`. The proxy never dials a browser.
 
 **Run it by hand**: `ferrosip --config ferrosip.toml` from this
-directory. Set `SIP_PORT` (5060), `WS_PORT` (8080), `USERS_FILE`.
+directory. Set `SIP_PORT` (5060), `WS_PORT` (8080), `USERS_FILE`,
+`KA_INTERVAL` (30s).

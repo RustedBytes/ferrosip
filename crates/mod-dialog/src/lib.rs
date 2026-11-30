@@ -753,7 +753,10 @@ impl Dialog {
         }
         let dst = match leg.route.first() {
             Some(r) => sip_core::pvcore::dest_from_uri(name_addr(r.as_bytes()).0),
-            None => leg.src.or_else(|| sip_core::pvcore::dest_from_uri(leg.contact.as_bytes())),
+            // A WebSocket client (a browser) is reachable only over the
+            // connection it opened: use that one or fail, never dial its
+            // address (RFC 7118 §5). TCP/TLS keep their usual behaviour.
+            None => leg.src.map(|d| Dest { no_connect: d.proto.is_ws(), ..d }).or_else(|| sip_core::pvcore::dest_from_uri(leg.contact.as_bytes())),
         };
         let mut headers = format!("From: {from}\r\nTo: {to}\r\n");
         if !leg.route.is_empty() {
@@ -917,7 +920,10 @@ impl Dialog {
             let res = tm.t_uac(
                 r,
                 Some(Box::new(move |code, _| {
-                    if code == 408 || code == 481 {
+                    // 408: no answer; 481: the peer lost the dialog; 477:
+                    // could not be sent (tm's local reply), e.g. the
+                    // party's WebSocket connection is gone.
+                    if code == 408 || code == 481 || code == 477 {
                         sip_core::log::log(sip_core::log::L_INFO, &format!("dialog: keep-alive got {code}, ending the call"));
                         me.end(&dd, None, true, "keepalive");
                     }
@@ -3010,11 +3016,14 @@ Call-ID: br1\nCSeq: 1 INVITE\nContact: <sip:alice@198.51.100.1>\nRecord-Route: <
     struct Wire {
         sent: Mutex<Vec<(Dest, String, bool)>>,
         down: AtomicBool,
+        /// Every WebSocket connection is closed: a send that may not dial
+        /// fails, as in the transport (one that may would open a new one).
+        ws_closed: AtomicBool,
     }
 
     impl Outbound for Wire {
         fn send(&self, d: &Dest, m: &[u8]) -> std::io::Result<()> {
-            let ok = !self.down.load(Ordering::Relaxed);
+            let ok = !self.down.load(Ordering::Relaxed) && !(self.ws_closed.load(Ordering::Relaxed) && d.proto.is_ws() && d.no_connect);
             lock(&self.sent).push((*d, String::from_utf8_lossy(m).into_owned(), ok));
             if ok { Ok(()) } else { Err(std::io::Error::other("network down")) }
         }
@@ -3450,6 +3459,44 @@ Call-ID: br1\nCSeq: 1 INVITE\nContact: <sip:alice@198.51.100.1>\nRecord-Route: <
         let x = confirmed(&bare, "", "");
         bare.keepalive(&x);
         assert_eq!(lock(&x).caller.cseq, 10);
+    }
+
+    #[test]
+    fn keepalives_to_a_websocket_party_use_its_connection_and_a_closed_one_ends_the_call() {
+        let dlg = Arc::new(Dialog::default());
+        dlg.set_param("ka_interval", &Arg::Int(10)).unwrap();
+        let reg = registry(&dlg);
+        let (_, ends) = watch(&dlg);
+        let wire = start(&reg, &dlg);
+        let tm = reg.api::<Tm>().unwrap();
+        // A browser called over WebSocket connection 7; the callee is on UDP.
+        let ws = Dest { conn: Some(7), ..Dest::new(Proto::Ws, "127.0.0.1:58224".parse().unwrap()) };
+        let d = confirmed(&dlg, "", "");
+        lock(&d).caller.src = Some(ws);
+        lock(&d).ka_src = true;
+        lock(&d).next_ka = 0;
+        dlg.tick();
+        let (dst, opt) = wire.requests("OPTIONS").pop().unwrap();
+        assert_eq!((dst, dst.no_connect), (ws, true), "over connection 7, never a new one");
+        answer(&tm, &opt, "200 OK", "");
+        assert_eq!(state(&d), State::Confirmed, "a live client keeps the call up");
+        // The tab is closed: its connection is gone, the next probe can't go out.
+        wire.ws_closed.store(true, Ordering::Relaxed);
+        lock(&d).next_ka = 0;
+        dlg.tick();
+        assert_eq!(wire.requests("OPTIONS").len(), 2);
+        assert_eq!((state(&d), lock(&d).end_reason), (State::Deleted, "keepalive"), "a send failure is a failed probe");
+        assert_eq!(lock(&ends).len(), 1);
+        let byes = wire.requests("BYE");
+        assert_eq!(byes.len(), 2, "BYE to both sides: {byes:?}");
+        assert!(byes.iter().any(|(d, m)| d.proto == Proto::Udp && m.starts_with("BYE sip:bob@203.0.113.2 ")), "the callee's reaches it");
+        assert!(byes.iter().any(|(d, _)| *d == ws && d.no_connect), "the browser's is tried on its connection only");
+        // UDP/TCP/TLS legs: unchanged (a TCP leg may still be dialled).
+        let tcp = Dest::new(Proto::Tcp, "198.51.100.1:5060".parse().unwrap());
+        let d2 = confirmed(&dlg, "", "");
+        lock(&d2).caller.src = Some(tcp);
+        let r = dlg.uac_for(&lock(&d2), false, "OPTIONS").unwrap();
+        assert_eq!(r.dst.map(|d| (d, d.no_connect)), Some((tcp, false)));
     }
 
     #[test]

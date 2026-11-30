@@ -22,5 +22,12 @@ users_file = "${USERS_FILE:-users}"
 [modules.location]
 handle_lost_tcp = true   # a closed browser tab unregisters at once
 
+[modules.dialog]
+# A browser that vanishes without a BYE (tab crashed, network lost) is
+# noticed by in-dialog OPTIONS over its WebSocket: no answer (408) or no
+# connection left to send on ends the call with a BYE to both sides.
+ka_interval = "${KA_INTERVAL:-30s}"
+send_bye = true
+
 [routing]
 entry = "routes/main.fsr"
