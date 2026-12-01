@@ -463,3 +463,101 @@ From: <sip:alice@example.com>;tag=a2\nTo: <sip:bob@example.com>\nCall-ID: grpc-c
     let o = pb::OriginateRequest { from: "sip:a@b".into(), to: "sip:c@d".into(), outbound_proxy: String::new() };
     assert_eq!(calls.originate(with_token(o)).await.unwrap_err().code(), tonic::Code::Unavailable);
 }
+
+const FAILOVER_ROUTING: &str = r#"import grpc
+
+route main(msg: Request) {
+    if msg.method == CANCEL {
+        relay(msg)
+    }
+    guard msg.method == INVITE else reply(MethodNotAllowed)
+    msg.dst_uri = "sip:{msg.ruri.host}:{msg.ruri.port}"
+    let res = await txn.relay(msg)
+    let code = 408
+    match res {
+        Final(r) if r.code < 300 => exit
+        Final(r) => {
+            code = r.code
+        }
+        Timeout => {}
+    }
+    // The first hop failed: the router picks the next one.
+    let d = await grpc.decide("failover {code}")
+    if d.ok && d.action == "relay" {
+        relay(msg)
+    }
+    reply(ServiceUnavailable, "no failover: {d.error}")
+}
+"#;
+
+fn invite_to(caller: &UdpSocket, ruri: &str, call_id: &str) -> Vec<u8> {
+    let at = caller.local_addr().unwrap();
+    sip_msg(&format!(
+        "INVITE {ruri} SIP/2.0\nVia: SIP/2.0/UDP {at};branch=z9hG4bK-{call_id}\nMax-Forwards: 70\n\
+From: <sip:alice@example.com>;tag=f-{call_id}\nTo: <sip:bob@example.com>\nCall-ID: {call_id}\nCSeq: 1 INVITE\nContact: <sip:alice@{at}>"
+    ))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn grpc_decide_after_a_failed_relay_picks_the_next_hop() {
+    let (sip, grpc, router_port) = (free_port(), free_port(), free_port());
+    let (first, second) = (std::sync::Arc::new(udp()), std::sync::Arc::new(udp()));
+    let (h1, h2) = (first.local_addr().unwrap(), second.local_addr().unwrap());
+    let (seen_tx, mut seen) = tokio::sync::mpsc::unbounded_channel();
+    let router = pb::router_server::RouterServer::new(TestRouter { callee: h2, seen: seen_tx });
+    let router_listener = tokio::net::TcpListener::bind(("127.0.0.1", router_port)).await.unwrap();
+    let router_task = tokio::spawn(
+        tonic::transport::Server::builder().add_service(router).serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(router_listener)),
+    );
+    let _proxy = tokio::task::spawn_blocking(move || start("failover", sip, grpc, router_port, FAILOVER_ROUTING)).await.unwrap();
+    let proxy: SocketAddr = format!("127.0.0.1:{sip}").parse().unwrap();
+    let caller = std::sync::Arc::new(udp());
+
+    // The first hop is busy; the router sends the call to the second,
+    // which answers: the caller sees only that 200.
+    let (k, a, b) = (caller.clone(), first.clone(), second.clone());
+    let (at_second, final_reply) = tokio::task::spawn_blocking(move || {
+        k.send_to(&invite_to(&k, &format!("sip:bob@{h1}"), "fo-1"), proxy).unwrap();
+        let (inv, from) = expect_request(&a, "INVITE");
+        a.send_to(&answer(&inv, "486 Busy Here", h1), from).unwrap();
+        let (inv2, from2) = expect_request(&b, "INVITE");
+        b.send_to(&answer(&inv2, "200 OK", h2), from2).unwrap();
+        (inv2, recv(&k))
+    })
+    .await
+    .unwrap();
+    let asked = seen.recv().await.unwrap();
+    assert_eq!((asked.context.as_str(), asked.call_id.as_str()), ("failover 486", "fo-1"));
+    assert!(at_second.starts_with(&format!("INVITE sip:bob@{h2} SIP/2.0\r\n")), "{at_second}");
+    assert!(at_second.contains("\r\nX-Route: gw1\r\n"), "{at_second}");
+    assert!(final_reply.starts_with("SIP/2.0 200 OK\r\n"), "the 486 was held, not sent: {final_reply}");
+
+    // The caller cancels while the router is still deciding: the held 486
+    // goes at once, and the late decision changes nothing.
+    let (k, a, b) = (caller.clone(), first.clone(), second.clone());
+    let got = tokio::task::spawn_blocking(move || {
+        let inv = invite_to(&k, &format!("sip:slow@{h1}"), "fo-2");
+        k.send_to(&inv, proxy).unwrap();
+        let (req, from) = expect_request(&a, "INVITE");
+        a.send_to(&answer(&req, "486 Busy Here", h1), from).unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        let at = k.local_addr().unwrap();
+        let cancel = sip_msg(&format!(
+            "CANCEL sip:slow@{h1} SIP/2.0\nVia: SIP/2.0/UDP {at};branch=z9hG4bK-fo-2\nMax-Forwards: 70\n\
+From: <sip:alice@example.com>;tag=f-fo-2\nTo: <sip:bob@example.com>\nCall-ID: fo-2\nCSeq: 1 CANCEL"
+        ));
+        k.send_to(&cancel, proxy).unwrap();
+        let mut got = vec![recv(&k), recv(&k)];
+        got.sort();
+        // Nothing reaches the second hop, even after the router answers.
+        b.set_read_timeout(Some(Duration::from_millis(2500))).unwrap();
+        let mut buf = [0u8; 2048];
+        assert!(b.recv(&mut buf).is_err(), "no INVITE after the CANCEL");
+        got
+    })
+    .await
+    .unwrap();
+    assert!(got[0].starts_with("SIP/2.0 200 OK\r\n") && got[0].contains("CSeq: 1 CANCEL"), "{got:?}");
+    assert!(got[1].starts_with("SIP/2.0 486 Busy Here\r\n") && got[1].contains("CSeq: 1 INVITE"), "{got:?}");
+    router_task.abort();
+}

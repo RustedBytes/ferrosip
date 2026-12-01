@@ -144,9 +144,7 @@ pub(super) fn fsr_reference() -> String {
                 Ret::Await(a) => format!("await → {} ({})", a.name, a.fields.iter().map(|(f, ..)| *f).collect::<Vec<_>>().join(", ")),
             };
             let mut wh = Vec::new();
-            // an awaitable call can't follow `await txn.relay`
-            let after = if matches!(s.ret, Ret::Await(_)) { 0 } else { ctx::FAILURE };
-            for (bit, name) in [(ctx::REQUEST, "route"), (after, "after await"), (ctx::REPLY, "on reply"), (ctx::EVENT, "event")] {
+            for (bit, name) in [(ctx::REQUEST, "route"), (ctx::FAILURE, "after await"), (ctx::REPLY, "on reply"), (ctx::EVENT, "event")] {
                 if s.allowed & bit != 0 {
                     wh.push(name);
                 }

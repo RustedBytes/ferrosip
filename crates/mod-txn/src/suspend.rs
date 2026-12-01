@@ -16,8 +16,11 @@ impl Tm {
     /// `suspend`, with `extra_ms` added to the timeout (the planned delay
     /// of `async_route` / `async_sleep`).
     pub fn suspend_for(&self, ctx: &mut Ctx<'_, '_>, extra_ms: u64) -> Result<TxnId, i32> {
-        if ctx.ext.iter().any(|e| e.is::<InFailure>() || e.is::<InBranchRoute>()) || ctx.msg.parse_headers(HdrFlags::VIA).is_err() {
+        if ctx.ext::<InBranchRoute>().is_some() || ctx.msg.parse_headers(HdrFlags::VIA).is_err() {
             return Err(-1);
+        }
+        if ctx.ext::<InFailure>().is_some() {
+            return self.suspend_in_failure(ctx, extra_ms);
         }
         let method = ctx.msg.method().unwrap_or(Method::Other);
         if matches!(method, Method::Ack | Method::Cancel) {
@@ -122,6 +125,56 @@ impl Tm {
         Ok(TxnId(skey))
     }
 
+    /// Suspend a failure context (an awaited call after `await txn.relay`,
+    /// or `t_suspend` in a `failure_route`): the best reply is held, not
+    /// sent, until `resume` runs the rest in the same failure context. Not
+    /// once the route relayed again or answered, nor after a 2xx went
+    /// upstream. Without a resume within the timeout the best reply goes
+    /// upstream, as if the route had done nothing.
+    fn suspend_in_failure(&self, ctx: &mut Ctx<'_, '_>, extra_ms: u64) -> Result<TxnId, i32> {
+        let Some(f) = ctx.ext::<InFailure>() else { return Err(-1) };
+        if f.added || f.replied {
+            return Err(-1);
+        }
+        let (skey, code, timeout, drop, tm_error) = (f.skey.clone(), f.code, f.timeout, f.drop, f.tm_error);
+        let reply = ctx.ext::<sip_core::module::FailureReply>().map_or_else(Vec::new, |r| r.0.clone());
+        let mut saved = self.save_script_state(ctx);
+        // A timer id of its own: a guard timer left from an earlier suspend
+        // of this transaction no longer matches it.
+        let mut tid = format!("fsusp.{}.", self.seq.fetch_add(1, Ordering::Relaxed)).into_bytes();
+        tid.extend_from_slice(&skey.0);
+        let tid: Box<[u8]> = tid.into();
+        let new_handle = self.seq.fetch_add(1, Ordering::Relaxed);
+        let res = self
+            .txns
+            .with(&skey, |t| {
+                if t.final_sent || t.upstream_canceled {
+                    return None;
+                }
+                saved.failure = Some(FailSnap { code, timeout, reply, count: t.branches.len(), step: t.step, drop, tm_error });
+                t.susp = Some(saved);
+                t.blind = t.blind.saturating_add(1);
+                if t.handle == 0 {
+                    t.handle = new_handle;
+                }
+                let fr = if t.method == Method::Invite { t.fr_inv } else { t.fr };
+                Some((t.handle, t.timer_id.replace(tid.clone()), fr))
+            })
+            .flatten();
+        let Some((h, old, fr)) = res else { return Err(-1) };
+        if let Some(o) = old {
+            self.by_branch.remove(&o);
+        }
+        self.by_branch.insert(tid.clone(), skey.clone());
+        self.handles.insert(h, skey.clone());
+        self.schedule(ctx.worker, suspend_timeout(extra_ms, fr), TimerKind::FinalResponse, &tid);
+        if let Some(f) = ctx.ext_get_mut::<InFailure>() {
+            f.suspended = true;
+        }
+        *ctx.ext_mut::<SuspendedHandle>() = SuspendedHandle(h);
+        Ok(TxnId(skey))
+    }
+
     pub(crate) fn save_script_state(&self, ctx: &mut Ctx<'_, '_>) -> Box<Suspended> {
         let arm = ctx.ext::<Arm>().map_or((None, None, None), |a| (a.failure, a.reply, a.branch));
         let fr = ctx.ext::<FrOverride>().map_or((None, None), |o| (o.fr_inv, o.fr));
@@ -137,6 +190,7 @@ impl Tm {
             arm,
             fr,
             rr: ctx.ext::<sip_core::rr::RecordRoute>().cloned(),
+            failure: None,
         })
     }
 
@@ -155,7 +209,7 @@ impl Tm {
     /// `CANCELed` meanwhile.
     pub fn resume(&self, id: &TxnId, f: impl FnOnce(&dyn sip_core::RouteRunner, &mut Ctx<'_, '_>)) -> bool {
         let (Some(net), Some(runner)) = (self.net().cloned(), self.hub.get().and_then(|h| h.runner()).cloned()) else { return false };
-        let Some(Some((saved, up, vars))) = self.txns.with(&id.0, |t| {
+        let Some(Some((mut saved, up, vars))) = self.txns.with(&id.0, |t| {
             if t.final_sent || t.upstream_canceled {
                 return None;
             }
@@ -183,6 +237,9 @@ impl Tm {
             ctx.ext.push(Box::new(rr));
         }
         ctx.ext.push(Box::new(vars));
+        if let Some(fs) = saved.failure.take() {
+            return self.resume_failure(id, fs, &mut ctx, &*runner, f);
+        }
         ctx.ext.push(Box::new(InResume { skey: id.0.clone(), added: false, replied: false, again: false }));
         ctx.ext.push(Box::new(sip_core::module::ReplyCapture(None)));
         let h = self.txns.with(&id.0, |t| t.handle).unwrap_or(0);
@@ -209,6 +266,48 @@ impl Tm {
             }
         });
         self.exec(io, &*net, 0, &mut |d, m| drop(net.send(d, m)), &mut |c| self.schedule_cmd(0, c));
+        true
+    }
+
+    /// The rest of a suspended failure context: the continuation runs as
+    /// the failure route did (it may relay again, reply, or await once
+    /// more), then the route's end settles as `run_failure` would.
+    fn resume_failure(
+        &self,
+        id: &TxnId,
+        fs: FailSnap,
+        ctx: &mut Ctx<'_, '_>,
+        runner: &dyn sip_core::RouteRunner,
+        f: impl FnOnce(&dyn sip_core::RouteRunner, &mut Ctx<'_, '_>),
+    ) -> bool {
+        let worker = ctx.worker;
+        ctx.ext.push(Box::new(InFailure {
+            skey: id.0.clone(),
+            code: fs.code,
+            timeout: fs.timeout,
+            added: false,
+            replied: false,
+            drop: fs.drop,
+            tm_error: fs.tm_error,
+            suspended: false,
+        }));
+        if let Some(g) = self.failure_reply_gate(&id.0, worker) {
+            ctx.ext.push(Box::new(g));
+        }
+        ctx.ext.push(Box::new(sip_core::module::FakedMsg));
+        ctx.ext.push(Box::new(sip_core::module::FailureReply(fs.reply)));
+        let h = self.txns.with(&id.0, |t| t.handle).unwrap_or(0);
+        ctx.ext.push(Box::new(SuspendedHandle(h)));
+        if sip_core::panic::catch(|| f(runner, ctx)).is_err() {
+            sip_core::elog!("tm: panic while resuming a failure route; sending the best reply");
+        }
+        let vars = ctx.ext::<TxnVars>().cloned().unwrap_or_default();
+        self.txns.with(&id.0, |t| t.vars = vars);
+        let Some((drop, tm_error, suspended)) = ctx.ext::<InFailure>().map(|f| (f.drop, f.tm_error, f.suspended)) else { return true };
+        if !suspended {
+            let net = ctx.net;
+            self.settle_failure(&id.0, Some((fs.count, fs.step, drop, tm_error)), net, worker);
+        }
         true
     }
 }

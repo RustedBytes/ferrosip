@@ -946,7 +946,7 @@ fn fixup_err(reg: &Registry, name: &str, args: &[Arg]) -> bool {
 }
 
 fn in_failure(code: u16, timeout: bool) -> InFailure {
-    InFailure { skey: (Arc::from(&b"k"[..]), Method::Invite), code, timeout, added: false, replied: false, drop: 3, tm_error: None }
+    InFailure { skey: (Arc::from(&b"k"[..]), Method::Invite), code, timeout, added: false, replied: false, drop: 3, tm_error: None, suspended: false }
 }
 
 #[test]

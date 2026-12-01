@@ -250,16 +250,16 @@ Each function is `namespace.name(…)`; the namespace is the module's ferrosip n
 
 | function | returns | where | calls | |
 |---|---|---|---|---|
-| `decide(context: Str = "")` | await → RouteDecision (ok, action, code, reason, uri, dst, error, ms) | route | `grpc_decide(…)` (grpc) | Ask the router service (`router`) what to do: `let d = await grpc.decide("inbound")`; its URI, next hop and headers are applied |
+| `decide(context: Str = "")` | await → RouteDecision (ok, action, code, reason, uri, dst, error, ms) | route, after await | `grpc_decide(…)` (grpc) | Ask the router service (`router`) what to do: `let d = await grpc.decide("inbound")`; its URI, next hop and headers are applied |
 
 ## http
 
 | function | returns | where | calls | |
 |---|---|---|---|---|
-| `get(url: Str, headers: Str = "", timeout?: Duration)` | await → HttpResponse (ok, status, reason, body, error, ms) | route | `http_async_get(…)` (http_async_client) | GET a URL without blocking: `let r = await http.get(url)`; headers are `Name: value` lines |
-| `post(url: Str, body: Str, content_type: Str = application/json, headers: Str = "", timeout?: Duration)` | await → HttpResponse (ok, status, reason, body, error, ms) | route | `http_async_post(…)` (http_async_client) | POST a body without blocking (JSON unless content_type says otherwise) |
+| `get(url: Str, headers: Str = "", timeout?: Duration)` | await → HttpResponse (ok, status, reason, body, error, ms) | route, after await | `http_async_get(…)` (http_async_client) | GET a URL without blocking: `let r = await http.get(url)`; headers are `Name: value` lines |
+| `post(url: Str, body: Str, content_type: Str = application/json, headers: Str = "", timeout?: Duration)` | await → HttpResponse (ok, status, reason, body, error, ms) | route, after await | `http_async_post(…)` (http_async_client) | POST a body without blocking (JSON unless content_type says otherwise) |
 | `reply(code: Int, reason: Str, content_type: Str, body: Str)` |  | event | `xhttp_reply(…)` (xhttp) | Answer the HTTP request being handled |
-| `request(method: Str, url: Str, body: Str = "", headers: Str = "", timeout?: Duration)` | await → HttpResponse (ok, status, reason, body, error, ms) | route | `http_async_request(…)` (http_async_client) | Any method without blocking |
+| `request(method: Str, url: Str, body: Str = "", headers: Str = "", timeout?: Duration)` | await → HttpResponse (ok, status, reason, body, error, ms) | route, after await | `http_async_request(…)` (http_async_client) | Any method without blocking |
 
 ## http_client
 
@@ -284,7 +284,7 @@ Each function is `namespace.name(…)`; the namespace is the module's ferrosip n
 
 | function | returns | where | calls | |
 |---|---|---|---|---|
-| `reserve(direction: "orig"\|"term" const, units: Int, incoming_trunk?: Str, outgoing_trunk?: Str)` | await → CcaResult (code) | route | `Ro_CCR("", …)` (ims_charging) | Ro CCR-Initial: `let r = await ims_charging.reserve("orig", 30)`; r.code 1 credit granted, -1 not (the transaction waits for the OCS) |
+| `reserve(direction: "orig"\|"term" const, units: Int, incoming_trunk?: Str, outgoing_trunk?: Str)` | await → CcaResult (code) | route, after await | `Ro_CCR("", …)` (ims_charging) | Ro CCR-Initial: `let r = await ims_charging.reserve("orig", 30)`; r.code 1 credit granted, -1 not (the transaction waits for the OCS) |
 
 ## ims_diameter_server
 
@@ -297,9 +297,9 @@ Each function is `namespace.name(…)`; the namespace is the module's ferrosip n
 
 | function | returns | where | calls | |
 |---|---|---|---|---|
-| `authorize(capabilities: Bool = 0 const)` | await → UarResult (code) | route | `I_perform_user_authorization_request("", …)` (ims_icscf) | Cx UAR for a REGISTER: `let r = await ims_icscf.authorize()`; r.code 1 ok, -2 user unknown, -3 identities don't match, -4 roaming not allowed, -1 error |
+| `authorize(capabilities: Bool = 0 const)` | await → UarResult (code) | route, after await | `I_perform_user_authorization_request("", …)` (ims_icscf) | Cx UAR for a REGISTER: `let r = await ims_icscf.authorize()`; r.code 1 ok, -2 user unknown, -3 identities don't match, -4 roaming not allowed, -1 error |
 | `drop_scscfs()` |  | route, after await | `I_scscf_drop(…)` (ims_icscf) | Forget the remaining candidate S-CSCFs |
-| `locate(originating: Bool = 0 const)` | await → LirResult (code) | route | `I_perform_location_information_request("", …)` (ims_icscf) | Cx LIR for the R-URI (or the caller with originating): r.code 1 ok, -2 user unknown, -3 not registered, -1 error |
+| `locate(originating: Bool = 0 const)` | await → LirResult (code) | route, after await | `I_perform_location_information_request("", …)` (ims_icscf) | Cx LIR for the R-URI (or the caller with originating): r.code 1 ok, -2 user unknown, -3 not registered, -1 error |
 | `select_scscf()` | Bool | route, after await | `I_scscf_select("0", …)` (ims_icscf) | Send to the next candidate S-CSCF (from the last UAR/LIR); false: none left |
 
 ## ims_ipsec_pcscf
@@ -321,7 +321,7 @@ Each function is `namespace.name(…)`; the namespace is the module's ferrosip n
 
 | function | returns | where | calls | |
 |---|---|---|---|---|
-| `authorize_media(direction: "orig"\|"term" const, subscription_id?: Str, subscription_type?: Int)` | await → AarResult (code) | route | `Rx_AAR("", …)` (ims_qos) | Rx AAR for the call's media: `let r = await ims_qos.authorize_media("orig")`; r.code 1 granted, -1 not (the transaction waits for the PCRF) |
+| `authorize_media(direction: "orig"\|"term" const, subscription_id?: Str, subscription_type?: Int)` | await → AarResult (code) | route, after await | `Rx_AAR("", …)` (ims_qos) | Rx AAR for the call's media: `let r = await ims_qos.authorize_media("orig")`; r.code 1 granted, -1 not (the transaction waits for the PCRF) |
 | `terminate_session()` | Bool | route, after await, on reply, event | `Rx_STR(…)` (ims_qos) | End this call's Rx session (false: there was none) |
 
 ## ims_registrar_pcscf

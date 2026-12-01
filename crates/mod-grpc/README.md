@@ -140,6 +140,14 @@ suspended and the SIP worker goes on with other messages. The decision's
 before the script continues. A header with a line break in its name or
 value is skipped.
 
+`grpc.decide` also works after `await txn.relay`, which makes failover
+external. When the first carrier answers 486 or 503, or doesn't answer,
+the transaction holds that reply and asks again, for example with
+`grpc.decide("failover {code}")`. The router picks the next hop, and
+`relay(msg)` sends the call there. The caller sees only the final
+outcome. A CANCEL while the router is deciding sends the held reply at
+once.
+
 The script reads the decision as `d.ok`, `d.action` (`continue`, `relay`,
 `reject`), `d.code`, `d.reason`, `d.uri`, `d.dst`, `d.error` and `d.ms`. A
 `.cfg` script reads the same values as `$grpc(name)`. When the router

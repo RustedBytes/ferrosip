@@ -24,6 +24,8 @@ pub enum RouteRoot {
     Request,
     /// `route[idx]`.
     Route(usize),
+    /// `failure_route[idx]` (an async call or `t_suspend` in it).
+    Failure(usize),
 }
 
 ///

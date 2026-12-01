@@ -52,7 +52,7 @@ impl Tm {
             if let Ok(mut msg) = parsed {
                 // After a 2xx went upstream, the code after `await` runs
                 // with the transaction already answered.
-                let failure = InFailure { skey: skey.clone(), code, timeout, added: false, replied: answered, drop: mode, tm_error: None };
+                let failure = InFailure { skey: skey.clone(), code, timeout, added: false, replied: answered, drop: mode, tm_error: None, suspended: false };
                 let mut ctx = Ctx::new(&mut msg, &mut lumps, &mut out, net, None, up, worker);
                 ctx.ext.push(Box::new(failure));
                 if let Some(g) = self.failure_reply_gate(skey, worker) {
@@ -73,12 +73,24 @@ impl Tm {
                 if sip_core::panic::catch(|| run(&mut ctx)).is_err() {
                     sip_core::elog!("tm: panic in failure_route; sending the best reply");
                 }
-                let (drop, tm_error) = ctx.ext::<InFailure>().map_or((mode, None), |f| (f.drop, f.tm_error));
-                after = Some((count, step, drop, tm_error));
+                let (drop, tm_error, suspended) = ctx.ext::<InFailure>().map_or((mode, None, false), |f| (f.drop, f.tm_error, f.suspended));
                 let vars = ctx.ext::<TxnVars>().cloned().unwrap_or_default();
                 self.txns.with(skey, |t| t.vars = vars);
+                // An awaited call: the route goes on (and settles) when resumed.
+                if suspended {
+                    return;
+                }
+                after = Some((count, step, drop, tm_error));
             }
         }
+        self.settle_failure(skey, after, net, worker);
+    }
+
+    /// The end of a failure context (the route, or the code after an
+    /// `await`): unless it answered, new branches decide, or the best reply
+    /// goes upstream (`after`: what `run_failure` recorded; None when the
+    /// route couldn't run).
+    pub(crate) fn settle_failure(&self, skey: &ServerKey, after: Option<AfterFailure>, net: &dyn Outbound, worker: usize) {
         let wait = self.wait_timer.load(Ordering::Relaxed);
         let mut io = Vec::new();
         self.txns.with(skey, |t| {

@@ -195,6 +195,22 @@ struct Suspended {
     arm: (Option<usize>, Option<usize>, Option<usize>),
     fr: (Option<u64>, Option<u64>),
     rr: Option<sip_core::rr::RecordRoute>,
+    /// Suspended in the failure context: what it resumes with.
+    failure: Option<FailSnap>,
+}
+
+/// A failure context suspended (an `await` after `await txn.relay`): the
+/// winning reply and the branches as they were, so the resumed script runs
+/// in the same failure context and the route's end settles as usual.
+struct FailSnap {
+    code: u16,
+    timeout: bool,
+    reply: Vec<u8>,
+    /// Branches and the last relay's first branch before the route.
+    count: usize,
+    step: usize,
+    drop: u8,
+    tm_error: Option<(u16, &'static str)>,
 }
 
 /// Present after `t_newtran` created the request's transaction: relaying
@@ -348,6 +364,8 @@ struct InFailure {
     /// The last relay error in the route (Kamailio's `tm_error`): the reply
     /// when the replies were dropped and no branch was added.
     tm_error: Option<(u16, &'static str)>,
+    /// The route suspended (an awaited call): it settles when resumed.
+    suspended: bool,
 }
 
 /// A request-route relay failed in tm's forwarding (Kamailio:

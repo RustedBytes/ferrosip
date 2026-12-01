@@ -240,6 +240,12 @@ impl Tm {
                 if t.branches.is_empty() {
                     t.susp = None;
                     t.local_final(487, "Request Terminated", wait, &mut io);
+                } else if t.susp.as_ref().is_some_and(|s| s.failure.is_some()) {
+                    // Its failure context waits for an awaited call: the
+                    // caller gave up, so the best reply (487) goes now.
+                    t.susp = None;
+                    t.in_failure = false;
+                    t.send_best(wait, &mut io);
                 }
             }
         });

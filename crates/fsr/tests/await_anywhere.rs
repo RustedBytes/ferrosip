@@ -31,7 +31,10 @@ fn env() -> Env {
             sig("t_newtran", "create", &[], Ret::Bool, "").allowed(ctx::REQUEST),
         ],
     );
-    e.add("http", [sig("http_async_get", "get", URL, Ret::Await(&RESP), "")]);
+    e.add(
+        "http",
+        [sig("http_async_get", "get", URL, Ret::Await(&RESP), ""), sig("http_async_first", "first_only", URL, Ret::Await(&RESP), "").allowed(ctx::REQUEST)],
+    );
     e.add("log", [sig("xlog", "info", TEXT, Ret::Void, "").fixed(&["L_INFO"]).allowed(ctx::ANY)]);
     e
 }
@@ -366,7 +369,7 @@ route main(msg: Request) {
     let r = await http.get("http://svc")
     let s = r.stauts
     let res = await txn.relay(msg)
-    let q = await http.get("http://svc")
+    let q = await http.first_only("http://svc")
     drop
 }
 "#,
@@ -375,8 +378,37 @@ route main(msg: Request) {
         "t.fsr:3:10: http.get() waits for its result: `let r = await http.get(…)`",
         "t.fsr:4:19: this call doesn't wait (it gives nothing): drop the `await`",
         "t.fsr:6:15: a HttpResponse has no \"stauts\" (did you mean \"status\"?)",
-        "t.fsr:8:19: after `await txn.relay` the request is relayed: nothing else can be awaited",
+        "t.fsr:8:24: http.first_only() can't be used after an `await`",
     ] {
         assert!(e.contains(want), "missing {want:?} in:\n{e}");
     }
+}
+
+/// After `await txn.relay` a call allowed in the failure context may be
+/// awaited too (failover asking a service for the next hop), then relayed
+/// again.
+#[test]
+fn await_after_a_failed_relay_asks_and_relays_again() {
+    let cfg = lower(
+        r#"import http
+route main(msg: Request) {
+    let res = await txn.relay(msg)
+    let code = 408
+    match res {
+        Final(r) if r.code < 300 => exit
+        Final(r) => {
+            code = r.code
+        }
+        Timeout => {}
+    }
+    let next = await http.get("http://svc/next?code={code}")
+    if next.ok && next.status == 200 {
+        msg.dst_uri = next.body
+        txn.relay(msg)
+    }
+    reply(503)
+}
+"#,
+    );
+    has(&cfg, &["t_relay_await(", "http_async_get(\"http://svc/next?code=$avp(l__main__code)\"", "$du = $avp(l__main__next__body);"]);
 }

@@ -373,8 +373,29 @@ Rules:
 - after an `await` (also after an `if` that may have awaited) only what is
   allowed after the final can be called, and `reply()` answers the
   transaction;
-- after `await txn.relay` nothing else can be awaited (the request is
-  relayed).
+- after a negative final, the code after `await txn.relay` may await
+  another call (`http.get`, `grpc.decide`…): the transaction waits again,
+  holding the best reply, and the code goes on in the same failure
+  context. It can then relay again or reply. If it doesn't, the best
+  reply goes upstream. That reply also goes upstream if the call never
+  comes back within the transaction's timeout, or if the caller CANCELs
+  meanwhile. After a 2xx went upstream, an awaited call doesn't wait: its
+  result says it couldn't (`ok` false).
+
+```rust
+let res = await txn.relay(msg, timeout: 5s)
+let code = 408
+match res {
+    Final(r) if r.code < 300 => exit
+    Final(r) => { code = r.code }
+    Timeout => {}
+}
+let next = await grpc.decide("failover {code}")   // your router picks the next carrier
+if next.ok && next.action == "relay" {
+    relay(msg)
+}
+reply(ServiceUnavailable)
+```
 
 Values kept across `await`: `let` locals, parameters and loop variables
 (they belong to the transaction). Message changes made before it (R-URI,

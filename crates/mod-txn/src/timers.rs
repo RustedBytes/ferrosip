@@ -13,6 +13,14 @@ impl Tm {
         let wait = self.wait_timer.load(Ordering::Relaxed);
         self.txns.with(&skey, |t| {
             if t.timer_id.as_deref() == Some(&*cmd.branch) {
+                // A failure context nobody resumed: as if the route had
+                // done nothing, the best reply goes upstream.
+                if !t.final_sent && t.susp.as_ref().is_some_and(|s| s.failure.is_some()) {
+                    t.susp = None;
+                    t.in_failure = false;
+                    t.send_best(wait, io);
+                    return;
+                }
                 // Suspended too long (nobody resumed it, or the resumed
                 // script neither relayed nor replied).
                 if t.branches.is_empty() && !t.final_sent {

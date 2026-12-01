@@ -53,9 +53,9 @@ impl Compiler<'_> {
         let relay = matches!(&inner.kind, ExprKind::Call(c, _) if matches!(&c.kind, ExprKind::Ident(n) if n == "relay")
             || matches!(&c.kind, ExprKind::Field(b, m) if matches!(&b.kind, ExprKind::Ident(ns) if ns == "txn") && m.text == "relay"));
         if !relay {
-            if fx.ctx & ctx::FAILURE != 0 {
-                self.err(fx.src, inner.span, "after `await txn.relay` the request is relayed: nothing else can be awaited");
-            }
+            // After `await txn.relay` (the failure context) the transaction
+            // waits again: whether the call may run there is its signature's
+            // business (`allowed`), checked with the call.
             let ExprKind::Call(callee, args) = &inner.kind else {
                 self.err(fx.src, inner.span, "`await` takes a call: await txn.relay(msg), await http.get(url)…");
                 return;

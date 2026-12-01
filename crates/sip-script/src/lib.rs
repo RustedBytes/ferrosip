@@ -574,6 +574,7 @@ impl Engine {
         match root {
             RouteRoot::Request => Some(&self.request_route),
             RouteRoot::Route(i) => self.routes.get(*i).map(Vec::as_slice),
+            RouteRoot::Failure(i) => self.failure_routes.get(*i).map(Vec::as_slice),
         }
     }
 
@@ -788,7 +789,9 @@ fn binop(op: BinOp, x: Val, y: Val) -> Val {
 impl RouteRunner for Engine {
     fn run_failure(&self, idx: usize, ctx: &mut Ctx<'_, '_>) {
         if let Some(r) = self.failure_routes.get(idx) {
-            self.run(r, ctx);
+            // A suspending call (async, `t_suspend`): it resumes here.
+            let f = self.run(r, ctx);
+            self.settle(f, RouteRoot::Failure(idx), ctx);
         }
     }
 

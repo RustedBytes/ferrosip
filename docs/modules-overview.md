@@ -510,7 +510,8 @@ router = "http://127.0.0.1:50052"   # for grpc.decide
   `.proto`.
 - **`await grpc.decide(context)`:** your own `Router` service picks the
   request URI, next hop, extra headers, or a rejection. The transaction
-  waits, and the worker doesn't.
+  waits, and the worker doesn't. After a failed `await txn.relay` it picks
+  the next carrier (external failover).
 - **Security:** an admin and a read-only bearer token, TLS, and mutual TLS.
 - **Shutdown:** health turns `NOT_SERVING` as soon as ferrosip starts
   draining, so probes move traffic away before it exits.

@@ -266,7 +266,7 @@ impl Module for Grpc {
                 Ret::Await(&DECISION),
                 "Ask the router service (`router`) what to do: `let d = await grpc.decide(\"inbound\")`; its URI, next hop and headers are applied",
             )
-            .allowed(fctx::REQUEST),
+            .allowed(fctx::REQUEST | fctx::FAILURE),
         ])
     }
 
