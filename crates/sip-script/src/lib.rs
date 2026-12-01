@@ -172,6 +172,11 @@ enum Flow {
     Break,
     /// A function suspended the message (`AsyncPending` in the Ctx).
     Suspend(Box<Susp>),
+    /// An expression failed (`5 == "abc"`). As in Kamailio, the statement
+    /// it is in decides: an `if` takes its else branch, a `while` stops, a
+    /// `switch` goes to `default`, an assignment changes nothing. It never
+    /// leaves the block.
+    Eval,
 }
 
 /// Where a suspended script continues, built while unwinding: one frame
@@ -467,6 +472,28 @@ impl Engine {
         self.run_from(acts, 0, ctx)
     }
 
+    /// A `switch` (action `i`) on `v`: from the first case equal to it, else
+    /// `default`, falling through until `break`. `None`: the value failed
+    /// to evaluate, so `default` (Kamailio).
+    fn run_switch(&self, cases: &[(Option<Val>, Vec<Act>)], v: Option<&Val>, i: usize, ctx: &mut Ctx<'_, '_>) -> Flow {
+        let hit = |l: &Option<Val>| v.zip(l.as_ref()).is_some_and(|(v, l)| equal(v, l) == Some(true));
+        let start = cases.iter().position(|(l, _)| hit(l)).or_else(|| cases.iter().position(|(l, _)| l.is_none()));
+        let mut f = Flow::Next;
+        if let Some(s) = start {
+            for (k, (_, body)) in cases.iter().enumerate().skip(s) {
+                match self.run(body, ctx) {
+                    Flow::Next => {}
+                    Flow::Break => break,
+                    x => {
+                        f = nest(x, i, k);
+                        break;
+                    }
+                }
+            }
+        }
+        f
+    }
+
     /// Run `acts` from action `start` (indices stay those of `acts`, so a
     /// suspension records where it really is).
     fn run_from(&self, acts: &[Act], start: usize, ctx: &mut Ctx<'_, '_>) -> Flow {
@@ -479,11 +506,12 @@ impl Engine {
                     None => Flow::Return(1),
                     Some(e) => match self.eval(e, ctx) {
                         Ok(v) => Flow::Return(return_code(v.as_int().unwrap_or(0))),
+                        Err(Flow::Eval) => Flow::Return(-1),
                         Err(f) => f,
                     },
                 },
                 Act::Eval(e) => match self.eval(e, ctx) {
-                    Ok(_) => Flow::Next,
+                    Ok(_) | Err(Flow::Eval) => Flow::Next,
                     Err(f) => f,
                 },
                 Act::Assign(pv, e) => match self.eval(e, ctx) {
@@ -493,12 +521,13 @@ impl Engine {
                         }
                         Flow::Next
                     }
+                    Err(Flow::Eval) => Flow::Next,
                     Err(f) => f,
                 },
                 Act::If(c, t, e) => match self.truth(c, ctx) {
+                    Err(Flow::Eval) | Ok(false) => nest(self.run(e, ctx), i, 1),
                     Err(f) => f,
                     Ok(true) => nest(self.run(t, ctx), i, 0),
-                    Ok(false) => nest(self.run(e, ctx), i, 1),
                 },
                 Act::While(c, body) => {
                     let mut f = Flow::Next;
@@ -508,11 +537,11 @@ impl Engine {
                             break;
                         }
                         match self.truth(c, ctx) {
+                            Err(Flow::Eval) | Ok(false) => break,
                             Err(x) => {
                                 f = x;
                                 break;
                             }
-                            Ok(false) => break,
                             Ok(true) => {}
                         }
                         match self.run(body, ctx) {
@@ -527,25 +556,9 @@ impl Engine {
                     f
                 }
                 Act::Switch(v, cases) => match self.eval(v, ctx) {
+                    Err(Flow::Eval) => self.run_switch(cases, None, i, ctx),
                     Err(f) => f,
-                    Ok(v) => {
-                        let start =
-                            cases.iter().position(|(l, _)| l.as_ref().is_some_and(|l| equal(&v, l))).or_else(|| cases.iter().position(|(l, _)| l.is_none()));
-                        let mut f = Flow::Next;
-                        if let Some(s) = start {
-                            for (k, (_, body)) in cases.iter().enumerate().skip(s) {
-                                match self.run(body, ctx) {
-                                    Flow::Next => {}
-                                    Flow::Break => break,
-                                    x => {
-                                        f = nest(x, i, k);
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                        f
-                    }
+                    Ok(v) => self.run_switch(cases, Some(&v), i, ctx),
                 },
             };
             // The innermost block sees the plain `exit` of a suspending
@@ -738,24 +751,31 @@ impl Engine {
             }
             CExpr::Bin(op, a, b) => {
                 let (x, y) = (self.eval(a, ctx)?, self.eval(b, ctx)?);
+                if matches!(op, BinOp::Eq | BinOp::Ne) && equal(&x, &y).is_none() {
+                    sip_core::elog!("script: comparing {x} with {y:?}: not a number, the expression fails");
+                    return Err(Flow::Eval);
+                }
                 binop(*op, x, y)
             }
         })
     }
 }
 
-/// `==` semantics: integers compare numerically (a string that parses as an
-/// integer counts), otherwise as strings. `$null` (unset) takes the other
-/// side's type, as in Kamailio (rvalue.c): it equals "", 0 and `$null`.
-/// `defined x` tells an unset value from an empty one.
-fn equal(x: &Val, y: &Val) -> bool {
-    match (x, y) {
-        (Val::Null, Val::Null) => true,
-        (Val::Null, Val::Int(a)) | (Val::Int(a), Val::Null) => *a == 0,
-        (Val::Null, v) | (v, Val::Null) => v.as_str().is_empty(),
-        (Val::Int(a), b) | (b, Val::Int(a)) if b.as_int().is_some() => Some(*a) == b.as_int(),
+/// `==` as in Kamailio (rvalue.c): the left operand's type decides. An
+/// integer on the left compares numerically, the right converted ("" and
+/// `$null` are 0; `None` when it isn't a number: the expression fails). A
+/// string on the left compares as strings. `$null` (unset) on the left
+/// takes the right's type: it equals "", 0 and `$null`. `defined x` tells
+/// an unset value from an empty one.
+fn equal(x: &Val, y: &Val) -> Option<bool> {
+    Some(match (x, y) {
+        (Val::Null, Val::Int(b)) => *b == 0,
+        (Val::Null, v) => v.as_str().is_empty(),
+        (Val::Int(a), Val::Null) => *a == 0,
+        (Val::Int(a), Val::Str(b)) if b.is_empty() => *a == 0,
+        (Val::Int(a), b) => *a == b.as_int()?,
         _ => x.as_str() == y.as_str(),
-    }
+    })
 }
 
 /// A route's `return(n)` code. Kamailio's are C `int`s: an out-of-range value
@@ -777,8 +797,9 @@ fn binop(op: BinOp, x: Val, y: Val) -> Val {
     let b = |v: bool| Val::Int(i64::from(v));
     let (a, c) = (x.as_int().unwrap_or(0), y.as_int().unwrap_or(0));
     match op {
-        BinOp::Eq => b(equal(&x, &y)),
-        BinOp::Ne => b(!equal(&x, &y)),
+        // A failed comparison (`None`) is caught before (`Flow::Eval`).
+        BinOp::Eq => b(equal(&x, &y) == Some(true)),
+        BinOp::Ne => b(equal(&x, &y) == Some(false)),
         BinOp::Lt => b(cmp().is_lt()),
         BinOp::Gt => b(cmp().is_gt()),
         BinOp::Le => b(cmp().is_le()),
@@ -1174,11 +1195,25 @@ mod tests {
     #[test]
     fn value_semantics() {
         let s = |x: &str| Val::Str(x.into());
-        assert!(equal(&Val::Int(5), &s("5")));
-        assert!(equal(&Val::Null, &s("")), "unset reads as \"\" (Kamailio)");
-        assert!(equal(&s(""), &Val::Null));
-        assert!(equal(&Val::Null, &Val::Int(0)) && equal(&Val::Int(0), &Val::Null));
-        assert!(!equal(&Val::Null, &s("0")) && !equal(&Val::Null, &s("abc")) && !equal(&Val::Null, &Val::Int(5)));
+        let eq = |x: &Val, y: &Val| equal(x, y);
+        // Kamailio's table (rvalue.c), rows the left operand.
+        let (null, int) = (Val::Null, Val::Int);
+        let cols = [null.clone(), s(""), s("abc"), s("0"), int(0), int(5)];
+        let rows: [(Val, [Option<bool>; 6]); 6] = [
+            (null.clone(), [Some(true), Some(true), Some(false), Some(false), Some(true), Some(false)]),
+            (s(""), [Some(true), Some(true), Some(false), Some(false), Some(false), Some(false)]),
+            (s("abc"), [Some(false), Some(false), Some(true), Some(false), Some(false), Some(false)]),
+            (s("0"), [Some(false), Some(false), Some(false), Some(true), Some(true), Some(false)]),
+            (int(0), [Some(true), Some(true), None, Some(true), Some(true), Some(false)]),
+            (int(5), [Some(false), Some(false), None, Some(false), Some(false), Some(true)]),
+        ];
+        for (l, want) in &rows {
+            for (r, w) in cols.iter().zip(want) {
+                assert_eq!(eq(l, r), *w, "{l:?} == {r:?}");
+            }
+        }
+        assert_eq!(eq(&int(5), &s("05")), Some(true), "int left: numeric");
+        assert_eq!(eq(&s("05"), &int(5)), Some(false), "string left: \"05\" vs \"5\"");
         assert_eq!(binop(BinOp::Add, Val::Int(2), Val::Int(3)), Val::Int(5));
         assert_eq!(binop(BinOp::Add, s("sip:"), s("bob")), s("sip:bob"));
         assert_eq!(binop(BinOp::Add, s("n"), Val::Int(1)), s("n1"));

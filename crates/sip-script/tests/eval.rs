@@ -175,6 +175,27 @@ fn variable_assignment() {
     assert_eq!(got, ["var 2", "unset [0]", "avp two one two,one", "avp after delete one", "xavp 1 2", "xavp front new [] 2"]);
 }
 
+/// `5 == "abc"` fails, as in Kamailio: an if takes its else branch (for
+/// `!=` too), a while stops, a switch goes to default, an assignment
+/// changes nothing, and the route goes on.
+#[test]
+fn a_failed_comparison_is_neither_true_nor_false() {
+    let got = run(r#"request_route {
+        $var(s) = "abc";
+        $var(n) = 5;
+        if ($var(n) == $var(s)) { note("eq"); } else { note("eq: else"); }
+        if ($var(n) != $var(s)) { note("ne"); } else { note("ne: else"); }
+        if (!($var(n) == $var(s))) { note("not"); } else { note("not: else"); }
+        while ($var(n) != $var(s)) { note("loop"); break; }
+        switch ($var(n) == $var(s)) { case 0: note("case 0"); break; default: note("default"); }
+        $var(r) = 7;
+        $var(r) = $var(n) == $var(s);
+        note("r $var(r)");
+        if ("5" == $var(n) && $var(n) == "05" && "05" != $var(n)) { note("left decides"); }
+    }"#);
+    assert_eq!(got, ["eq: else", "ne: else", "not: else", "default", "r 7", "left decides"]);
+}
+
 /// An empty AVP equals `$null` (Kamailio); `defined` tells them apart.
 #[test]
 fn defined_tells_unset_from_empty() {
