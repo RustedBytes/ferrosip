@@ -313,9 +313,9 @@ mod tests {
             ("a.b[1]", 1, r#"{"c":"x"}"#),
             ("e", 1, "[]"),
             ("0", 1, "zero"),
-            ("a.b[2]", -1, ""),
-            ("a.missing", -1, ""),
-            ("s.x", -1, ""),
+            ("a.b[2]", -1, "0"),
+            ("a.missing", -1, "0"),
+            ("s.x", -1, "0"),
         ];
         for &(path, rc, out) in cases {
             let (got_rc, got, _) = run("jansson_get", &[path, DOC, "$var(out)"], None);
@@ -332,12 +332,12 @@ mod tests {
     #[test]
     fn jansson_get_of_null_sets_null() {
         let (rc, out, _) = run("jansson_get", &["a.z", DOC, "$var(out)"], None);
-        assert_eq!((rc, out.as_str()), (1, ""));
+        assert_eq!((rc, out.as_str()), (1, "0"), "$null in a $var reads as 0");
     }
 
     #[test]
     fn jansson_array_size_counts_arrays_only() {
-        let cases: &[(&str, i32, &str)] = &[("a.b", 1, "2"), ("e", 1, "0"), ("s", -1, ""), ("a", -1, ""), ("nope", -1, "")];
+        let cases: &[(&str, i32, &str)] = &[("a.b", 1, "2"), ("e", 1, "0"), ("s", -1, "0"), ("a", -1, "0"), ("nope", -1, "0")];
         for &(path, rc, out) in cases {
             let (got_rc, got, _) = run("jansson_array_size", &[path, DOC, "$var(out)"], None);
             assert_eq!((got_rc, got.as_str()), (rc, out), "{path}");
@@ -372,10 +372,10 @@ mod tests {
             ("string", "b.c", "v", Some(r#"{"b":5}"#), 1, r#"{"b":{"c":"v"}}"#),
             ("string", "a", "v", Some("not json"), 1, r#"{"a":"v"}"#),
             ("integer", "a", "x1", Some(r#"{"a":1}"#), -1, r#"{"a":1}"#),
-            ("real", "a", "nan?", None, -1, ""),
-            ("object", "a", "{", None, -1, ""),
-            ("decimal", "a", "1", None, -1, ""),
-            ("string", "l.99999999", "x", None, -1, ""),
+            ("real", "a", "nan?", None, -1, "0"),
+            ("object", "a", "{", None, -1, "0"),
+            ("decimal", "a", "1", None, -1, "0"),
+            ("string", "l.99999999", "x", None, -1, "0"),
         ];
         for &(ty, path, value, before, rc, after) in cases {
             let (got_rc, _, doc) = run("jansson_set", &[ty, path, value, "$var(doc)"], before);

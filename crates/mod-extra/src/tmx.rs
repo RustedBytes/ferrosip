@@ -150,7 +150,7 @@ impl UacRedirect {
         if n > 0 {
             let first = ctx.branches.remove(0);
             ctx.new_ruri = Some(first.uri);
-            ctx.dst = None;
+            ctx.set_dst(None);
             ctx.ruri_q = first.q;
             i32::try_from(n).unwrap_or(i32::MAX)
         } else {

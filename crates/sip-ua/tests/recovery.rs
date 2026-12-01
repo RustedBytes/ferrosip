@@ -249,6 +249,51 @@ fn invalid_incompatible_and_stale_records_are_refused_without_panic() {
 }
 
 #[test]
+fn a_record_under_the_wrong_key_or_a_duplicated_dialog_is_not_restored_twice() {
+    let mut net = durable_pair(1_800);
+    let (a, _) = establish(&mut net);
+    let state = net.nodes[A].journal.as_ref().unwrap().state().unwrap();
+    let cfg = net.nodes[A].cfg.clone();
+    let restore = |s: &StateRecord| {
+        UaEngine::restore(cfg.clone(), Box::new(SeededEntropy::new(9)), IdAllocator::new(), s, &RestoreOptions::default(), 0, 1_900_000_000_000).unwrap()
+    };
+    let json: sip_core::serde_json::Value = sip_core::serde_json::from_str(&state.to_json().unwrap()).unwrap();
+    let rec = json["legs"][a.0.to_string()].clone();
+    assert!(!rec.is_null(), "{json}");
+
+    // The same dialog under a second key: one leg is restored, the copy is a
+    // conflict or a mismatch, never a second live leg for one dialog.
+    let mut dup = json.clone();
+    dup["legs"]["999999"] = rec.clone();
+    let (e, rep) = restore(&StateRecord::from_json(&dup.to_string()).unwrap());
+    assert_eq!(rep.restored(), vec![a], "{rep:?}");
+    assert!(e.snapshot(a).is_some());
+    assert!(rep.legs.iter().any(|l| matches!(l, RestoredLeg::Corrupt { leg: 999_999, .. } | RestoredLeg::Conflicted { .. })), "the copy is reported: {rep:?}");
+
+    // Only the copy, under the wrong key: refused (its id isn't the key).
+    let mut moved = json.clone();
+    moved["legs"] = sip_core::serde_json::json!({ "999999": rec });
+    let (e, rep) = restore(&StateRecord::from_json(&moved.to_string()).unwrap());
+    assert!(rep.restored().is_empty(), "{rep:?}");
+    assert!(matches!(rep.legs.as_slice(), [RestoredLeg::Corrupt { leg: 999_999, reason }] if reason.contains("record holds")), "{rep:?}");
+    assert!(e.snapshot(a).is_none());
+
+    // An older epoch than the state's is refused even without takeover.
+    let mut newer = state.clone();
+    newer.epoch = 5;
+    let r = UaEngine::restore(
+        cfg.clone(),
+        Box::new(SeededEntropy::new(9)),
+        IdAllocator::new(),
+        &newer,
+        &RestoreOptions { epoch: 4, ..RestoreOptions::default() },
+        0,
+        1,
+    );
+    assert!(matches!(r.err(), Some(RestoreError::StaleEpoch { state: 5, offered: 4 })));
+}
+
+#[test]
 fn storage_failure_halts_the_engine_before_any_effect() {
     let mut net = Net::new();
     net.add_durable("10.0.0.1:5060", 1, |c| c);

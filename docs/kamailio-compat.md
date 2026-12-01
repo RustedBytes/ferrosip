@@ -76,7 +76,8 @@ excluded) at kamailio/kamailio `b6505a67`:
     `UDP`/`TCP`/`TLS`/`WS`/`WSS`/`INET`/`INET6`;
   - `loadmodule "/path/x.so"`;
   - `modparam("a|b", …)`;
-  - `yes`/`no`/`on`/`off` as integers.
+  - `yes`/`no`/`on`/`off` as integers;
+  - a `$var(x)` never assigned, or assigned `$null`, reads as `0`.
 - **Built-in modules**: `ctl`, `cfg_rpc`, `xmlrpc`, `mi_fifo`, the `db_*`
   drivers, `tls`, `websocket`, `kemix` and `debugger` load as no-ops,
   because ferrosip does their job natively. `modparam("tls", …)` maps to

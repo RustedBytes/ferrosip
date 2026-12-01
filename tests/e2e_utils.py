@@ -135,8 +135,12 @@ request_route {
         $var(r) = "";
         $var(x) = 5;
         if (pv_isset("$var(x)") && is_int("$var(x)") && typeof("$var(x)", "int")) { $var(r) = "int "; }
+        # As in Kamailio: an unset $var is 0 (still set); an unset $avp is gone.
         pv_unset("$var(x)");
-        if (!pv_isset("$var(x)")) { $var(r) = $var(r) + "unset "; }
+        if (pv_isset("$var(x)") && $var(x) == 0) { $var(r) = $var(r) + "zero "; }
+        $avp(x) = 1;
+        pv_unset("$avp(x)");
+        if (!pv_isset("$avp(x)")) { $var(r) = $var(r) + "unset "; }
         $var(s) = "abc";
         if (typeof("$var(s)", "str") && not_empty("$var(s)")) { $var(r) = $var(r) + "str "; }
         xavp_params_explode("a=1;b=two", "xp");
@@ -246,7 +250,7 @@ def main():
         r = first(ask(msg("OPTIONS", "kex")))
         check("kex: sflags, setdsturi/resetdsturi, pv_printf", r == "SIP/2.0 200 sflag dst=sip:127.0.0.1:5802 reset pp-kex", r)
         r = first(ask(msg("OPTIONS", "pvm")))
-        check("pv: pv_isset/unset, is_int, typeof, not_empty, xavp_params_explode", r == "SIP/2.0 200 int unset str two", r)
+        check("pv: pv_isset/unset, is_int, typeof, not_empty, xavp_params_explode", r == "SIP/2.0 200 int zero unset str two", r)
 
         # sanity
         r = ask(msg("MESSAGE", "x", cseq_method="INVITE"))

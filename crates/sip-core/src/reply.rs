@@ -27,7 +27,9 @@ pub fn build_reply_body(req: &mut Msg<'_>, code: u16, reason: &str, extra: &[u8]
             }
             HdrKind::To => {
                 out.extend_from_slice(buf.get(h.start..h.end).unwrap_or_default());
-                let has_tag = h.body.windows(5).any(|w| w.eq_ignore_ascii_case(b";tag="));
+                // The header's own `tag` parameter (not one inside `<…>`;
+                // whitespace may surround the `;`).
+                let has_tag = sip_parser::uri::param(sip_parser::uri::name_addr(h.body).1, b"tag").is_some();
                 // Kamailio's sl (sl_funcs.c): a To-tag from 180 on.
                 if code >= 180 && !has_tag {
                     // Deterministic To-tag so a retransmitted request gets an
@@ -120,10 +122,14 @@ Content-Length: 0\r\n\r\n",
         assert_eq!(reply(REQ, 486, "", None), reply(REQ, 486, "", None), "a retransmission gets the same reply");
         let other = REQ.replace("call-1", "call-2");
         assert_ne!(to_line(&reply(&other, 486, "", None)), to_line(&reply(REQ, 486, "", None)), "the tag follows the Call-ID");
-        for existing in ["To: <sip:bob@example.com>;tag=abc", "To: <sip:bob@example.com>;TAG=abc"] {
+        // `; tag=` with whitespace around the `;` is a tag too (RFC 3261 SEMI = SWS ";" SWS).
+        for existing in ["To: <sip:bob@example.com>;tag=abc", "To: <sip:bob@example.com>;TAG=abc", "To: <sip:bob@example.com> ; tag=abc"] {
             let req = REQ.replace("To: <sip:bob@example.com>", existing);
             assert_eq!(to_line(&reply(&req, 200, "", None)), existing, "an existing tag is kept");
         }
+        // A `tag` URI parameter inside the brackets is not the header's tag.
+        let uri_param = REQ.replace("To: <sip:bob@example.com>", "To: <sip:bob@example.com;tag=u>");
+        assert_eq!(to_line(&reply(&uri_param, 486, "", None)), format!("To: <sip:bob@example.com;tag=u>;tag={}", tag("call-1")));
         let compact = REQ.replace("To: <sip:bob@example.com>", "t: <sip:bob@example.com>");
         assert_eq!(to_line(&reply(&compact, 200, "", None)), format!("t: <sip:bob@example.com>;tag={}", tag("call-1")), "compact form");
     }

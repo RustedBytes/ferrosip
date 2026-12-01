@@ -1020,6 +1020,43 @@ mod tests {
     use super::*;
 
     #[test]
+    fn destinations_load_from_a_file_or_a_database() {
+        let d = std::env::temp_dir().join(format!("ferrosip-ds-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        // Kamailio dbtext; out-of-range setid / flags / priority rows are skipped.
+        std::fs::write(
+            d.join("dispatcher"),
+            "id(int,auto) setid(int) destination(string) flags(int) priority(int) attrs(string,null)\n\
+             1:1:sip\\:10.0.0.1\\:5060:0:5:weight=50\n\
+             2:1:sip\\:10.0.0.2:0:0:\n\
+             3:1:sip\\:10.0.0.3:300:0:\n\
+             4:9999999999:sip\\:10.0.0.4:0:0:\n",
+        )
+        .unwrap();
+        let ds = Dispatcher::default();
+        assert!(ds.load_rows().unwrap_err().contains("set list_file or db_url"));
+        ds.set_param("db_url", &Arg::Str(format!("text://{}", d.display()))).unwrap();
+        let rows = ds.load_rows().unwrap();
+        assert_eq!(rows, [(1, "sip:10.0.0.1:5060".to_string(), 0, 5, "weight=50".to_string()), (1, "sip:10.0.0.2".to_string(), 0, 0, String::new())]);
+        ds.set_param("table_name", &Arg::Str("nope".into())).unwrap();
+        assert!(ds.load_rows().is_err(), "a missing table");
+        // A list file wins over the database.
+        std::fs::write(d.join("list"), "2 sip:10.0.0.9 0 1\n").unwrap();
+        ds.set_param("list_file", &Arg::Str(d.join("list").display().to_string())).unwrap();
+        assert_eq!(ds.load_rows().unwrap(), [(2, "sip:10.0.0.9".to_string(), 0, 1, String::new())]);
+        ds.set_param("list_file", &Arg::Str(d.join("missing").display().to_string())).unwrap();
+        assert!(ds.load_rows().unwrap_err().contains("list_file"));
+        let _ = std::fs::remove_dir_all(&d);
+        // Parameters out of range are refused or clamped.
+        assert!(ds.set_param("ds_ping_reply_codes", &Arg::Str("class=700".into())).is_err());
+        assert!(ds.set_param("ds_ping_reply_codes", &Arg::Str("code".into())).is_err());
+        assert!(ds.set_param("ds_ping_reply_codes", &Arg::Str("level=2".into())).is_err());
+        assert!(ds.set_param("ds_ping_reply_codes", &Arg::Str("code=404; class=2".into())).is_ok());
+        assert_eq!(*lock(&ds.reply_codes), [(404, 404), (200, 299)]);
+    }
+
+    #[test]
     fn list_format() {
         let r = parse_list("# c\n1 sip:a.example:5060 0 10 weight=50;duid=a\n\n2 sip:b 8\n").unwrap();
         assert_eq!(r.len(), 2);

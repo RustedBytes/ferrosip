@@ -100,3 +100,25 @@ fn a_test_file_named_on_the_command_line_is_compiled_with_the_routing() {
     assert_eq!(run(&d, &["extra_test.fsr", "--filter", "another"]), (true, "ok    from another file\n\n1 passed, 0 failed".to_string()));
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// `ferrosip test` opens no sockets: a module that serves HTTP (here the
+/// Prometheus exporter) is loaded but not started, so a port already in
+/// use elsewhere doesn't fail the tests.
+#[test]
+fn tests_run_while_the_exporters_port_is_taken() {
+    let busy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = busy.local_addr().unwrap().port();
+    let d = std::env::temp_dir().join(format!("ferrosip-runner-{}-busy", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    std::fs::write(d.join("ferrosip.toml"), format!("[modules.prometheus]\nlisten = \"127.0.0.1:{port}\"\n\n[routing]\nentry = \"main.fsr\"\n")).unwrap();
+    std::fs::write(
+        d.join("main.fsr"),
+        "route main(msg: Request) {\n    reply(OK)\n}\n\ntest \"answered\" {\n    send(\"OPTIONS sip:x@example.com\")\n    assert(reply_code() == OK)\n}\n",
+    )
+    .unwrap();
+    let (ok, out) = run(&d, &[]);
+    assert!(ok, "{out}");
+    let _ = std::fs::remove_dir_all(&d);
+    drop(busy);
+}

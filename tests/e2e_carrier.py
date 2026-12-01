@@ -109,6 +109,10 @@ request_route {
         uac_replace_from("Anon", "sip:anonymous@anonymous.invalid");
         t_relay("udp:127.0.0.1:6101");
         exit;
+    case "uacuri":
+        uac_replace_from("sip:anonymous@anonymous.invalid");
+        t_relay("udp:127.0.0.1:6101");
+        exit;
     case "uacauth":
         t_on_failure("auth");
         t_relay("udp:127.0.0.1:6101");
@@ -466,6 +470,17 @@ def main():
         if m:
             caller.s.sendto(make_reply(m, 200, "OK"), caller.addr)
         a.final()
+
+        # The URI alone is replaced and the display name kept, even when the
+        # display name spells the URI: the callee must not see the real address.
+        cid = f"uacuri-{time.time_ns()}"
+        spelled = '"sip:caller@x" <sip:caller@x>;tag=c1'
+        send(msg("INVITE", "sip:uacuri@127.0.0.1:6160", callid=cid).replace(b"From: <sip:caller@x>;tag=c1", b"From: " + spelled.encode()))
+        m = a.answer("INVITE", 200, "OK", f"Contact: <sip:a@127.0.0.1:{A}>\r\n")
+        check("uac_replace_from(uri) with the URI as display name: only the URI changes",
+              m is not None and hdr(m, "From") == '"sip:caller@x" <sip:anonymous@anonymous.invalid>;tag=c1', hdr(m or b"", "From"))
+        r = caller.final()
+        check("…reply restored for the caller", hdr(r or b"", "From") == spelled, hdr(r or b"", "From"))
 
         send(msg("INVITE", "sip:uacauth@127.0.0.1:6160"))
         m = a.answer("INVITE", 407, "Proxy Authentication Required", 'Proxy-Authenticate: Digest realm="gw", nonce="n1"\r\n')

@@ -8,9 +8,9 @@
 //!   ferroctl fmt [--check] [FILE…]      # format routing scripts (local, no socket)
 //!   ferroctl webui-hash [PASSWORD]      # `password_hash` for the webui module (reads stdin without an argument)
 //!
-//! Parameters that parse as JSON (numbers, true/false, objects) are sent as
-//! such; everything else as a string. Prints the result as pretty JSON and
-//! exits non-zero on an RPC error.
+//! Parameters that parse as JSON (numbers that read back as typed,
+//! true/false, objects) are sent as such; everything else as a string.
+//! Prints the result as pretty JSON and exits non-zero on an RPC error.
 #![allow(clippy::unwrap_used, reason = "a command-line tool: a failed unwrap ends it with a message, which is what it should do")]
 
 use serde_json::{Value, json};
@@ -39,7 +39,7 @@ fn main() {
     if method == "webui-hash" {
         exit(webui_hash(rest.first()));
     }
-    let params: Vec<Value> = rest.iter().map(|a| serde_json::from_str::<Value>(a).ok().filter(|v| !v.is_string()).unwrap_or_else(|| json!(a))).collect();
+    let params: Vec<Value> = rest.iter().map(|a| param(a)).collect();
     let mut s = UnixStream::connect(&sock).unwrap_or_else(|e| {
         eprintln!("ferroctl: connect {sock}: {e}");
         exit(1)
@@ -63,6 +63,17 @@ fn main() {
         exit(1);
     }
     println!("{}", serde_json::to_string_pretty(resp.get("result").unwrap_or(&Value::Null)).unwrap_or_default());
+}
+
+/// A command-line parameter as JSON: objects, arrays, true/false/null and
+/// numbers that read back as written; anything else (text, and digit
+/// strings JSON would change, like a 24-digit Call-ID or `1.50`) a string.
+fn param(a: &str) -> Value {
+    match serde_json::from_str::<Value>(a) {
+        Ok(v @ (Value::Object(_) | Value::Array(_) | Value::Bool(_) | Value::Null)) => v,
+        Ok(v @ Value::Number(_)) if serde_json::to_string(&v).ok().as_deref() == Some(a) => v,
+        _ => json!(a),
+    }
 }
 
 /// `ferroctl webui-hash [PASSWORD]`: prints `sha256:<salt>:<hex>` for

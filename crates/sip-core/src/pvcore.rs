@@ -187,6 +187,14 @@ mod auth_attr_tests {
 pub fn rebuild_uri(uri: &[u8], user: Option<Option<&str>>, host: Option<&str>, port: Option<Option<u16>>) -> Option<Vec<u8>> {
     let u = parse_uri(uri)?;
     let s = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+    // What parse_uri leaves out: the password (kept while the user is) and
+    // the `?headers`, both carried over unchanged.
+    let after_scheme = uri.trim_ascii().get(u.scheme.len().saturating_add(1)..).unwrap_or_default();
+    let (body, headers) = after_scheme.iter().position(|&c| c == b'?').and_then(|q| after_scheme.split_at_checked(q)).unwrap_or((after_scheme, b""));
+    let password = match (user, body.iter().position(|&c| c == b'@')) {
+        (None, Some(at)) => body.get(..at).and_then(|ui| ui.iter().position(|&c| c == b':').and_then(|c| ui.get(c..))).unwrap_or_default(),
+        _ => b"",
+    };
     let user = match user {
         Some(x) => x.map(str::to_string),
         None => u.user.map(s),
@@ -196,9 +204,16 @@ pub fn rebuild_uri(uri: &[u8], user: Option<Option<&str>>, host: Option<&str>, p
     let mut out = format!("{}:", s(u.scheme));
     if let Some(us) = user.filter(|x| !x.is_empty()) {
         out.push_str(&us);
+        out.push_str(&s(password));
         out.push('@');
     }
-    out.push_str(&host);
+    // An IPv6 address as the host needs its brackets (`$rd = $si`).
+    if host.parse::<std::net::Ipv6Addr>().is_ok() {
+        #[allow(clippy::let_underscore_must_use, reason = "writing into memory can't fail")]
+        let _ = write!(out, "[{host}]");
+    } else {
+        out.push_str(&host);
+    }
     if let Some(p) = port {
         #[allow(clippy::let_underscore_must_use, reason = "writing into memory can't fail")]
         let _ = write!(out, ":{p}");
@@ -207,6 +222,7 @@ pub fn rebuild_uri(uri: &[u8], user: Option<Option<&str>>, host: Option<&str>, p
         out.push(';');
         out.push_str(&s(u.params));
     }
+    out.push_str(&s(headers));
     Some(out.into_bytes())
 }
 
@@ -347,9 +363,16 @@ fn register_uri_edits(reg: &mut Registry) {
                         }
                         UriEdit::HostPort(v) => {
                             let v = v.eval(ctx).into_owned();
-                            let (h, p) = match v.rsplit_once(':').filter(|(h, _)| !h.ends_with(':')) {
+                            // `[v6]` or `[v6]:port`: the port follows the `]`, and a
+                            // bare v6 address (`::` or 8 groups) has no port.
+                            let split = match v.strip_prefix('[') {
+                                Some(_) => v.rsplit_once("]:").map(|(h, p)| (format!("{h}]"), p)),
+                                None if v.parse::<std::net::Ipv6Addr>().is_ok() => None,
+                                None => v.rsplit_once(':').map(|(h, p)| (h.to_string(), p)),
+                            };
+                            let (h, p) = match split {
                                 Some((h, p)) => match p.parse() {
-                                    Ok(p) => (h.to_string(), Some(p)),
+                                    Ok(p) => (h, Some(p)),
                                     Err(_) => return -1,
                                 },
                                 None => (v, None),
@@ -477,8 +500,18 @@ pub(crate) fn register(reg: &mut Registry) {
         PvSpec::rw(
             |c, _| c.dst.as_ref().map_or(Val::Null, |d| Val::Str(dest_to_uri(d))),
             |c, _, v| {
-                c.dst = if v.is_null() { None } else { Some(dest_from_uri(v.as_str().as_bytes()).ok_or("bad destination URI")?) };
-                Ok(())
+                if v.is_null() {
+                    c.set_dst(None);
+                    return Ok(());
+                }
+                if let Some(d) = dest_from_uri(v.as_str().as_bytes()) {
+                    c.set_dst(Some(d));
+                    Ok(())
+                } else {
+                    // Remembered, so the relay fails instead of using the R-URI.
+                    c.set_unresolved_dst();
+                    Err("bad destination URI".into())
+                }
             },
         ),
     );
@@ -647,7 +680,8 @@ pub(crate) fn register(reg: &mut Registry) {
     reg.pv(
         "var",
         PvSpec::rw(
-            |c, p| c.ext::<Vars>().and_then(|v| v.0.get(&p.name)).cloned().unwrap_or_default(),
+            // Kamailio: a script variable never set (or set to $null) reads as 0.
+            |c, p| c.ext::<Vars>().and_then(|v| v.0.get(&p.name)).cloned().unwrap_or(Val::Int(0)),
             |c, p, v| {
                 let vars = &mut c.ext_mut::<Vars>().0;
                 if v.is_null() {
@@ -768,11 +802,60 @@ mod tests {
     use super::*;
 
     #[test]
+    fn dest_uri_round_trips_for_every_transport_and_family() {
+        for proto in Proto::ALL {
+            for addr in ["192.0.2.1:5060", "192.0.2.1:1", "[2001:db8::1]:5061", "[::1]:65535"] {
+                let d = Dest::new(proto, addr.parse().unwrap());
+                let uri = dest_to_uri(&d);
+                let back = dest_from_uri(uri.as_bytes()).unwrap_or_else(|| panic!("{uri}"));
+                assert_eq!((back.proto, back.addr), (d.proto, d.addr), "{uri}");
+            }
+        }
+        // Transport names are case-insensitive; sips upgrades TCP/WS.
+        let cases: &[(&str, Proto, &str)] = &[
+            ("sip:192.0.2.1;transport=TCP", Proto::Tcp, "192.0.2.1:5060"),
+            ("sips:192.0.2.1;transport=tcp", Proto::Tls, "192.0.2.1:5061"),
+            ("sips:192.0.2.1;transport=WS", Proto::Wss, "192.0.2.1:5061"),
+            ("sip:[::1]", Proto::Udp, "[::1]:5060"),
+            ("sip:u@192.0.2.1:7;transport=bogus", Proto::Udp, "192.0.2.1:7"),
+        ];
+        for &(uri, proto, addr) in cases {
+            let d = dest_from_uri(uri.as_bytes()).unwrap();
+            assert_eq!((d.proto, d.addr), (proto, addr.parse().unwrap()), "{uri}");
+        }
+    }
+
+    #[test]
     fn uri_rebuild() {
         let u = b"sip:alice@example.com:5070;transport=tcp";
         assert_eq!(rebuild_uri(u, Some(Some("bob")), None, None).unwrap(), b"sip:bob@example.com:5070;transport=tcp");
         assert_eq!(rebuild_uri(u, None, Some("10.0.0.1"), Some(None)).unwrap(), b"sip:alice@10.0.0.1;transport=tcp");
         assert_eq!(rebuild_uri(b"sip:x", Some(Some("u")), None, None).unwrap(), b"sip:u@x");
+    }
+
+    #[test]
+    fn uri_rebuild_keeps_what_it_does_not_change() {
+        // (uri, user, host, port, want)
+        type Case<'a> = (&'a str, Option<Option<&'a str>>, Option<&'a str>, Option<Option<u16>>, &'a str);
+        let s = |v: Vec<u8>| String::from_utf8(v).unwrap();
+        let cases: &[Case] = &[
+            // The password stays with the user part (Kamailio's rewrite keeps it).
+            ("sip:alice:pw@a.example", None, Some("b.example"), None, "sip:alice:pw@b.example"),
+            // URI headers (`?…`, e.g. a Refer-To's Replaces) survive a host or port change.
+            ("sip:bob@a.example;transport=tcp?Replaces=abc%40x", None, Some("b.example"), None, "sip:bob@b.example;transport=tcp?Replaces=abc%40x"),
+            ("sip:bob@a.example?Subject=hi", None, None, Some(Some(5070)), "sip:bob@a.example:5070?Subject=hi"),
+            // An IPv6 host (`$rd = $si`) gets its brackets, or the URI would not parse back.
+            ("sip:bob@a.example:5070", None, Some("2001:db8::1"), None, "sip:bob@[2001:db8::1]:5070"),
+            ("sip:bob@a.example", None, Some("[2001:db8::1]"), None, "sip:bob@[2001:db8::1]"),
+            // A new user replaces the old user and its password.
+            ("sip:alice:pw@a.example", Some(Some("carol")), None, None, "sip:carol@a.example"),
+            ("sip:alice:pw@a.example", Some(None), None, None, "sip:a.example"),
+        ];
+        for &(uri, user, host, port, want) in cases {
+            let got = s(rebuild_uri(uri.as_bytes(), user, host, port).unwrap());
+            assert_eq!(got, want, "{uri} user={user:?} host={host:?} port={port:?}");
+            assert!(parse_uri(got.as_bytes()).is_some(), "{got} parses");
+        }
     }
 
     #[test]
@@ -1088,22 +1171,29 @@ From: <sip:a@b>;tag=1\r\nTo: \"Carol\" <sip:c@d>;tag=2\r\nCall-ID: x\r\nCSeq: 7 
             pv("$du").set(c, s("sip:10.0.0.9:5080;transport=TCP")).unwrap();
             assert_eq!(c.dst, Some(Dest::new(Proto::Tcp, "10.0.0.9:5080".parse().unwrap())));
             assert_eq!(pv("$du").get(c), s("sip:10.0.0.9:5080;transport=tcp"));
+            // A bad value replaces the old one, as in Kamailio: the next
+            // relay fails (478) rather than going to the earlier next hop or
+            // to the R-URI's host.
             assert!(pv("$du").set(c, s("not a uri")).is_err());
-            assert!(c.dst.is_some(), "a failed assignment keeps the old value");
+            assert_eq!(c.dst, None);
+            assert!(c.ext::<crate::module::UnresolvedDst>().is_some());
+            assert_eq!(c.dst_or_ruri(), None);
             pv("$du").set(c, Val::Null).unwrap();
             assert_eq!(c.dst, None);
+            assert!(c.ext::<crate::module::UnresolvedDst>().is_none(), "cleared: the R-URI decides again");
+            assert!(c.dst_or_ruri().is_some());
         });
     }
 
     #[test]
-    fn var_set_get_and_null_removes() {
+    fn var_set_get_and_null_resets_to_zero() {
         with_msg(INVITE, udp_src(), |c, pv| {
-            assert_eq!(pv("$var(x)").get(c), Val::Null);
+            assert_eq!(pv("$var(x)").get(c), Val::Int(0), "never set: 0, as in Kamailio");
             pv("$var(x)").set(c, Val::Int(5)).unwrap();
             pv("$var(y)").set(c, s("")).unwrap();
             assert_eq!((pv("$var(x)").get(c), pv("$var(y)").get(c)), (Val::Int(5), s("")));
             pv("$var(x)").set(c, Val::Null).unwrap();
-            assert_eq!(pv("$var(x)").get(c), Val::Null);
+            assert_eq!(pv("$var(x)").get(c), Val::Int(0));
             assert!(!c.ext::<Vars>().unwrap().0.contains_key("x"));
         });
     }
@@ -1260,6 +1350,9 @@ Proxy-Authorization: Digest username=\"alice@ex.com\", realm=\"ex.com\", uri=\"\
             ("sethostport", s("h.test"), 1, "sip:alice@h.test;transport=tcp"),
             ("rewritehostport", s("[2001:db8::1]:5080"), 1, "sip:alice@[2001:db8::1]:5080;transport=tcp"),
             ("rewritehostport", s("[2001:db8::1]"), 1, "sip:alice@[2001:db8::1];transport=tcp"),
+            ("rewritehostport", s("[2001:db8:0:0:0:0:0:1]"), 1, "sip:alice@[2001:db8:0:0:0:0:0:1];transport=tcp"),
+            ("rewritehostport", s("[2001:db8::1:5]"), 1, "sip:alice@[2001:db8::1:5];transport=tcp"),
+            ("rewritehostport", s("[2001:db8::1:5]:7"), 1, "sip:alice@[2001:db8::1:5]:7;transport=tcp"),
             ("rewritehostport", s("h.test:x"), -1, ""),
         ];
         for (name, arg, rc, want) in cases {

@@ -233,6 +233,11 @@ pub fn add_ctx_send_hook(h: CtxSendHook) {
 /// connections that are already open.
 pub struct ForwardNoConnect;
 
+/// `$du` was set to a URI that doesn't resolve. A relay then fails
+/// ("Unresolvable destination", as Kamailio's `t_relay()`), rather than
+/// silently going to the R-URI's host instead of the chosen next hop.
+pub struct UnresolvedDst;
+
 /// The top Via was stamped with `received`/`rport` on arrival (the
 /// message buffer holds the stamped copy): what it was, to give back the
 /// bytes as received (`$ml`, `$mb`, `$msg(...)`, traces).
@@ -313,6 +318,28 @@ impl<'a, 'm> Ctx<'a, 'm> {
         };
         #[allow(clippy::expect_used, reason = "slot i holds a T: found by `is::<T>()` or just pushed")]
         self.ext.get_mut(i).and_then(|b| b.downcast_mut::<T>()).expect("type checked above")
+    }
+
+    /// Set (or clear) the next hop (`$du`), forgetting an earlier
+    /// unresolvable one.
+    pub fn set_dst(&mut self, dst: Option<Dest>) {
+        self.dst = dst;
+        self.ext.retain(|e| !e.is::<UnresolvedDst>());
+    }
+
+    /// `$du` didn't resolve: no next hop at all (never the R-URI instead).
+    pub fn set_unresolved_dst(&mut self) {
+        self.set_dst(None);
+        self.ext.push(Box::new(UnresolvedDst));
+    }
+
+    /// The next hop of a stateless send: `$du`, else the R-URI's host;
+    /// none when `$du` was set to a URI that didn't resolve.
+    pub fn dst_or_ruri(&self) -> Option<Dest> {
+        if self.dst.is_some() || self.ext::<UnresolvedDst>().is_some() {
+            return self.dst;
+        }
+        crate::pvcore::dest_from_uri(self.ruri())
     }
 
     /// The current Request-URI (rewritten or original).

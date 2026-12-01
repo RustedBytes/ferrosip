@@ -251,14 +251,17 @@ pub fn strip_tag(value: &str) -> String {
     if params.is_empty() || param(params, b"tag").is_none() {
         return value.to_string();
     }
-    // Keep everything up to the URI end, then the non-tag parameters.
-    let Some(uri_end) = value.as_bytes().windows(uri.len().max(1)).position(|w| w == uri).and_then(|p| p.checked_add(uri.len())) else {
+    // Keep everything up to the URI end (and its `>`, when bracketed), then
+    // the non-tag parameters. `uri` is a slice of `value`, so its position
+    // is exact; searching for its text would find a display name that
+    // spells the same URI.
+    let Some(uri_end) = uri.as_ptr().addr().checked_sub(value.as_ptr().addr()).and_then(|p| p.checked_add(uri.len())) else {
         return value.to_string();
     };
-    let head = value.get(..uri_end).unwrap_or(value);
-    let close = if value.contains('<') { ">" } else { "" };
-    let mut out = head.to_string();
-    out.push_str(close);
+    let Some(after) = value.get(uri_end..) else { return value.to_string() };
+    let close = after.len().saturating_sub(after.trim_start().len());
+    let head_end = if after.trim_start().starts_with('>') { uri_end.saturating_add(close).saturating_add(1) } else { uri_end };
+    let mut out = value.get(..head_end).unwrap_or(value).to_string();
     for p in String::from_utf8_lossy(params).split(';') {
         let p = p.trim();
         if p.is_empty() || p.split('=').next().is_some_and(|k| k.trim().eq_ignore_ascii_case("tag")) {
@@ -646,6 +649,26 @@ v=0\r\ntrailing";
         assert_eq!(strip_tag("\"A\" <sip:a@b;transport=tcp>;tag=xyz;foo=1"), "\"A\" <sip:a@b;transport=tcp>;foo=1");
         assert_eq!(strip_tag("<sip:a@b>"), "<sip:a@b>");
         assert_eq!(uri_of("\"A\" <sip:a@b;lr>;tag=1"), "sip:a@b;lr");
+    }
+
+    #[test]
+    fn strip_tag_keeps_the_rest_of_the_value_intact() {
+        let cases = [
+            ("<sip:a@b>;tag=1", "<sip:a@b>"),
+            ("sip:a@b;tag=1", "sip:a@b"),
+            ("sip:a@b;foo=2;tag=1;bar", "sip:a@b;foo=2;bar"),
+            ("<sip:a@b>;TAG=1", "<sip:a@b>"),
+            ("<sip:a@b;tag=uri-param>", "<sip:a@b;tag=uri-param>"),
+            // The display name spells the URI too: the URI that ends is the bracketed one.
+            ("\"sip:a@b\" <sip:a@b>;tag=1", "\"sip:a@b\" <sip:a@b>"),
+            // A '<' inside the quoted display name does not open a name-addr.
+            ("\"a<b\" sip:x@h;tag=1", "\"a<b\" sip:x@h"),
+            ("\"Bob\" <sip:b@h> ;tag=9", "\"Bob\" <sip:b@h>"),
+        ];
+        for (input, want) in cases {
+            assert_eq!(strip_tag(input), want, "{input}");
+            assert_eq!(tag_of(&strip_tag(input)), None, "{input}");
+        }
     }
 
     #[test]

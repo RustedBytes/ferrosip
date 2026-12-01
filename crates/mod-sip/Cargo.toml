@@ -11,6 +11,8 @@ version.workspace = true
 sip-parser.workspace = true
 sip-core.workspace = true
 regex = { version = "1", default-features = false, features = ["std", "perf", "unicode-perl", "unicode-case"] }
+# exec's time_to_kill ends the command's whole process group (safe wrapper).
+rustix = { version = "1", default-features = false, features = ["std", "process"] }
 
 [dev-dependencies]
 bumpalo.workspace = true

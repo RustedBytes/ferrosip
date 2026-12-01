@@ -1001,7 +1001,7 @@ mod tests {
             let rc = l.load_gws(ctx, 1, None, None);
             let steps = (0..n)
                 .map(|_| {
-                    ctx.dst = None;
+                    ctx.set_dst(None);
                     (l.next_gw(ctx) == 1).then(|| (String::from_utf8(ctx.new_ruri.clone().unwrap()).unwrap(), ctx.dst))
                 })
                 .collect();

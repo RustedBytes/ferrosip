@@ -112,7 +112,7 @@ fn string_and_number_coercions() {
         ("5 mod 0", "0"),
         ("(int)\"42\" + 1", "43"),
         ("(str)4 + 2", "42"),
-        ("\"n=$var(none)!\"", "n=!"),
+        ("\"n=$var(none)!\"", "n=0!"),
         ("true + false", "1"),
     ];
     let got = values(&cases.map(|c| c.0));
@@ -161,7 +161,7 @@ fn variable_assignment() {
         $xavp(r=>a) = "new";
         note("xavp front $xavp(r=>a) [$xavp(r=>b)] $xavp(r[1]=>b)");
     }"#);
-    assert_eq!(got, ["var 2", "unset []", "avp two one two,one", "avp after delete one", "xavp 1 2", "xavp front new [] 2"]);
+    assert_eq!(got, ["var 2", "unset [0]", "avp two one two,one", "avp after delete one", "xavp 1 2", "xavp front new [] 2"]);
 }
 
 #[test]

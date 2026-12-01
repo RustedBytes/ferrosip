@@ -604,7 +604,11 @@ fn run() -> Result<(), String> {
     if let Some((h, route)) = harness {
         engine.install();
         h.set_handler(engine.clone());
-        for m in &reg.modules {
+        // Timers and workers start as in a real run; servers that only take
+        // inbound connections don't (a test opens no sockets, so a port in
+        // use elsewhere can't fail it).
+        let servers = ["prometheus", "webui", "evapi", "xhttp"];
+        for m in reg.modules.iter().filter(|m| !servers.contains(&m.name())) {
             m.clone().spawn(h.net.clone() as Arc<dyn Outbound>).map_err(|e| format!("{}: {e}", m.name()))?;
         }
         if reg.hub.run_route_with(&route, &*h.net, None, |_| {}).is_none() {

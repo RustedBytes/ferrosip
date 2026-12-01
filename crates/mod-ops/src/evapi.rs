@@ -91,7 +91,20 @@ fn read_netstring(r: &mut impl BufRead) -> std::io::Result<Option<String>> {
     Ok(Some(String::from_utf8_lossy(&buf).into_owned()))
 }
 
+/// How long a send may wait on a client that doesn't read: then it is
+/// dropped, rather than stall every worker relaying events (the client
+/// list is locked while sending).
+const WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
+
 impl Evapi {
+    /// Register a connected client; its id.
+    fn add_client(&self, out: TcpStream, addr: SocketAddr) -> u64 {
+        let id = self.next.fetch_add(1, Ordering::Relaxed);
+        let _ = out.set_write_timeout(Some(WRITE_TIMEOUT));
+        lock(&self.clients).push(Client { id, addr, tag: String::new(), out });
+        id
+    }
+
     fn frame(&self, data: &str) -> Vec<u8> {
         if self.netstring.load(Ordering::Relaxed) { format!("{}:{data},", data.len()).into_bytes() } else { format!("{data}\n").into_bytes() }
     }
@@ -129,9 +142,8 @@ impl Evapi {
     }
 
     fn serve(self: Arc<Self>, s: TcpStream, addr: SocketAddr) {
-        let id = self.next.fetch_add(1, Ordering::Relaxed);
         let Ok(out) = s.try_clone() else { return };
-        lock(&self.clients).push(Client { id, addr, tag: String::new(), out });
+        let id = self.add_client(out, addr);
         let ev = self.event("evapi:connection-new", EvCtx { id, addr: Some(addr), ..Default::default() });
         let mut r = BufReader::new(s);
         let mut alive = !ev.close;
@@ -387,9 +399,45 @@ mod framing_tests {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let peer = TcpStream::connect(l.local_addr().unwrap()).unwrap();
         let (out, addr) = l.accept().unwrap();
-        let id = e.next.fetch_add(1, Ordering::Relaxed);
-        lock(&e.clients).push(Client { id, addr, tag: tag.into(), out });
+        let id = e.add_client(out, addr);
+        if let Some(c) = lock(&e.clients).iter_mut().find(|c| c.id == id) {
+            c.tag = tag.into();
+        }
         peer
+    }
+
+    #[test]
+    fn a_client_that_stops_reading_is_dropped_instead_of_stalling_senders() {
+        let e = Evapi::default();
+        let _stuck = client(&e, "a");
+        let mut live = client(&e, "b");
+        let big = "x".repeat(256 * 1024);
+        let t = std::time::Instant::now();
+        // Fill the stuck client's socket buffers; the live one drains in a thread.
+        let reader = std::thread::spawn(move || {
+            let mut sink = vec![0u8; 1 << 16];
+            let mut total = 0usize;
+            while let Ok(n) = live.read(&mut sink) {
+                if n == 0 {
+                    break;
+                }
+                total += n;
+            }
+            total
+        });
+        let mut sent_to = Vec::new();
+        for _ in 0..64 {
+            sent_to.push(e.send(&big, |c| c.tag == "a", false));
+            if lock(&e.clients).len() == 1 {
+                break;
+            }
+        }
+        assert_eq!(lock(&e.clients).len(), 1, "the stuck client is dropped");
+        assert!(t.elapsed() < std::time::Duration::from_secs(5), "senders waited {:?}", t.elapsed());
+        assert_eq!(sent_to.last(), Some(&0));
+        assert_eq!(e.send("hi", |_| true, false), 1, "the live client still gets events");
+        lock(&e.clients).clear();
+        assert!(reader.join().unwrap() > 0);
     }
 
     fn recv(peer: &mut TcpStream, n: usize) -> String {

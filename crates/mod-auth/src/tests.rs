@@ -529,3 +529,125 @@ fn ephemeral_usernames_and_passwords() {
     assert_eq!(base64(b"f"), "Zg==");
     assert_eq!(base64(&[0xff, 0xfe, 0xfd]), "//79");
 }
+
+/// Like `with_req`, with the From and To users given.
+fn with_parties<R>(method: &str, ruri: &str, from: &str, to: &str, hdrs: &str, f: impl FnOnce(&mut Ctx<'_, '_>) -> R) -> R {
+    let raw = format!(
+        "{method} {ruri} SIP/2.0\nVia: SIP/2.0/UDP 192.0.2.1;branch=z9hG4bKa\nFrom: <{from}>;tag=1\nTo: <{to}>\n\
+             Call-ID: c1\nCSeq: 1 {method}\n{hdrs}Content-Length: 0\n\n"
+    )
+    .replace('\n', "\r\n");
+    let arena = bumpalo::Bump::new();
+    let mut m = sip_parser::Msg::parse(raw.as_bytes(), &arena).unwrap();
+    let (mut lumps, mut out) = (sip_core::Lumps::default(), Vec::new());
+    let dest = sip_core::Dest::new(sip_core::Proto::Udp, std::net::SocketAddr::from(([127, 0, 0, 1], 5060)));
+    let mut ctx = Ctx::new(&mut m, &mut lumps, &mut out, &NoNet, None, dest, 0);
+    f(&mut ctx)
+}
+
+fn check_args(passwd: &str, flags: i64, checks: i64) -> PvCheckArgs {
+    PvCheckArgs { realm: lit("ex.com"), passwd: lit(passwd), flags: DynInt::Static(flags), checks: DynInt::Static(checks) }
+}
+
+#[test]
+fn pv_authenticate_with_a_password_or_an_ha1() {
+    let a = auth();
+    let n = a.new_nonce(b"ex.com");
+    let hdr = alice().header("Authorization", &n);
+    let run = |passwd: &str, flags: i64| {
+        with_req("REGISTER", "sip:ex.com", &hdr, "", |ctx| a.pv_authenticate_with(ctx, &lit("ex.com"), passwd, flags, None, Kind::Www))
+    };
+    assert_eq!(run("secret", 0), OK);
+    assert_eq!(run("wrong", 0), INVALID_PASSWORD);
+    let ha1 = Alg::Md5.h(&[b"alice", b"ex.com", b"secret"]);
+    assert_eq!(run(&ha1, 1), OK, "flags 1: passwd is the HA1");
+    assert_eq!(run(&ha1.to_ascii_uppercase(), 1), OK, "in either case");
+    assert_eq!(run("secret", 1), ERROR, "flags 1 needs a hash-length HA1");
+    assert_eq!(run(&ha1, 0), INVALID_PASSWORD, "an HA1 is no password");
+    // Proxy-Authorization is not looked at for the WWW kind.
+    let proxy = alice().header("Proxy-Authorization", &n);
+    let rc = with_req("REGISTER", "sip:ex.com", &proxy, "", |ctx| a.pv_authenticate_with(ctx, &lit("ex.com"), "secret", 0, None, Kind::Www));
+    assert_eq!(rc, NO_CREDENTIALS);
+}
+
+#[test]
+fn pv_authenticate_failure_flags_leave_a_challenge() {
+    let a = auth();
+    // (flags, the challenge header named, qop in it)
+    let cases: &[(i64, Kind, Option<&str>, Option<&str>)] = &[
+        (0, Kind::Www, None, None),
+        (2, Kind::Www, Some("WWW-Authenticate: Digest"), None),
+        (4, Kind::Www, Some("WWW-Authenticate: Digest"), Some("qop=\"auth\"")),
+        (8, Kind::Proxy, Some("Proxy-Authenticate: Digest"), Some("qop=\"auth-int\"")),
+    ];
+    for &(flags, kind, header, qop) in cases {
+        let challenge = with_req("INVITE", "sip:bob@ex.com", "", "", |ctx| {
+            assert_eq!(a.pv_authenticate_with(ctx, &lit("ex.com"), "secret", flags, None, kind), NO_CREDENTIALS);
+            ctx.ext::<sip_core::TxnVars>().and_then(|t| t.avps.get("digest_challenge")).and_then(|v| v.first()).map(|v| v.as_str().into_owned())
+        });
+        match header {
+            None => assert_eq!(challenge, None, "flags {flags}: no challenge"),
+            Some(h) => {
+                let c = challenge.unwrap_or_default();
+                assert!(c.starts_with(h) && c.contains("realm=\"ex.com\""), "flags {flags}: {c}");
+                assert_eq!(qop.is_some_and(|q| c.contains(q)), qop.is_some(), "flags {flags}: {c}");
+                assert!(!c.contains("qop") || qop.is_some(), "flags {flags}: {c}");
+            }
+        }
+    }
+}
+
+#[test]
+fn pv_auth_check_picks_the_header_and_checks_identities() {
+    let a = auth();
+    let n = a.new_nonce(b"ex.com");
+    let creds = |user: &str, method: &'static str, uri: &'static str, name: &str| {
+        Client { user: Box::leak(user.to_string().into_boxed_str()), method, uri, ..alice() }.header(name, &n)
+    };
+    // ACK and CANCEL always pass; an empty realm or password is an error.
+    assert_eq!(with_req("ACK", "sip:bob@ex.com", "", "", |ctx| a.pv_auth_check(ctx, &check_args("secret", 0, 1))), OK);
+    assert_eq!(with_req("CANCEL", "sip:bob@ex.com", "", "", |ctx| a.pv_auth_check(ctx, &check_args("secret", 0, 1))), OK);
+    assert_eq!(with_req("INVITE", "sip:bob@ex.com", "", "", |ctx| a.pv_auth_check(ctx, &check_args("", 0, 1))), ERROR);
+
+    // REGISTER: Authorization; anything else: Proxy-Authorization.
+    let reg = creds("alice", "REGISTER", "sip:ex.com", "Authorization");
+    assert_eq!(
+        with_parties("REGISTER", "sip:ex.com", "sip:alice@ex.com", "sip:alice@ex.com", &reg, |ctx| a.pv_auth_check(ctx, &check_args("secret", 0, 1))),
+        OK
+    );
+    let wrong_header = creds("alice", "REGISTER", "sip:ex.com", "Proxy-Authorization");
+    assert_eq!(
+        with_parties("REGISTER", "sip:ex.com", "sip:alice@ex.com", "sip:alice@ex.com", &wrong_header, |ctx| a.pv_auth_check(ctx, &check_args("secret", 0, 1))),
+        NO_CREDENTIALS
+    );
+    let inv = creds("alice", "INVITE", "sip:bob@ex.com", "Proxy-Authorization");
+    assert_eq!(
+        with_parties("INVITE", "sip:bob@ex.com", "sip:alice@ex.com", "sip:bob@ex.com", &inv, |ctx| a.pv_auth_check(ctx, &check_args("secret", 0, 1))),
+        OK
+    );
+
+    // checks & 1: the authenticated user must be the From user (and To for REGISTER).
+    // (method, ruri, from, to, credentials user, want)
+    let cases: &[(&'static str, &'static str, &str, &str, &str, i32)] = &[
+        ("INVITE", "sip:bob@ex.com", "sip:mallory@ex.com", "sip:bob@ex.com", "alice", USER_MISMATCH),
+        ("REGISTER", "sip:ex.com", "sip:alice@ex.com", "sip:bob@ex.com", "alice", USER_MISMATCH),
+        ("REGISTER", "sip:ex.com", "sip:bob@ex.com", "sip:alice@ex.com", "alice", USER_MISMATCH),
+        ("REGISTER", "sip:ex.com", "sip:alice@ex.com", "sip:alice@other.com", "alice", OK),
+        ("PUBLISH", "sip:alice@ex.com", "sip:alice@ex.com", "sip:alice@ex.com", "alice", OK),
+        ("PUBLISH", "sip:bob@ex.com", "sip:alice@ex.com", "sip:alice@ex.com", "alice", USER_MISMATCH),
+    ];
+    for &(method, ruri, from, to, user, want) in cases {
+        let header = if method == "REGISTER" { "Authorization" } else { "Proxy-Authorization" };
+        let h = creds(user, method, ruri, header);
+        let got = with_parties(method, ruri, from, to, &h, |ctx| a.pv_auth_check(ctx, &check_args("secret", 0, 1)));
+        assert_eq!(got, want, "{method} {ruri} from {from} to {to} as {user}");
+        // Without the identity check the same credentials are fine.
+        let got = with_parties(method, ruri, from, to, &h, |ctx| a.pv_auth_check(ctx, &check_args("secret", 0, 0)));
+        assert_eq!(got, OK, "{method} {ruri} from {from} to {to} as {user}, checks 0");
+    }
+    // use_domain: the hosts must match too.
+    a.use_domain.store(true, Ordering::Relaxed);
+    let h = creds("alice", "REGISTER", "sip:ex.com", "Authorization");
+    let got = with_parties("REGISTER", "sip:ex.com", "sip:alice@ex.com", "sip:alice@other.com", &h, |ctx| a.pv_auth_check(ctx, &check_args("secret", 0, 1)));
+    assert_eq!(got, USER_MISMATCH);
+}

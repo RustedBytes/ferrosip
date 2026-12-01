@@ -4,14 +4,15 @@
 //! (`set_contact_alias` / `handle_ruri_alias`), and keep-alive pings to
 //! registered contacts so NAT bindings stay open (usrloc NAT pinging).
 
-use crate::{args, is_private, list_items, parse_ip, proto_from_num, proto_num, rand_u64};
+use crate::{args, is_private, parse_ip, proto_from_num, proto_num, rand_u64};
 use mod_location::store::Usrloc;
 use sip_core::module::{DynStr, rc};
 use sip_core::schema::{ParamSpec, Ty, Unit, p, pr};
 use sip_core::sig::{FnSig, Param};
 use sip_core::sync::lock;
 use sip_core::{Arg, Ctx, Dest, Module, Outbound, Proto, Registry, want_args};
-use sip_parser::{HdrKind, parse_uri};
+use sip_parser::uri::{name_addr, split_list};
+use sip_parser::{HdrFlags, HdrKind, parse_uri};
 use std::fmt::Write as _;
 use std::io::Write as _;
 use std::net::IpAddr;
@@ -67,19 +68,15 @@ fn hostport_span(buf: &[u8], base: usize, uri: &[u8]) -> Option<(usize, usize)> 
 
 /// The first Contact URI and its offset in the buffer.
 fn first_contact(ctx: &mut Ctx<'_, '_>) -> Option<(usize, Vec<u8>)> {
-    let items = list_items(ctx, HdrKind::Contact, b"");
-    let it = items.into_iter().next()?;
-    if it.uri.is_empty() || it.uri == b"*" {
+    ctx.msg.parse_headers(HdrFlags::EOH).ok()?;
+    let h = ctx.msg.headers.iter().find(|h| h.kind == HdrKind::Contact)?;
+    // The URI is a slice of the receive buffer, so its offset is exact (a
+    // text search would find a display name or parameter spelling it).
+    let uri = name_addr(split_list(h.body).into_iter().next()?).0;
+    if uri.is_empty() || uri == b"*" {
         return None;
     }
-    // Find the item in its header line to get the absolute offset.
-    let h = ctx.msg.headers.get(it.hdr)?;
-    let pos = h.start.checked_add(memfind(ctx.msg.buf.get(h.start..h.end)?, &it.uri)?)?;
-    Some((pos, it.uri))
-}
-
-fn memfind(hay: &[u8], needle: &[u8]) -> Option<usize> {
-    hay.windows(needle.len().max(1)).position(|w| w == needle)
+    Some((ctx.msg.offset_of(uri), uri.to_vec()))
 }
 
 fn host_port(d: &Dest) -> String {
@@ -469,6 +466,10 @@ impl Module for NatHelper {
 mod tests {
     use super::*;
 
+    fn memfind(hay: &[u8], needle: &[u8]) -> Option<usize> {
+        hay.windows(needle.len().max(1)).position(|w| w == needle)
+    }
+
     #[test]
     fn host_port_spans() {
         let span = |buf: &[u8], uri: &[u8]| {
@@ -552,6 +553,10 @@ Call-ID: c\nCSeq: 1 INVITE\n{contact}{ctype}Content-Length: {}\n\n{body}",
             ("sip:10.0.0.5:5062", udp("203.0.113.7:1"), "sip:203.0.113.7:1"),
             ("<sip:alice@[fd00::5]:5060>", udp("[2001:db8::7]:5070"), "<sip:alice@[2001:db8::7]:5070>"),
             ("<sip:alice@10.0.0.5:5060>, <sip:alice@10.0.0.6:5060>", udp("203.0.113.7:9"), "<sip:alice@203.0.113.7:9>, <sip:alice@10.0.0.6:5060>"),
+            // A display name that spells the URI is left alone: the URI is the bracketed one.
+            ("\"sip:alice@10.0.0.5\" <sip:alice@10.0.0.5>", udp("203.0.113.7:9"), "\"sip:alice@10.0.0.5\" <sip:alice@203.0.113.7:9>"),
+            // So is a header parameter that repeats it.
+            ("<sip:10.0.0.5>;x=\"sip:10.0.0.5\"", udp("203.0.113.7:9"), "<sip:203.0.113.7:9>;x=\"sip:10.0.0.5\""),
         ];
         for (contact, src, want) in cases {
             let out = with_ctx(&msg(contact, "10.0.0.5", ""), src, &net, |ctx| {

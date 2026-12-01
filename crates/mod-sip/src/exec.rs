@@ -8,7 +8,8 @@
 //! - `exec_cmd(cmd)`: start the command and don't wait.
 //!
 //! Commands run with `/bin/sh -c` and block the worker until they finish,
-//! as in Kamailio; `time_to_kill` (ms, 0 = never) bounds that. With
+//! as in Kamailio; `time_to_kill` (ms, 0 = never) bounds that, killing
+//! the command and everything it started (its process group). With
 //! `setvars` (default 1) the environment carries `SIP_SRCIP`, `SIP_RURI`,
 //! `SIP_USER`, `SIP_ORURI`, `SIP_OUSER`, `SIP_TID` and `SIP_HF_<NAME>`
 //! for each header.
@@ -41,6 +42,9 @@ impl Exec {
     fn command(&self, ctx: &mut Ctx<'_, '_>, script: &str, arg: Option<&str>) -> Command {
         let mut c = Command::new("/bin/sh");
         c.arg("-c").arg(script);
+        // Its own process group: time_to_kill ends what the shell started
+        // too (a child holding stdout open would keep the worker waiting).
+        std::os::unix::process::CommandExt::process_group(&mut c, 0);
         if let Some(a) = arg {
             c.arg("sh").arg(a);
         }
@@ -83,6 +87,7 @@ impl Exec {
                 Ok(Some(s)) => return s.code(),
                 Ok(None) if Instant::now() >= end => {
                     sip_core::elog!("exec: command still running after time_to_kill ({ttk} ms), killed");
+                    let _ = rustix::process::kill_process_group(rustix::process::Pid::from_child(&child), rustix::process::Signal::KILL);
                     let _ = child.kill();
                     let _ = child.wait();
                     return None;

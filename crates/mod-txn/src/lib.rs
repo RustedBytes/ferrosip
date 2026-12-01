@@ -187,6 +187,8 @@ struct Suspended {
     req: Vec<u8>,
     new_ruri: Option<Vec<u8>>,
     dst: Option<Dest>,
+    /// `$du` was set to a URI that didn't resolve (no R-URI fallback).
+    dst_unresolved: bool,
     ruri_q: Option<u16>,
     branches: Vec<sip_core::Branch>,
     path: Option<Vec<u8>>,

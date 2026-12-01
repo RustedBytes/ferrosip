@@ -385,6 +385,128 @@ impl Drop for Client {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::TcpListener;
+
+    /// A WebSocket server for one connection: reads the upgrade request,
+    /// answers with `answer(key)` (None: never answers), then runs `then`.
+    fn server(answer: fn(&str) -> Option<String>, then: fn(&mut TcpStream)) -> String {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("ws://{}/rt", l.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let (mut s, _) = l.accept().unwrap();
+            let mut buf = Vec::new();
+            let mut b = [0u8; 1024];
+            while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = s.read(&mut b).unwrap();
+                if n == 0 {
+                    return;
+                }
+                buf.extend_from_slice(&b[..n]);
+            }
+            let head = String::from_utf8_lossy(&buf).to_string();
+            let key = head.lines().find_map(|l| l.strip_prefix("Sec-WebSocket-Key: ")).unwrap_or("").trim().to_string();
+            let Some(a) = answer(&key) else {
+                std::thread::sleep(Duration::from_secs(3));
+                return;
+            };
+            s.write_all(a.as_bytes()).unwrap();
+            then(&mut s);
+        });
+        url
+    }
+
+    #[allow(clippy::unnecessary_wraps, reason = "an answer for server(), which takes fn(&str) -> Option<String>")]
+    fn accept(key: &str) -> Option<String> {
+        Some(format!("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {}\r\n\r\n", ws::accept_key(key)))
+    }
+
+    fn frame(fin: bool, opcode: u8, payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        ws::encode(fin, opcode, payload, None, &mut out);
+        out
+    }
+
+    fn tls() -> Arc<ClientConfig> {
+        tls_config(None).unwrap()
+    }
+
+    /// Poll until `n` events or 2 s.
+    fn events(c: &mut Client, n: usize) -> Vec<Event> {
+        let mut out = Vec::new();
+        let end = Instant::now().checked_add(Duration::from_secs(2)).unwrap();
+        while out.len() < n && Instant::now() < end {
+            c.poll(&mut out);
+        }
+        out
+    }
+
+    #[test]
+    fn messages_fragments_pings_and_the_servers_close() {
+        let url = server(accept, |s| {
+            s.write_all(&frame(true, op::TEXT, b"{\"type\":\"hello\"}")).unwrap();
+            // A message in two fragments, with a ping between them.
+            s.write_all(&frame(false, op::TEXT, b"par")).unwrap();
+            s.write_all(&frame(true, op::PING, b"p1")).unwrap();
+            s.write_all(&frame(true, op::CONT, b"ts")).unwrap();
+            // The client answers the ping with a pong carrying its payload (masked).
+            let mut b = [0u8; 64];
+            let n = s.read(&mut b).unwrap();
+            assert!(n >= 8 && b[0] == 0x80 | op::PONG && b[1] & 0x80 != 0, "{:?}", &b[..n]);
+            // A text frame from the client.
+            let n = s.read(&mut b).unwrap();
+            assert!(n > 6 && b[0] == 0x80 | op::TEXT, "{:?}", &b[..n]);
+            let mut close = 1000u16.to_be_bytes().to_vec();
+            close.extend_from_slice(b"bye");
+            s.write_all(&frame(true, op::CLOSE, &close)).unwrap();
+        });
+        let mut c = Client::connect(&url, &[("Authorization", "Bearer k".into())], &tls(), Duration::from_secs(2), &|| false).unwrap();
+        let ev = events(&mut c, 2);
+        assert_eq!(ev, [Event::Message(b"{\"type\":\"hello\"}".to_vec()), Event::Message(b"parts".to_vec())]);
+        c.send_text("{}").unwrap();
+        let ev = events(&mut c, 1);
+        assert_eq!(ev, [Event::Closed("closed (1000): bye".into())]);
+        assert!(c.send_text("late").is_err(), "closed");
+        let mut more = Vec::new();
+        c.poll(&mut more);
+        assert!(more.is_empty(), "nothing after the close");
+    }
+
+    #[test]
+    fn a_refusal_carries_the_providers_explanation() {
+        let url = server(|_| Some("HTTP/1.1 401 Unauthorized\r\nContent-Length: 27\r\n\r\n{\"error\":\"invalid api key\"}".into()), |_| {});
+        let e = Client::connect(&url, &[], &tls(), Duration::from_secs(2), &|| false).err().unwrap();
+        assert!(e.starts_with("HTTP/1.1 401 Unauthorized") && e.contains("invalid api key"), "{e}");
+        let url = server(|_| Some("HTTP/1.1 101 Switching Protocols\r\nSec-WebSocket-Accept: wrong\r\n\r\n".into()), |_| {});
+        assert_eq!(Client::connect(&url, &[], &tls(), Duration::from_secs(2), &|| false).err().as_deref(), Some("bad Sec-WebSocket-Accept"));
+    }
+
+    #[test]
+    fn a_silent_server_times_out_or_is_cancelled() {
+        let url = server(|_| None, |_| {});
+        let t = Instant::now();
+        let e = Client::connect(&url, &[], &tls(), Duration::from_millis(300), &|| false).err().unwrap();
+        assert!(e == "timed out" && t.elapsed() < Duration::from_secs(2), "{e} after {:?}", t.elapsed());
+        let url = server(|_| None, |_| {});
+        let e = Client::connect(&url, &[], &tls(), Duration::from_secs(10), &|| true).err().unwrap();
+        assert_eq!(e, "cancelled");
+        // Nothing listening.
+        let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        assert!(Client::connect(&format!("ws://127.0.0.1:{port}/"), &[], &tls(), Duration::from_secs(1), &|| false).is_err());
+    }
+
+    #[test]
+    fn a_protocol_error_from_the_server_closes_the_connection() {
+        // A masked frame from a server is a protocol error (RFC 6455 §5.1).
+        let url = server(accept, |s| {
+            let mut out = Vec::new();
+            ws::encode(true, op::TEXT, b"x", Some([1, 2, 3, 4]), &mut out);
+            s.write_all(&out).unwrap();
+            std::thread::sleep(Duration::from_millis(300));
+        });
+        let mut c = Client::connect(&url, &[], &tls(), Duration::from_secs(2), &|| false).unwrap();
+        let ev = events(&mut c, 1);
+        assert!(matches!(ev.as_slice(), [Event::Closed(why)] if why.starts_with("protocol error")), "{ev:?}");
+    }
 
     #[test]
     fn urls() {

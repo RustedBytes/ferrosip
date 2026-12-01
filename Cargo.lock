@@ -1081,6 +1081,7 @@ version = "0.3.0"
 dependencies = [
  "bumpalo",
  "regex",
+ "rustix",
  "sip-core",
  "sip-parser",
 ]

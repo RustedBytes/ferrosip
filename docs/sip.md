@@ -60,7 +60,10 @@ route main(msg: Request) {
 - **`t_relay()` without arguments** uses `$du`, otherwise the R-URI: its
   `;transport=`, `sips:` → TLS, default ports, IP literals directly, and
   host names resolved per RFC 3263 (NAPTR → SRV → A, see below), with
-  tm caching the result for 30 s.
+  tm caching the result for 30 s. A `$du` (or `setdsturi()`) that doesn't
+  resolve makes the relay fail with 478 Unresolvable destination, as in
+  Kamailio: the request never goes to the R-URI's host instead. Stateless
+  `send()` and the `blst_*` functions likewise have no next hop then.
 
 ## Digest authentication (auth)
 

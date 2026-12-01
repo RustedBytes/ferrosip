@@ -306,11 +306,16 @@ impl Uac {
     fn replace(&self, ctx: &mut Ctx<'_, '_>, kind: HdrKind, display: Option<String>, uri: String) -> i32 {
         let Some((cid, ftag, _)) = callid_tags(ctx) else { return -1 };
         let Some((start, _, body)) = hdr_span(ctx, kind) else { return -1 };
-        let (head, old_uri, _) = split_nameaddr(&body);
+        let (head, _, _) = split_nameaddr(&body);
         let new_head = match display {
             Some(d) if d.is_empty() => format!("<{uri}>"),
             Some(d) => format!("\"{}\" <{uri}>", d.trim_matches('"')),
-            None if head.contains('<') => head.replacen(&old_uri, &uri, 1),
+            // Keep the display name; the URI is what follows the last `<`
+            // (a display name may spell the URI itself).
+            None if head.ends_with('>') => match head.rfind('<').and_then(|lt| head.get(..=lt)) {
+                Some(display) => format!("{display}{uri}>"),
+                None => format!("<{uri}>"),
+            },
             None => format!("<{uri}>"),
         };
         let off = body.find(head.as_str()).unwrap_or(0);
@@ -921,6 +926,12 @@ mod tests {
             (HdrKind::From, Some(""), "From: \"Alice\" <sip:alice@a.example>;tag=ft", "From: <sip:anon@anon.invalid>;tag=ft"),
             (HdrKind::From, None, "From: sip:alice@a.example;tag=ft", "From: <sip:anon@anon.invalid>;tag=ft"),
             (HdrKind::To, None, "To: <sip:bob@b.example>", "To: <sip:anon@anon.invalid>"),
+            // The display name spells the URI: only the URI is replaced (else the
+            // anonymised From would still carry the real address).
+            (HdrKind::From, None, "From: \"sip:alice@a.example\" <sip:alice@a.example>;tag=ft", "From: \"sip:alice@a.example\" <sip:anon@anon.invalid>;tag=ft"),
+            // A '>' or '<' inside the quoted display name is text, not a bracket.
+            (HdrKind::From, None, "From: \"a>b\" <sip:alice@a.example>;tag=ft", "From: \"a>b\" <sip:anon@anon.invalid>;tag=ft"),
+            (HdrKind::From, Some("X"), "From: \"a>b\" <sip:alice@a.example>;tag=ft", "From: \"X\" <sip:anon@anon.invalid>;tag=ft"),
         ];
         for (kind, display, from_line, want) in cases {
             let base = request("INVITE", "sip:bob@b.example", "");

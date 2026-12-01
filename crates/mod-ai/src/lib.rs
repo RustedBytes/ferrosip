@@ -373,11 +373,8 @@ fn config(p: &HashMap<String, String>) -> Result<Config, String> {
 
 /// `<sip:x@y;lr>` / `"Name" <sip:…>;p` / `sip:x;p` → the URI.
 pub fn uri_of(v: &str) -> String {
-    let v = v.trim();
-    match (v.find('<'), v.find('>')) {
-        (Some(a), Some(b)) if b > a => v.get(a..b).and_then(|s| s.strip_prefix('<')).unwrap_or_default().to_string(),
-        _ => v.split(';').next().unwrap_or("").trim().to_string(),
-    }
+    // The shared name-addr parser: a '<' or '>' in a quoted display name is text.
+    String::from_utf8_lossy(sip_parser::uri::name_addr(v.as_bytes()).0).into_owned()
 }
 
 /// A call registered by another worker whose INVITE is still being handed
@@ -645,6 +642,9 @@ mod tests {
             ("<>", ""),
             ("", ""),
             ("> <sip:x", "> <sip:x"),
+            // A '<' or '>' inside the quoted display name is text.
+            ("\"a<b\" <sip:x@h>", "sip:x@h"),
+            ("\"a>b\" <sip:x@h>;p=1", "sip:x@h"),
         ];
         for &(v, want) in cases {
             assert_eq!(uri_of(v), want, "uri_of({v:?})");

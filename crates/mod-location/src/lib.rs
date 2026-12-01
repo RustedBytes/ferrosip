@@ -1448,6 +1448,45 @@ To: <sip:alice@a.example>\nCall-ID: {callid}\nCSeq: {cseq} REGISTER\n{headers}Co
     }
 
     #[test]
+    fn lookup_branches_resolves_every_branch_without_a_destination() {
+        let r = registrar();
+        let a1 = contact(&r, "sip:a@10.0.0.1", Some(900), 1, udp("198.51.100.1:5060"));
+        let a2 = contact(&r, "sip:a@10.0.0.2", Some(500), 2, udp("198.51.100.2:5060"));
+        r.ul().update(b"alice", |v, _| v.extend([a1, a2]));
+        let b1 = contact(&r, "sip:b@10.0.0.5", None, 1, udp("198.51.100.5:5060"));
+        r.ul().update(b"bob", |v, _| v.push(b1));
+        let invite = "INVITE sip:alice@a.example SIP/2.0\nVia: SIP/2.0/UDP 192.0.2.1;branch=z9hG4bK1\nFrom: <sip:x@x>;tag=1\nTo: <sip:alice@a.example>\nCall-ID: lb\nCSeq: 1 INVITE\nContent-Length: 0\n\n";
+        let fixed = udp("192.0.2.77:5060");
+        with_ctx(invite, udp("192.0.2.1:5060"), |ctx| {
+            ctx.branches = vec![
+                Branch { uri: b"sip:bob@a.example".to_vec(), ..Default::default() },
+                Branch { uri: b"sip:carol@a.example".to_vec(), ..Default::default() },
+                Branch { uri: b"sip:bob@a.example".to_vec(), dst: Some(fixed), ..Default::default() },
+            ];
+            assert_eq!(r.lookup_branches(ctx), 1);
+            assert_eq!(ctx.new_ruri.as_deref(), Some(&b"sip:a@10.0.0.1"[..]), "the R-URI's best contact");
+            let got: Vec<(String, Option<Dest>)> = ctx.branches.iter().map(|b| (String::from_utf8_lossy(&b.uri).into_owned(), b.dst)).collect();
+            assert_eq!(
+                got,
+                [
+                    ("sip:b@10.0.0.5".to_string(), Some(udp("198.51.100.5:5060"))),
+                    ("sip:carol@a.example".to_string(), None),
+                    ("sip:bob@a.example".to_string(), Some(fixed)),
+                    ("sip:a@10.0.0.2".to_string(), Some(udp("198.51.100.2:5060"))),
+                ],
+                "bob resolved in place, carol kept, the fixed one untouched, alice's second contact at the end"
+            );
+        });
+        // Nothing registered anywhere: -1, and the branches stay as they were.
+        let nobody = invite.replace("sip:alice@a.example", "sip:nobody@a.example");
+        with_ctx(&nobody, udp("192.0.2.1:5060"), |ctx| {
+            ctx.branches = vec![Branch { uri: b"sip:carol@a.example".to_vec(), ..Default::default() }];
+            assert_eq!(r.lookup_branches(ctx), -1);
+            assert_eq!(ctx.branches.len(), 1);
+        });
+    }
+
+    #[test]
     fn path_is_stored_echoed_and_required_by_mode() {
         let paths = "Path: <sip:edge1;lr>\nPath: <sip:edge2;lr>, <sip:edge3;lr>\n";
         // (path_mode, Supported: path, echoed)

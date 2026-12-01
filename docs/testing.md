@@ -25,7 +25,17 @@ fuzz/run.sh 60                          # needs nightly + cargo-fuzz; seconds pe
   the output of failing ones, a timing table, and exit 1 if a suite
   exits non-zero, prints a `FAIL` line or times out. `tests/harness.py` waits for the
   proxy's "listening on" lines instead of sleeping. `e2e_sqldb` skips a
-  database whose server binaries are missing. `e2e_ims` installs kernel
+  database whose server binaries are missing. Without root, or without the
+  servers installed, run it in a container of the host's distribution,
+  e.g. on Ubuntu 24.04 (the release binary needs the host's glibc):
+
+  ```bash
+  docker run --rm -v "$PWD:$PWD" -w "$PWD" ubuntu:24.04 bash -c \
+    'apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq postgresql mariadb-server python3 && python3 tests/e2e_sqldb.py'
+  rm -f target/e2e_sqldb.cfg   # written as root by the container
+  ```
+
+  `e2e_ims` installs kernel
   IPsec SAs only where `ip xfrm` works.
 - **A real media relay** (`tests/e2e_rtpflux.py`): calls go through the
   rtpengine module to [rtpflux](https://github.com/RustedBytes/rtpflux), a

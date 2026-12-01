@@ -370,7 +370,7 @@ impl Module for CoreModule {
                         return -1;
                     }
                     ctx.new_ruri = Some(u.into_bytes());
-                    ctx.dst = None;
+                    ctx.set_dst(None);
                     1
                 },
             );
@@ -392,5 +392,222 @@ impl Module for CoreModule {
             },
         );
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::module::Branch;
+    use crate::{Dest, Lumps, Proto};
+    use serde_json::json;
+    use std::net::SocketAddr;
+    use std::sync::Mutex;
+
+    #[derive(Default)]
+    struct Capture(Mutex<Vec<String>>);
+
+    impl crate::net::Outbound for Capture {
+        fn send(&self, _: &Dest, data: &[u8]) -> std::io::Result<()> {
+            self.0.lock().unwrap().push(String::from_utf8_lossy(data).into_owned());
+            Ok(())
+        }
+        fn advertise(&self, _: Proto) -> Option<SocketAddr> {
+            Some(SocketAddr::from(([192, 0, 2, 7], 5060)))
+        }
+    }
+
+    const REQ: &str = "MESSAGE sip:+4930123@example.com SIP/2.0\r\nVia: SIP/2.0/UDP 192.0.2.1:5060;branch=z9hG4bK1\r\n\
+From: <sip:a@example.com>;tag=f1\r\nTo: <sip:b@example.com>\r\nCall-ID: c1\r\nCSeq: 1 MESSAGE\r\nUser-Agent: ua\r\nX-A: 1\r\nx-a: 2\r\n\
+Content-Length: 2\r\n\r\nhi";
+
+    fn registry() -> Registry {
+        let mut reg = Registry::default();
+        reg.load(Arc::new(CoreModule)).unwrap();
+        reg
+    }
+
+    /// Runs `f` on a context for `raw`; returns its result, the message as
+    /// it would be relayed, and what was sent.
+    fn with<R>(raw: &str, f: impl FnOnce(&mut Ctx<'_, '_>) -> R) -> (R, String, Vec<String>) {
+        let net = Capture::default();
+        let arena = bumpalo::Bump::new();
+        let mut m = sip_parser::Msg::parse(raw.as_bytes(), &arena).unwrap();
+        let (mut lumps, mut out) = (Lumps::default(), Vec::new());
+        let (r, rendered) = {
+            let mut ctx = Ctx::new(&mut m, &mut lumps, &mut out, &net, None, Dest::new(Proto::Udp, SocketAddr::from(([192, 0, 2, 1], 5060))), 0);
+            let r = f(&mut ctx);
+            (r, String::from_utf8_lossy(ctx.render()).into_owned())
+        };
+        (r, rendered, net.0.into_inner().unwrap())
+    }
+
+    fn call(reg: &Registry, ctx: &mut Ctx<'_, '_>, name: &str, a: &[Arg]) -> i32 {
+        let e = reg.get(name).unwrap_or_else(|| panic!("no function {name}"));
+        let fixed = (e.fixup)(a).unwrap_or_else(|err| panic!("{name}: {err}"));
+        (e.func)(ctx, &*fixed)
+    }
+
+    fn fixup_err(reg: &Registry, name: &str, a: &[Arg]) -> String {
+        match (reg.get(name).unwrap().fixup)(a) {
+            Ok(_) => panic!("{name}({a:?}) was accepted"),
+            Err(e) => e,
+        }
+    }
+
+    fn s(v: &str) -> Arg {
+        Arg::Str(v.into())
+    }
+
+    #[test]
+    fn message_and_branch_flags() {
+        let reg = registry();
+        with(REQ, |ctx| {
+            for (set, reset, is, n) in [("setflag", "resetflag", "isflagset", 63), ("setbflag", "resetbflag", "isbflagset", 31)] {
+                assert_eq!(call(&reg, ctx, is, &[Arg::Int(n)]), -1, "{is}");
+                assert_eq!(call(&reg, ctx, set, &[Arg::Int(n)]), 1);
+                assert_eq!(call(&reg, ctx, is, &[Arg::Int(n)]), 1, "{is}");
+                assert_eq!(call(&reg, ctx, is, &[Arg::Int(0)]), -1, "{is}: only that bit");
+                assert_eq!(call(&reg, ctx, reset, &[Arg::Int(n)]), 1);
+                assert_eq!(call(&reg, ctx, is, &[Arg::Int(n)]), -1, "{is}");
+            }
+            assert_eq!(call(&reg, ctx, "setbflag", &[Arg::Int(2), Arg::Int(0)]), 1, "branch 0 is the R-URI's");
+            assert_eq!(ctx.ext::<crate::pvcore::TxnVars>().map(|t| t.bflags), Some(4));
+        });
+        assert!(fixup_err(&reg, "setflag", &[Arg::Int(64)]).contains("out of range"));
+        assert!(fixup_err(&reg, "setflag", &[Arg::Int(-1)]).contains("out of range"));
+        assert!(fixup_err(&reg, "setbflag", &[Arg::Int(32)]).contains("out of range"));
+        assert!(fixup_err(&reg, "setbflag", &[Arg::Int(1), Arg::Int(1)]).contains("only branch 0"));
+        assert!(fixup_err(&reg, "setbflag", &[]).contains("expected flag"));
+    }
+
+    #[test]
+    fn connection_and_rport_switches_mark_the_message() {
+        let reg = registry();
+        with(REQ, |ctx| {
+            assert_eq!(call(&reg, ctx, "force_rport", &[]), 1);
+            assert_eq!(call(&reg, ctx, "force_rport", &[]), 1, "twice is once");
+            assert_eq!(ctx.ext.iter().filter(|e| e.is::<crate::module::ForceRport>()).count(), 1);
+            assert_eq!(call(&reg, ctx, "set_forward_no_connect", &[]), 1);
+            assert!(ctx.ext::<crate::module::ForwardNoConnect>().is_some());
+            assert!(!ctx.src.no_connect);
+            assert_eq!(call(&reg, ctx, "set_reply_no_connect", &[]), 1);
+            assert!(ctx.src.no_connect);
+            for f in ["add_rport", "set_reply_close", "set_forward_close"] {
+                assert_eq!(call(&reg, ctx, f, &[]), 1, "{f}");
+            }
+        });
+    }
+
+    #[test]
+    fn string_and_length_tests() {
+        let reg = registry();
+        with(REQ, |ctx| {
+            assert_eq!(call(&reg, ctx, "strempty", &[s("")]), 1);
+            assert_eq!(call(&reg, ctx, "strempty", &[s("x")]), -1);
+            assert_eq!(call(&reg, ctx, "strnotempty", &[s("x")]), 1);
+            assert_eq!(call(&reg, ctx, "strnotempty", &[s("")]), -1);
+            let len = i64::try_from(ctx.msg.buf.len()).unwrap();
+            assert_eq!(call(&reg, ctx, "len_gt", &[Arg::Int(len - 1)]), 1);
+            assert_eq!(call(&reg, ctx, "len_gt", &[Arg::Int(len)]), -1);
+            assert_eq!(call(&reg, ctx, "ruri_user_prefix", &[s("+49")]), 1);
+            assert_eq!(call(&reg, ctx, "ruri_user_prefix", &[s("+1")]), -1);
+        });
+        assert!(fixup_err(&reg, "len_gt", &[Arg::Int(-1)]).contains("expected a size"));
+    }
+
+    #[test]
+    fn header_edits() {
+        let reg = registry();
+        let (rc, out, _) = with(REQ, |ctx| {
+            (call(&reg, ctx, "append_hdr", &[s("X-New: v  ")]), call(&reg, ctx, "remove_hdr", &[s("x-a")]), call(&reg, ctx, "remove_hdr", &[s("User-Agent")]))
+        });
+        assert_eq!(rc, (1, 1, 1));
+        let head = out.split("\r\n\r\n").next().unwrap();
+        assert!(head.ends_with("Content-Length: 2\r\nX-New: v"), "appended at the end of the headers, trailing space trimmed: {out}");
+        assert!(!out.contains("X-A") && !out.contains("x-a") && !out.contains("User-Agent"), "every line of the name: {out}");
+        assert!(out.ends_with("\r\n\r\nhi"), "the body stays: {out}");
+        let (rc, ..) = with(REQ, |ctx| call(&reg, ctx, "remove_hdr", &[s("X-None")]));
+        assert_eq!(rc, -1, "nothing removed");
+        assert!(fixup_err(&reg, "append_hdr", &[s("no colon")]).contains("':'"));
+    }
+
+    #[test]
+    fn rewriteuri_and_append_branch() {
+        let reg = registry();
+        with(REQ, |ctx| {
+            ctx.dst = Some(Dest::new(Proto::Udp, SocketAddr::from(([192, 0, 2, 9], 5060))));
+            assert_eq!(call(&reg, ctx, "rewriteuri", &[s("sip:vm@192.0.2.20")]), 1);
+            assert_eq!(ctx.ruri(), b"sip:vm@192.0.2.20");
+            assert!(ctx.dst.is_none(), "a new R-URI forgets $du");
+            assert_eq!(call(&reg, ctx, "seturi", &[s("sip:x@192.0.2.21")]), 1);
+            assert_eq!(call(&reg, ctx, "append_branch", &[s("sip:b1@192.0.2.30")]), 1);
+            assert_eq!(call(&reg, ctx, "append_branch", &[s("sip:b2@192.0.2.31"), s("0.5")]), 1);
+            let got: Vec<(Vec<u8>, Option<u16>)> = ctx.branches.iter().map(|b: &Branch| (b.uri.clone(), b.q)).collect();
+            assert_eq!(got, [(b"sip:b1@192.0.2.30".to_vec(), None), (b"sip:b2@192.0.2.31".to_vec(), Some(500))]);
+        });
+        assert!(fixup_err(&reg, "rewriteuri", &[s("not a uri")]).contains("bad URI"));
+        assert!(fixup_err(&reg, "append_branch", &[s("nope")]).contains("bad URI"));
+        assert!(fixup_err(&reg, "append_branch", &[s("sip:a@b"), s("2")]).contains("bad q"));
+        assert!(fixup_err(&reg, "append_branch", &[]).contains("append_branch(uri"));
+    }
+
+    #[test]
+    fn reply_and_sl_reply_error() {
+        let reg = registry();
+        let (rc, _, sent) = with(REQ, |ctx| call(&reg, ctx, "reply", &[Arg::Int(404), s("Not Here")]));
+        assert_eq!(rc, 1);
+        assert_eq!(sent.len(), 1);
+        assert!(sent[0].starts_with("SIP/2.0 404 Not Here\r\n"), "{}", sent[0]);
+        assert!(fixup_err(&reg, "reply", &[Arg::Int(99), s("x")]).contains("bad status code"));
+
+        // The last error decides sl_reply_error()'s reply.
+        let (rc, _, sent) = with(REQ, |ctx| {
+            ctx.last_error = Some((483, "Too Many Hops"));
+            call(&reg, ctx, "sl_reply_error", &[])
+        });
+        assert_eq!(rc, 1);
+        assert!(sent.first().is_some_and(|r| r.starts_with("SIP/2.0 483 ")), "{sent:?}");
+        // Already answered: not twice.
+        let (rc, _, sent) = with(REQ, |ctx| {
+            ctx.reply(200, "OK").unwrap();
+            call(&reg, ctx, "sl_reply_error", &[])
+        });
+        assert_eq!((rc, sent.len()), (1, 1));
+        // tm answers a failed relay itself.
+        let (rc, _, sent) = with(REQ, |ctx| {
+            ctx.ext.push(Box::new(crate::module::DelayedReply));
+            call(&reg, ctx, "sl_reply_error", &[])
+        });
+        assert_eq!((rc, sent.len()), (-3, 0));
+        // No error recorded: a generic 500.
+        let (_, _, sent) = with(REQ, |ctx| call(&reg, ctx, "sl_reply_error", &[]));
+        assert!(sent.first().is_some_and(|r| r.starts_with("SIP/2.0 500 ")), "{sent:?}");
+    }
+
+    #[test]
+    fn log_takes_one_or_two_arguments() {
+        let reg = registry();
+        let (rc, ..) = with(REQ, |ctx| (call(&reg, ctx, "log", &[s("hello")]), call(&reg, ctx, "log", &[Arg::Int(1), s("hello")])));
+        assert_eq!(rc, (1, 1));
+        assert!(fixup_err(&reg, "log", &[]).contains("1 or 2 arguments"));
+    }
+
+    #[test]
+    fn rpc_commands() {
+        let reg = registry();
+        let call = |m: &str, p: serde_json::Value| reg.rpc.call(&json!({"jsonrpc": "2.0", "id": 1, "method": m, "params": p}));
+        let up = call("core.uptime", json!([]));
+        assert!(up["result"]["uptime"].is_u64() && up["result"]["now"].as_u64() >= up["result"]["up_since"].as_u64(), "{up}");
+        assert!(call("core.version", json!([]))["result"].as_str().unwrap().starts_with("ferrosip "));
+        crate::stats::counter("corefns_test", "n").store(3, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(call("stats.get_statistics", json!(["corefns_test:n"]))["result"]["corefns_test:n"], 3);
+        assert!(call("stats.reset_statistics", json!(["corefns_test:n"])).get("result").is_some());
+        assert_eq!(call("stats.get_statistics", json!(["corefns_test:n"]))["result"]["corefns_test:n"], 0);
+        assert!(call("cfg.get", json!(["nogroup", "novar"]))["error"]["message"].as_str().unwrap().contains("no config variable"));
+        assert!(call("cfg.set_now_int", json!(["g", "v", "x"]))["error"]["message"].as_str().unwrap().contains("integer"));
+        assert!(call("cfg.list", json!([]))["result"].is_array());
+        let tail = call("core.log_tail", json!([0, 10]));
+        assert!(tail.get("result").is_some() || tail["error"]["message"].as_str().unwrap().contains("log ring is off"), "{tail}");
     }
 }

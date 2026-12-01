@@ -290,15 +290,19 @@ impl Rtpengine {
 
     /// One ng exchange with retries; None = no (valid) answer.
     fn exchange(&self, node: &Node, req: &B) -> Option<B> {
+        // One socket per address family: an IPv4 socket can't reach an
+        // `udp6:` node.
         thread_local! {
-            static SOCK: Option<UdpSocket> = UdpSocket::bind("0.0.0.0:0").ok();
+            static SOCK4: Option<UdpSocket> = UdpSocket::bind("0.0.0.0:0").ok();
+            static SOCK6: Option<UdpSocket> = UdpSocket::bind("[::]:0").ok();
         }
+        let sock = if node.addr.is_ipv4() { &SOCK4 } else { &SOCK6 };
         let cookie = format!("{:x}_{:x}", std::process::id(), self.seq.fetch_add(1, Ordering::Relaxed));
         let mut pkt = format!("{cookie} ").into_bytes();
         req.encode(&mut pkt);
         let tout = Duration::from_millis(self.tout_ms.load(Ordering::Relaxed).max(1));
         let tries = self.retr.load(Ordering::Relaxed).max(1);
-        SOCK.with(|s| {
+        sock.with(|s| {
             let s = s.as_ref()?;
             let mut buf = vec![0u8; 65535];
             for _ in 0..tries {
@@ -691,6 +695,45 @@ mod tests {
 mod node_tests {
     use super::*;
     use sip_core::{Dest, Outbound, Proto, RouteHub, RouteNames, RouteRunner};
+
+    /// A fake rtpengine on `bind` answering every ng request with `reply`;
+    /// its address (None: that address family isn't available here).
+    fn fake_ng(bind: &str, reply: &'static [u8]) -> Option<std::net::SocketAddr> {
+        let s = UdpSocket::bind(bind).ok()?;
+        let addr = s.local_addr().ok()?;
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 2048];
+            while let Ok((n, from)) = s.recv_from(&mut buf) {
+                let cookie = buf.get(..n).and_then(|d| d.split(|&c| c == b' ').next()).unwrap_or_default().to_vec();
+                let mut out = cookie;
+                out.push(b' ');
+                out.extend_from_slice(reply);
+                let _ = s.send_to(&out, from);
+            }
+        });
+        Some(addr)
+    }
+
+    #[test]
+    fn ping_reaches_ipv4_and_ipv6_control_sockets() {
+        let mut checked = 0;
+        for (bind, scheme) in [("127.0.0.1:0", "udp"), ("[::1]:0", "udp6")] {
+            let Some(addr) = fake_ng(bind, b"d6:result4:ponge") else { continue };
+            let r = engine(&[&format!("{scheme}:{addr}")]);
+            r.tout_ms.store(500, Ordering::Relaxed);
+            let n = r.all_nodes().into_iter().next().unwrap();
+            assert!(r.ping(&n), "{scheme}:{addr}");
+            assert!(!r.node_json(&n)["disabled"].as_bool().unwrap());
+            checked += 1;
+        }
+        assert!(checked >= 1);
+        // A node that answers something else is disabled.
+        let addr = fake_ng("127.0.0.1:0", b"d6:result5:errore").unwrap();
+        let r = engine(&[&format!("udp:{addr}")]);
+        let n = r.all_nodes().into_iter().next().unwrap();
+        assert!(!r.ping(&n));
+        assert!(r.node_json(&n)["disabled"].as_bool().unwrap());
+    }
 
     fn engine(specs: &[&str]) -> Rtpengine {
         let r = Rtpengine::default();

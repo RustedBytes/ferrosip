@@ -53,7 +53,7 @@ pub(crate) fn from_item(m: &Item) -> Option<Contact> {
 pub(crate) fn set_ruri(ctx: &mut Ctx<'_, '_>, c: Contact) {
     ctx.ext.retain(|e| !e.is::<sip_core::module::RuriPath>() && !e.is::<sip_core::module::RuriFlow>());
     ctx.new_ruri = Some(c.uri);
-    ctx.dst = c.dst;
+    ctx.set_dst(c.dst);
     ctx.ruri_q = c.q;
     if let Some(p) = c.path {
         ctx.ext.push(Box::new(sip_core::module::RuriPath(p)));

@@ -31,6 +31,8 @@ impl Tm {
         }
         let (mut dst, mut alts) = match dst.or(ctx.dst) {
             Some(d) => (d, Vec::new()),
+            // `$du` was set but didn't resolve: not the R-URI's host instead.
+            None if ctx.ext::<sip_core::module::UnresolvedDst>().is_some() => return relay_error(ctx, E_BAD_ADDRESS),
             None => match self.ruri_dests(ctx.ruri()) {
                 Some(d) => d,
                 None => return relay_error(ctx, E_BAD_ADDRESS),

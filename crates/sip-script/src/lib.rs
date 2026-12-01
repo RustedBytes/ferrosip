@@ -1074,6 +1074,42 @@ fn msg_method(ctx: &mut Ctx<'_, '_>) -> Option<Method> {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn a_reload_keeps_every_route_name_at_its_index() {
+        use super::{Stmt, align};
+        let r = |n: &str, body: Vec<Stmt>| (n.to_string(), body);
+        let old = ["a".to_string(), "b".to_string(), "c".to_string()];
+        // b removed, c changed, d added, a moved behind d in the new file.
+        let new = vec![r("d", vec![Stmt::Drop]), r("c", vec![Stmt::Exit]), r("a", vec![Stmt::Break])];
+        let got = align(&old, &new);
+        let names: Vec<&str> = got.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(names, ["a", "b", "c", "d"], "old names keep their index, new ones go at the end");
+        assert!(matches!(got[0].1.as_slice(), [Stmt::Break]), "a's new body");
+        assert!(got[1].1.is_empty(), "a removed route stays, empty (live transactions may still name it)");
+        assert!(matches!(got[2].1.as_slice(), [Stmt::Exit]));
+        assert!(matches!(got[3].1.as_slice(), [Stmt::Drop]));
+        assert!(align(&[], &[]).is_empty());
+        assert_eq!(align(&old, &[]).len(), 3, "everything removed: still three (empty) routes");
+    }
+
+    #[test]
+    fn recompile_keeps_failure_route_indices_and_reports_the_counts() {
+        use std::sync::Arc;
+        let reg = Arc::new(sip_core::Registry::default());
+        let v1 = crate::parse("request_route { exit; }\nfailure_route[a] { exit; }\nfailure_route[b] { exit; }\nroute[r] { return 1; }\n").unwrap();
+        let e1 = super::Engine::compile(&v1, reg).unwrap();
+        assert_eq!(e1.summary()["failure_routes"], 2);
+        let v2 = crate::parse("request_route { exit; }\nfailure_route[b] { exit; }\nfailure_route[c] { exit; }\n").unwrap();
+        let e2 = e1.recompile(&v2).unwrap();
+        assert_eq!(e2.names.failure, ["a", "b", "c"]);
+        assert_eq!(e2.names.routes, ["r"], "route[r] removed: kept, empty");
+        assert_eq!(e2.summary()["failure_routes"], 3);
+        assert_eq!(e2.route_index("r"), Some(0));
+        let live = super::Live::new(e1);
+        assert_eq!(live.reload(&v2).unwrap()["failure_routes"], 3);
+        assert_eq!(live.load().names.failure, ["a", "b", "c"]);
+    }
+
+    #[test]
     fn script_uses() {
         let ast = super::parse(
             "request_route { if (is_method(\"INVITE\")) { dlg_manage(); $dlg_var(x) = \"v\"; } xlog(\"L_INFO\", \"$sht(t=>k) $ru\"); route(R); }\n\

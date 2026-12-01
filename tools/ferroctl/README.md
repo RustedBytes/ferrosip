@@ -22,7 +22,8 @@ ferroctl [-s SOCKET] <method> [params…]
 Parameters that parse as JSON (numbers, `true`/`false`, objects, arrays) are
 sent as JSON. Anything else is sent as a string. So `ferroctl dlg.end_dlg 1 2`
 sends two integers, and `ferroctl stats.get_statistics tm:` sends the string
-`"tm:"`.
+`"tm:"`. A number goes as a number only if it reads back exactly as typed:
+a 24-digit Call-ID or `1.50` would change as JSON, so they go as strings.
 
 ## Formatting scripts: `ferroctl fmt`
 

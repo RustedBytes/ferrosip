@@ -527,6 +527,55 @@ mod layout_tests {
     }
 
     #[test]
+    fn the_writer_rotates_data_and_pcap_files_and_survives_a_missing_folder() {
+        let d = std::env::temp_dir().join(format!("ferrosip-sipdump-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let dump = Arc::new(SipDump::default());
+        dump.set_param("folder", &Arg::Str(format!("{}/", d.display()))).unwrap();
+        dump.set_param("fprefix", &Arg::Str("t-".into())).unwrap();
+        dump.set_param("mode", &Arg::Int(5)).unwrap();
+        dump.set_param("rotate", &Arg::Int(60)).unwrap();
+        let tx = dump.writer().unwrap();
+        let rec = |time: f64, data: &str| Rec {
+            tag: "rcv".into(),
+            time,
+            proto: Proto::Udp,
+            src: "192.0.2.1:5060".parse().unwrap(),
+            dst: "192.0.2.2:5060".parse().unwrap(),
+            data: data.as_bytes().to_vec(),
+        };
+        // Two in the first minute, one after the rotation interval.
+        for (t, m) in [(1_700_000_000.0, "OPTIONS a"), (1_700_000_030.0, "OPTIONS b"), (1_700_000_061.0, "OPTIONS c")] {
+            tx.send(rec(t, m)).unwrap();
+        }
+        drop(tx);
+        let first = d.join("t-2023-11-14--22-13-20");
+        let second = d.join("t-2023-11-14--22-14-21");
+        let ready = |p: &std::path::Path, want: &str| std::fs::read_to_string(p).is_ok_and(|s| s.contains(want));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !ready(&second.with_extension("data"), "OPTIONS c") && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let data1 = std::fs::read_to_string(first.with_extension("data")).unwrap();
+        assert!(data1.contains("OPTIONS a") && data1.contains("OPTIONS b") && !data1.contains("OPTIONS c"), "{data1}");
+        assert!(ready(&second.with_extension("data"), "OPTIONS c"));
+        let pcap1 = std::fs::read(first.with_extension("pcap")).unwrap();
+        assert!(pcap1.starts_with(&PCAP_HEADER) && pcap1.len() > PCAP_HEADER.len(), "a pcap with its header and records");
+        let _ = std::fs::remove_dir_all(&d);
+
+        // A folder that can't be written: the records are dropped, the thread lives on.
+        let gone = Arc::new(SipDump::default());
+        gone.set_param("folder", &Arg::Str("/nonexistent/sipdump".into())).unwrap();
+        gone.set_param("mode", &Arg::Int(1)).unwrap();
+        let tx = gone.writer().unwrap();
+        tx.send(rec(1.0, "x")).unwrap();
+        tx.send(rec(2.0, "y")).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert!(tx.send(rec(3.0, "z")).is_ok(), "the writer is still running");
+    }
+
+    #[test]
     fn stamp_civil_dates() {
         let cases: &[(f64, &str, &str)] = &[
             (0.0, "1970-01-01--00-00-00", "1970-01-01 00:00:00 UTC"),

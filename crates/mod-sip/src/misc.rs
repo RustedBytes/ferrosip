@@ -384,7 +384,7 @@ impl Module for Corex {
                         let u = u.eval(ctx).into_owned();
                         sip_core::pvcore::dest_from_uri(u.as_bytes())
                     }
-                    None => ctx.dst.or_else(|| sip_core::pvcore::dest_from_uri(ctx.ruri())),
+                    None => ctx.dst_or_ruri(),
                 };
                 let Some(dst) = dst else { return -1 };
                 rc(ctx.send_rendered(&dst).is_ok())
@@ -497,12 +497,13 @@ impl Module for Kex {
             },
             |ctx: &mut Ctx, u: &DynStr| {
                 let u = u.eval(ctx).into_owned();
-                match sip_core::pvcore::dest_from_uri(u.as_bytes()) {
-                    Some(d) => {
-                        ctx.dst = Some(d);
-                        1
-                    }
-                    None => -1,
+                if let Some(d) = sip_core::pvcore::dest_from_uri(u.as_bytes()) {
+                    ctx.set_dst(Some(d));
+                    1
+                } else {
+                    // Not the earlier `$du`, nor the R-URI: a relay now fails.
+                    ctx.set_unresolved_dst();
+                    -1
                 }
             },
         );
@@ -511,7 +512,7 @@ impl Module for Kex {
             "resetdsturi",
             |a: &[Arg]| want_args(a, 0),
             |ctx: &mut Ctx, (): &()| {
-                ctx.dst = None;
+                ctx.set_dst(None);
                 1
             },
         );
@@ -1010,7 +1011,7 @@ impl Module for IpOps {
 pub struct Blst;
 
 fn blst_target(ctx: &Ctx<'_, '_>) -> Option<sip_core::Dest> {
-    ctx.dst.or_else(|| sip_core::pvcore::dest_from_uri(ctx.ruri()))
+    ctx.dst_or_ruri()
 }
 
 impl Module for Blst {

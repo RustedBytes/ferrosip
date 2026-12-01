@@ -244,7 +244,12 @@ impl Compiler<'_> {
             StmtKind::Assign(target, value) => self.assign(fx, target, value, line, out),
             StmtKind::If(c, then, els) => {
                 let cond = self.cond(fx, c, out);
+                // Each arm starts where the `if` does: an `await` in one
+                // doesn't put the other after it. Afterwards: either.
+                let before = (fx.ctx, fx.after_await);
                 let t = self.block(fx, &then.stmts);
+                let after_then = (fx.ctx, fx.after_await);
+                (fx.ctx, fx.after_await) = before;
                 let e = match els {
                     None => vec![],
                     Some(ast::Else::Block(b)) => self.block(fx, &b.stmts),
@@ -254,6 +259,8 @@ impl Compiler<'_> {
                         v
                     }
                 };
+                fx.ctx |= after_then.0;
+                fx.after_await |= after_then.1;
                 match const_bool(&cond) {
                     Some(true) => out.extend(t),
                     Some(false) => out.extend(e),

@@ -19,7 +19,12 @@ impl Compiler<'_> {
             }
         };
         let mut chain: Vec<(Option<S::Expr>, Vec<S::Stmt>)> = Vec::new();
+        // Each arm starts where the `match` does (an `await` in one doesn't
+        // put the next after it); afterwards the code may follow any arm.
+        let before = (fx.ctx, fx.after_await);
+        let mut after = before;
         for arm in arms {
+            (fx.ctx, fx.after_await) = before;
             let mut conds = Vec::new();
             let mut wild = false;
             for p in &arm.pats {
@@ -49,7 +54,9 @@ impl Compiler<'_> {
                 }
             };
             chain.push((cond, body));
+            after = (after.0 | fx.ctx, after.1 || fx.after_await);
         }
+        (fx.ctx, fx.after_await) = after;
         // if c1 { b1 } else if c2 { b2 } … else { b_wild }
         let mut acc: Vec<S::Stmt> = Vec::new();
         for (cond, body) in chain.into_iter().rev() {

@@ -46,7 +46,18 @@ pub(crate) fn rand_u64() -> u64 {
 /// `"A" <sip:a@x>;tag=1` → (`"A" <sip:a@x>`, `sip:a@x`, `;tag=1`).
 pub(crate) fn split_nameaddr(body: &str) -> (String, String, String) {
     let body = body.trim();
-    if let Some((head, rest)) = body.find('>').and_then(|gt| body.split_at_checked(gt.checked_add(1)?)) {
+    // The `>` that closes the name-addr: the first one outside the quoted
+    // display name (`"a>b" <sip:x>`).
+    let mut quoted = false;
+    let gt = body.char_indices().find_map(|(i, c)| {
+        match c {
+            '"' => quoted = !quoted,
+            '>' if !quoted => return Some(i),
+            _ => {}
+        }
+        None
+    });
+    if let Some((head, rest)) = gt.and_then(|gt| body.split_at_checked(gt.checked_add(1)?)) {
         let uri = String::from_utf8_lossy(name_addr(head.as_bytes()).0).into_owned();
         return (head.to_string(), uri, rest.to_string());
     }

@@ -491,6 +491,19 @@ def main():
         m = a.answer("INVITE")
         check("set_contact_alias", hdr(m or b"", "Contact") == "<sip:x@192.168.1.50:5062;alias=127.0.0.1~5900~1>", hdr(m or b"", "Contact"))
         caller.final()
+        # Softphones that show their own URI as the display name: the URI in
+        # <…> is rewritten, not the same text in the display name.
+        spelled = "\"sip:x@192.168.1.50:5062\" <sip:x@192.168.1.50:5062>"
+        send(msg("INVITE", "sip:natfix@127.0.0.1:5960", f"Contact: {spelled}", body=sdp))
+        m = a.answer("INVITE")
+        check("fix_nated_contact with the URI as display name → the URI is rewritten",
+              hdr(m or b"", "Contact") == "\"sip:x@192.168.1.50:5062\" <sip:x@127.0.0.1:5900>", hdr(m or b"", "Contact"))
+        caller.final()
+        send(msg("INVITE", "sip:natalias@127.0.0.1:5960", f"Contact: {spelled}"))
+        m = a.answer("INVITE")
+        check("set_contact_alias with the URI as display name → ;alias inside the <…>",
+              hdr(m or b"", "Contact") == "\"sip:x@192.168.1.50:5062\" <sip:x@192.168.1.50:5062;alias=127.0.0.1~5900~1>", hdr(m or b"", "Contact"))
+        caller.final()
         send(msg("MESSAGE", "sip:al@192.168.1.50:5062;alias=127.0.0.1~5901~1"))
         m = a.answer("MESSAGE")
         check("handle_ruri_alias → $du from alias, alias removed", m is not None and first(m) == "MESSAGE sip:al@192.168.1.50:5062 SIP/2.0", first(m or b""))

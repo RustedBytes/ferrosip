@@ -28,6 +28,7 @@ fn env() -> Env {
             sig("t_relay", "relay", TO, Ret::Action, ""),
             sig("t_relay_await", "relay_await", AWAIT, Ret::Bool, ""),
             sig("t_check_status", "status_is", STATUS, Ret::Bool, "").allowed(ctx::FAILURE),
+            sig("t_newtran", "create", &[], Ret::Bool, "").allowed(ctx::REQUEST),
         ],
     );
     e.add("http", [sig("http_async_get", "get", URL, Ret::Await(&RESP), "")]);
@@ -114,6 +115,49 @@ fn deliver(msg: Request) {
             "route[deliver] {\n    xlog(\"L_INFO\", \"trying\\n\");\n    t_relay_await(\"udp:10.0.0.9:5060\");",
         ],
     );
+}
+
+/// An `await` in one arm doesn't put the other arms after it: they run
+/// instead of it, in the request context. After the `if`/`match` the code
+/// may follow the `await`, so it is in both contexts.
+#[test]
+fn an_await_in_one_arm_leaves_the_sibling_arms_in_the_request_context() {
+    let cfg = lower(
+        r#"route main(msg: Request) {
+    match msg.ruri.user {
+        "a" => {
+            let res = await txn.relay(msg)
+        }
+        "b" => {
+            txn.create()
+        }
+        _ => {}
+    }
+}
+"#,
+    );
+    has(&cfg, &["t_newtran();"]);
+    let cfg = lower(
+        r#"route main(msg: Request) {
+    if msg.ruri.user == "c" {
+        let res = await txn.relay(msg)
+    } else {
+        txn.create()
+    }
+}
+"#,
+    );
+    has(&cfg, &["t_newtran();"]);
+    let e = errors(
+        r#"route main(msg: Request) {
+    if msg.ruri.user == "c" {
+        let res = await txn.relay(msg)
+    }
+    txn.create()
+}
+"#,
+    );
+    assert!(e.contains("can't be used after an `await`"), "{e}");
 }
 
 #[test]

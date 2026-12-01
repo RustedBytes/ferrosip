@@ -700,6 +700,7 @@ impl Module for TextOpsX {
                             | HdrKind::Route
                             | HdrKind::RecordRoute
                     ) || n.eq_ignore_ascii_case(b"content-type")
+                        || n.eq_ignore_ascii_case(b"c")
                         || r.is_match(n)
                 };
                 let mut n = 0i32;

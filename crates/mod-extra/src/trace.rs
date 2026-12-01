@@ -65,6 +65,9 @@ pub struct SipTrace {
     flag: AtomicI64,
     send_from: Mutex<Option<IpAddr>>,
     sock: OnceLock<UdpSocket>,
+    /// For a collector of the other address family than `sock`'s (a
+    /// per-call `sip_trace(uri)`), opened on first use.
+    sock_other: OnceLock<Option<UdpSocket>>,
     /// Traced Call-IDs.
     calls: ShardedMap<String, Traced>,
     net: OnceLock<Arc<dyn Outbound>>,
@@ -82,6 +85,7 @@ impl Default for SipTrace {
             flag: AtomicI64::new(-1),
             send_from: Mutex::new(None),
             sock: OnceLock::new(),
+            sock_other: OnceLock::new(),
             calls: ShardedMap::new(16),
             net: OnceLock::new(),
         }
@@ -203,7 +207,7 @@ impl SipTrace {
         if !self.on.load(Ordering::Relaxed) {
             return;
         }
-        let Some(sock) = self.sock.get() else { return };
+        let Some(sock) = self.sock_for(to) else { return };
         if !self.hep.load(Ordering::Relaxed) {
             // Plain duplicates: SIP only (no HEP log records).
             if proto_type == 1 {
@@ -218,6 +222,23 @@ impl SipTrace {
         if let Some(p) = hep3(&h, payload) {
             let _ = sock.send_to(&p, to);
         }
+    }
+
+    /// The socket to send to `to` from: the configured one, or for a
+    /// collector of the other address family (and no `send_sock_addr`
+    /// fixing the source), a wildcard socket of that family.
+    fn sock_for(&self, to: SocketAddr) -> Option<&UdpSocket> {
+        let main = self.sock.get()?;
+        let same = main.local_addr().is_ok_and(|a| a.is_ipv4() == to.is_ipv4());
+        if same || lock(&self.send_from).is_some() {
+            return Some(main);
+        }
+        self.sock_other
+            .get_or_init(|| {
+                let any = if to.is_ipv4() { SocketAddr::from(([0, 0, 0, 0], 0)) } else { SocketAddr::from(([0u16; 8], 0)) };
+                UdpSocket::bind(any).map_err(|e| sip_core::log::log(sip_core::log::L_ERR, &format!("siptrace: no socket for {to}: {e}"))).ok()
+            })
+            .as_ref()
     }
 
     fn default_to(&self) -> Option<SocketAddr> {
@@ -730,6 +751,25 @@ mod send_tests {
 
     fn has(p: &[u8], needle: &[u8]) -> bool {
         p.windows(needle.len()).any(|w| w == needle)
+    }
+
+    #[test]
+    fn a_collector_of_the_other_address_family_is_reached_too() {
+        // The default collector is IPv4, so the socket is an IPv4 one; a
+        // sip_trace("sip:[::1]:…") to an IPv6 collector still gets there.
+        let Ok(six) = UdpSocket::bind("[::1]:0") else { return };
+        six.set_read_timeout(Some(std::time::Duration::from_secs(2))).unwrap();
+        let c = Collector::new();
+        let t = SipTrace::default();
+        t.sock.set(UdpSocket::bind("0.0.0.0:0").unwrap()).unwrap();
+        t.collector.set(c.addr()).unwrap();
+        t.send(six.local_addr().unwrap(), rec(1), b"INVITE sip:x SIP/2.0");
+        let mut buf = [0u8; 2048];
+        let n = six.recv(&mut buf).expect("the IPv6 collector got the record");
+        assert!(has(&buf[..n], b"INVITE sip:x"));
+        // And the IPv4 one still works through the first socket.
+        t.send(c.addr(), rec(1), b"INVITE sip:y SIP/2.0");
+        assert!(c.packets().iter().any(|p| has(p, b"INVITE sip:y")));
     }
 
     #[test]

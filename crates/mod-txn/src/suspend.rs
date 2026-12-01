@@ -130,6 +130,7 @@ impl Tm {
             req: ctx.render_uri(ctx.msg.ruri().map(<[u8]>::to_vec).as_deref()).to_vec(),
             new_ruri: ctx.new_ruri.clone(),
             dst: ctx.dst,
+            dst_unresolved: ctx.ext::<sip_core::module::UnresolvedDst>().is_some(),
             ruri_q: ctx.ruri_q,
             branches: ctx.branches.clone(),
             path,
@@ -168,6 +169,9 @@ impl Tm {
         let mut ctx = Ctx::new(&mut msg, &mut lumps, &mut out, &*net, None, up, 0);
         ctx.new_ruri = saved.new_ruri;
         ctx.dst = saved.dst;
+        if saved.dst_unresolved {
+            ctx.set_unresolved_dst();
+        }
         ctx.ruri_q = saved.ruri_q;
         ctx.branches = saved.branches;
         if let Some(p) = saved.path {

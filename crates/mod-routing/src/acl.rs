@@ -1053,6 +1053,60 @@ mod tests {
     }
 
     #[test]
+    fn tables_load_from_a_database_with_bad_rows_skipped_or_refused() {
+        let d = std::env::temp_dir().join(format!("ferrosip-acl-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        // Kamailio dbtext: a `:` inside a value is written `\:`.
+        std::fs::write(
+            d.join("address"),
+            "grp(int) ip_addr(string) mask(int) port(int) tag(string,null)\n\
+             1:10.0.0.0:8:0:lan\n\
+             2:192.0.2.5:32:70000:too-big\n\
+             3:2001\\:db8\\:\\::32:5060:v6\n",
+        )
+        .unwrap();
+        std::fs::write(
+            d.join("trusted"),
+            "src_ip(string) proto(string) from_pattern(string,null) ruri_pattern(string,null) tag(string,null) priority(int)\n\
+             192.0.2.0/24:any:::low:1\n\
+             192.0.2.7:udp:::high:9\n",
+        )
+        .unwrap();
+        let p = Permissions::default();
+        p.set_param("db_url", &Arg::Str(format!("text://{}", d.display()))).unwrap();
+        assert_eq!(p.reload_address(), Ok(2), "the row with port 70000 is skipped");
+        assert_eq!(p.match_addr(Some(1), ip("10.9.9.9"), 5060).map(|r| r.tag), Some("lan".into()));
+        assert_eq!(p.match_addr(Some(3), ip("2001:db8::1"), 5060).map(|r| r.tag), Some("v6".into()));
+        assert!(p.match_addr(Some(3), ip("2001:db8::1"), 5061).is_none(), "the port must match");
+        assert!(p.match_addr(None, ip("192.0.2.5"), 70).is_none());
+        assert_eq!(p.reload_trusted(), Ok(2));
+        let tags: Vec<String> = read(&p.trusted).iter().map(|t| t.tag.clone()).collect();
+        assert_eq!(tags, ["high", "low"], "highest priority first");
+
+        // A bad address or pattern refuses the reload and keeps what was loaded.
+        std::fs::write(
+            d.join("trusted"),
+            "src_ip(string) proto(string) from_pattern(string,null) ruri_pattern(string,null) tag(string,null) priority(int)\n192.0.2.9:udp:(::x:1\n",
+        )
+        .unwrap();
+        let e = p.reload_trusted();
+        assert!(e.as_ref().is_err_and(|e| e.contains("bad pattern")), "{e:?}");
+        assert_eq!(read(&p.trusted).len(), 2);
+        std::fs::write(
+            d.join("trusted"),
+            "src_ip(string) proto(string) from_pattern(string,null) ruri_pattern(string,null) tag(string,null) priority(int)\n192.0.2.9:sctp2:::x:1\n",
+        )
+        .unwrap();
+        assert!(p.reload_trusted().unwrap_err().contains("bad proto"));
+        std::fs::write(d.join("address"), "grp(int) ip_addr(string) mask(int) port(int) tag(string,null)\n1:not-an-ip:8:0:x\n").unwrap();
+        assert!(p.reload_address().unwrap_err().contains("bad ip_addr"));
+        assert_eq!(read(&p.address).len(), 2);
+        let _ = std::fs::remove_dir_all(&d);
+        assert!(Permissions::default().reload_address().unwrap_err().contains("db_url not set"));
+    }
+
+    #[test]
     fn credentials_username_and_realm() {
         let net = FakeNet(vec![]);
         let cases = [

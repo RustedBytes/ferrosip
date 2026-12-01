@@ -382,6 +382,82 @@ mod tests {
         }
     }
 
+    /// A one-request HTTP server answering `reply` (raw); returns its URL
+    /// and the request it got.
+    fn server(reply: &'static str) -> (String, std::thread::JoinHandle<String>) {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/path?q=1", l.local_addr().unwrap());
+        let h = std::thread::spawn(move || {
+            let (s, _) = l.accept().unwrap();
+            let mut r = BufReader::new(&s);
+            let mut head = String::new();
+            loop {
+                let mut line = String::new();
+                if r.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                    break;
+                }
+                head.push_str(&line);
+            }
+            let len =
+                head.lines().find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap())).unwrap_or(0);
+            let mut body = vec![0; len];
+            r.read_exact(&mut body).unwrap();
+            (&s).write_all(reply.as_bytes()).unwrap();
+            format!("{head}\r\n{}", String::from_utf8_lossy(&body))
+        });
+        (url, h)
+    }
+
+    #[test]
+    fn perform_sends_the_request_and_reads_the_reply() {
+        let (url, h) = server("HTTP/1.1 200 OK\r\nContent-Length: 5\r\nX-Id: 7\r\nConnection: close\r\n\r\nhello");
+        let r = perform(&url, &HttpReq::default(), Duration::from_secs(5));
+        let req = h.join().unwrap();
+        assert!(req.starts_with("GET /path?q=1 HTTP/1.1\r\n"), "no body: GET: {req}");
+        assert!(r.ok && r.status == 200 && r.reason == "OK" && r.body == "hello", "{r:?}");
+        assert!(r.headers.iter().any(|(n, v)| n == "x-id" && v == "7"), "{r:?}");
+
+        let (url, h) = server("HTTP/1.1 201 Created\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        let q = HttpReq {
+            body: "{\"a\":1}".into(),
+            hdrs: vec!["Content-Type: application/json".into(), "X-Trace: a:b".into(), "no colon".into()],
+            user: Some("alice".into()),
+            pass: Some("s3cret".into()),
+            ..Default::default()
+        };
+        let r = perform(&url, &q, Duration::from_secs(5));
+        let req = h.join().unwrap();
+        assert!(req.starts_with("POST /path?q=1 HTTP/1.1\r\n"), "a body: POST: {req}");
+        let lower = req.to_ascii_lowercase();
+        assert!(lower.contains("content-type: application/json\r\n") && lower.contains("x-trace: a:b\r\n"), "{req}");
+        assert!(req.contains(&format!("Basic {}", b64("alice:s3cret"))), "{req}");
+        assert!(req.ends_with("{\"a\":1}"), "{req}");
+        assert_eq!((r.ok, r.status), (true, 201));
+
+        // An explicit method; a 4xx/5xx is a reply, not a failure.
+        let (url, h) = server("HTTP/1.1 503 Service Unavailable\r\nContent-Length: 4\r\nConnection: close\r\n\r\ndown");
+        let r = perform(&url, &HttpReq { method: Some("delete".into()), ..Default::default() }, Duration::from_secs(5));
+        assert!(h.join().unwrap().starts_with("DELETE "));
+        assert!(r.ok && r.status == 503 && r.reason == "Service Unavailable" && r.body == "down", "{r:?}");
+    }
+
+    #[test]
+    fn perform_reports_refused_connections_and_timeouts() {
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let r = perform(&format!("http://127.0.0.1:{port}/"), &HttpReq::default(), Duration::from_secs(2));
+        assert!(!r.ok && !r.err.is_empty() && r.status == 0, "{r:?}");
+        // A server that accepts and never answers: the request's timeout wins.
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/", l.local_addr().unwrap());
+        let t = Instant::now();
+        let r = perform(&url, &HttpReq { timeout_ms: Some(200), ..Default::default() }, Duration::from_secs(30));
+        assert!(!r.ok && t.elapsed() < Duration::from_secs(5), "{r:?} after {:?}", t.elapsed());
+        assert!(r.ms >= 150, "{r:?}");
+        drop(l);
+        assert!(!perform("not a url", &HttpReq::default(), Duration::from_secs(1)).ok);
+    }
+
     #[test]
     fn http_req_setters() {
         let mut r = HttpReq::default();

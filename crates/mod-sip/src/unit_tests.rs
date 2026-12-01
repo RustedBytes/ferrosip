@@ -8,6 +8,7 @@ use sip_core::pv::{PvTable, Val};
 use sip_core::{Dest, Lumps, Outbound, Proto, Registry};
 use std::net::SocketAddr;
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 /// An Outbound that keeps what is sent.
 #[derive(Default)]
@@ -587,6 +588,10 @@ fn keep_hf_keeps_mandatory_and_matching_headers() {
         ["Via", "From", "To", "Call-ID", "CSeq", "Max-Forwards", "Contact", "X-Custom", "x-custom", "Content-Type", "Content-Length"],
         "Supported is the only one removed"
     );
+    // The compact form of Content-Type is Content-Type too (the body stays typed).
+    let compact = invite().replace("Content-Type: application/sdp", "c: application/sdp");
+    let (_, out) = apply(&reg, &compact, "keep_hf", &[s("^x-")]);
+    assert!(header_lines(&out).iter().any(|l| l.starts_with("c: application/sdp")), "{out}");
 }
 
 // -------------------------------------------------------------- siputils
@@ -1005,4 +1010,251 @@ fn every_module_name_loads() {
         reg.load(m).unwrap_or_else(|e| panic!("{n}: {e}"));
     }
     assert!(module("tm").is_none());
+}
+
+// --------------------------------------------- cfgutils, corex, kex, pv…
+
+fn misc_registry() -> Registry {
+    let mut reg = Registry::default();
+    reg.load(Arc::new(sip_core::corefns::CoreModule)).unwrap();
+    for n in ["cfgutils", "corex", "kex", "statistics", "counters", "pv", "blst"] {
+        reg.load(module(n).unwrap()).unwrap();
+    }
+    reg
+}
+
+fn opts() -> String {
+    req("OPTIONS sip:bob@192.0.2.7:5070 SIP/2.0", "CSeq: 1 OPTIONS\r\n", "")
+}
+
+#[test]
+fn cfgutils_probability_global_flags_and_locks() {
+    let reg = misc_registry();
+    let o = opts();
+    assert_eq!(rc_of(&reg, &o, "rand_get_prob", &[]), 10, "Kamailio's default 10%");
+    assert_eq!(rc_of(&reg, &o, "rand_set_prob", &[Arg::Int(150)]), 1);
+    assert_eq!(rc_of(&reg, &o, "rand_get_prob", &[]), 100, "clamped to 100");
+    assert_eq!(rc_of(&reg, &o, "rand_event", &[]), 1, "100%: always");
+    assert_eq!(rc_of(&reg, &o, "rand_set_prob", &[Arg::Int(-5)]), 1);
+    assert_eq!(rc_of(&reg, &o, "rand_event", &[]), -1, "0%: never");
+    assert_eq!(rc_of(&reg, &o, "rand_reset_prob", &[]), 1);
+    assert_eq!(rc_of(&reg, &o, "rand_get_prob", &[]), 10);
+
+    assert_eq!(rc_of(&reg, &o, "is_gflag", &[Arg::Int(3)]), -1);
+    assert_eq!(rc_of(&reg, &o, "set_gflag", &[Arg::Int(3)]), 1);
+    assert_eq!(rc_of(&reg, &o, "is_gflag", &[Arg::Int(3)]), 1, "global: seen by the next message");
+    assert_eq!(rc_of(&reg, &o, "is_gflag", &[Arg::Int(4)]), -1);
+    assert_eq!(rc_of(&reg, &o, "reset_gflag", &[Arg::Int(3)]), 1);
+    assert_eq!(rc_of(&reg, &o, "is_gflag", &[Arg::Int(3)]), -1);
+    assert!(fixup_fails(&reg, "set_gflag", &[Arg::Int(64)]), "flags are 0..63");
+
+    assert_eq!(rc_of(&reg, &o, "trylock", &[s("k")]), 1);
+    assert_eq!(rc_of(&reg, &o, "trylock", &[s("k")]), -1, "held");
+    assert_eq!(rc_of(&reg, &o, "unlock", &[s("k")]), 1);
+    assert_eq!(rc_of(&reg, &o, "unlock", &[s("k")]), -1, "not held any more");
+    assert_eq!(rc_of(&reg, &o, "lock", &[s("k")]), 1);
+    assert_eq!(rc_of(&reg, &o, "trylock", &[s("k")]), -1);
+    assert_eq!(rc_of(&reg, &o, "unlock", &[s("k")]), 1);
+    assert_eq!(rc_of(&reg, &o, "usleep", &[Arg::Int(1)]), 1);
+    assert_eq!(rc_of(&reg, &o, "sleep", &[Arg::Int(0)]), 1);
+}
+
+#[test]
+fn message_script_and_x_flags_live_on_the_message() {
+    let reg = misc_registry();
+    with(&opts(), |ctx| {
+        for (set, reset, is) in [("setxflag", "resetxflag", "isxflagset"), ("setsflag", "resetsflag", "issflagset")] {
+            assert_eq!(call(&reg, ctx, is, &[Arg::Int(5)]), -1, "{is}");
+            assert_eq!(call(&reg, ctx, set, &[Arg::Int(5)]), 1);
+            assert_eq!(call(&reg, ctx, is, &[Arg::Int(5)]), 1, "{is}");
+            assert_eq!(call(&reg, ctx, is, &[Arg::Int(6)]), -1, "{is}");
+            assert_eq!(call(&reg, ctx, reset, &[Arg::Int(5)]), 1);
+            assert_eq!(call(&reg, ctx, is, &[Arg::Int(5)]), -1, "{is}");
+        }
+        // Each kind of flag is its own set.
+        assert_eq!(call(&reg, ctx, "setxflag", &[Arg::Int(1)]), 1);
+        assert_eq!(call(&reg, ctx, "issflagset", &[Arg::Int(1)]), -1);
+        assert_eq!(call(&reg, ctx, "is_faked_msg", &[]), -1);
+    });
+    assert_eq!(rc_of(&reg, &opts(), "issflagset", &[Arg::Int(5)]), -1, "a new message starts clear");
+}
+
+#[test]
+fn corex_ruri_user_send_and_send_data() {
+    let reg = misc_registry();
+    assert_eq!(rc_of(&reg, &opts(), "has_ruri_user", &[]), 1);
+    let no_user = req("OPTIONS sip:192.0.2.7 SIP/2.0", "CSeq: 1 OPTIONS\r\n", "");
+    assert_eq!(rc_of(&reg, &no_user, "has_ruri_user", &[]), -1);
+    let empty_user = req("OPTIONS sip:@192.0.2.7 SIP/2.0", "CSeq: 1 OPTIONS\r\n", "");
+    assert_eq!(rc_of(&reg, &empty_user, "has_ruri_user", &[]), -1);
+
+    // send(): the message as it is, to $du, else the R-URI's host.
+    let ((), sent) = with(&opts(), |ctx| assert_eq!(call(&reg, ctx, "send", &[]), 1));
+    assert_eq!(sent.len(), 1);
+    assert!(
+        sent[0].starts_with("OPTIONS sip:bob@192.0.2.7:5070 SIP/2.0\r\nVia: SIP/2.0/UDP 192.0.2.1:5060;branch=z9hG4bK1\r\n"),
+        "no Via of ours: {}",
+        sent[0]
+    );
+    let ((), sent) = with(&opts(), |ctx| assert_eq!(call(&reg, ctx, "send_data", &[s("sip:192.0.2.9:5080"), s("ping")]), 1));
+    assert_eq!(sent, ["ping"]);
+    let ((), sent) = with(&opts(), |ctx| assert_eq!(call(&reg, ctx, "send_data", &[s("not a uri"), s("ping")]), -1));
+    assert!(sent.is_empty());
+}
+
+#[test]
+fn an_unresolvable_dst_uri_sends_nowhere_rather_than_to_the_ruri() {
+    let reg = misc_registry();
+    let ((), sent) = with(&opts(), |ctx| {
+        assert_eq!(call(&reg, ctx, "setdsturi", &[s("sip:192.0.2.9:5080")]), 1);
+        assert_eq!(call(&reg, ctx, "isdsturiset", &[]), 1);
+        // A bad one replaces it: not the earlier $du, and not the R-URI.
+        assert_eq!(call(&reg, ctx, "setdsturi", &[s("sip:no-such-host.invalid")]), -1);
+        assert_eq!(call(&reg, ctx, "isdsturiset", &[]), -1);
+        assert_eq!(call(&reg, ctx, "send", &[]), -1);
+        assert_eq!(call(&reg, ctx, "blst_is_blocklisted", &[]), -1);
+        // resetdsturi() forgets it: the R-URI decides again.
+        assert_eq!(call(&reg, ctx, "resetdsturi", &[]), 1);
+        assert_eq!(call(&reg, ctx, "send", &[]), 1);
+    });
+    assert_eq!(sent.len(), 1);
+}
+
+#[test]
+fn kex_pv_printf_and_km_append_branch() {
+    let reg = misc_registry();
+    let pvs = core_pvs();
+    with(&opts(), |ctx| {
+        let out = fmt("$var(out)", pvs.pvs());
+        assert_eq!(call(&reg, ctx, "pv_printf", &[out, fmt("user=$rU", pvs.pvs())]), 1);
+        let v = sip_core::pv::parse_pv("$var(out)", pvs.pvs()).unwrap().get(ctx);
+        assert_eq!(v, Val::Str("user=bob".into()));
+        assert_eq!(call(&reg, ctx, "km_append_branch", &[s("sip:carol@192.0.2.8")]), 1);
+        assert_eq!(call(&reg, ctx, "km_append_branch", &[]), 1, "the R-URI itself");
+        let uris: Vec<String> = ctx.branches.iter().map(|b| String::from_utf8_lossy(&b.uri).into_owned()).collect();
+        assert_eq!(uris, ["sip:carol@192.0.2.8", "sip:bob@192.0.2.7:5070"]);
+    });
+}
+
+#[test]
+fn statistics_and_counters_share_the_core_statistics() {
+    let reg = misc_registry();
+    let o = opts();
+    let value = |spec: &str| sip_core::stats::get(spec).first().map(|v| v.2);
+    assert_eq!(rc_of(&reg, &o, "update_stat", &[s("ut_grp:calls"), Arg::Int(5)]), 1);
+    assert_eq!(rc_of(&reg, &o, "update_stat", &[s("ut_grp:calls"), Arg::Int(-2)]), 1);
+    assert_eq!(value("ut_grp:calls"), Some(3));
+    assert_eq!(rc_of(&reg, &o, "reset_stat", &[s("ut_grp:calls")]), 1);
+    assert_eq!(value("ut_grp:calls"), Some(0));
+    assert_eq!(rc_of(&reg, &o, "update_stat", &[s("ut_no_group"), Arg::Int(1)]), 1);
+    assert_eq!(value("script:ut_no_group"), Some(1), "no group: \"script\"");
+
+    assert_eq!(rc_of(&reg, &o, "cnt_inc", &[s("ut_cnt.hits")]), 1);
+    assert_eq!(rc_of(&reg, &o, "cnt_add", &[s("ut_cnt.hits"), Arg::Int(10)]), 1);
+    assert_eq!(value("ut_cnt:hits"), Some(11));
+    assert_eq!(rc_of(&reg, &o, "cnt_reset", &[s("ut_cnt.hits")]), 1);
+    assert_eq!(value("ut_cnt:hits"), Some(0));
+    assert_eq!(rc_of(&reg, &o, "cnt_inc", &[s(".odd")]), 1);
+    assert_eq!(value("script:.odd"), Some(1), "an empty group is no group");
+}
+
+#[test]
+fn pv_module_tests_and_sets_variables() {
+    let reg = misc_registry();
+    let pvs = core_pvs();
+    with(&opts(), |ctx| {
+        let v = || fmt("$var(x)", pvs.pvs());
+        assert_eq!(call(&reg, ctx, "not_empty", &[v()]), -1, "unset is empty");
+        sip_core::pv::parse_pv("$var(x)", pvs.pvs()).unwrap().set(ctx, Val::Int(0)).unwrap();
+        assert_eq!(call(&reg, ctx, "is_int", &[v()]), 1);
+        assert_eq!(call(&reg, ctx, "not_empty", &[v()]), -1, "0 is empty");
+        sip_core::pv::parse_pv("$var(x)", pvs.pvs()).unwrap().set(ctx, Val::Str("abc".into())).unwrap();
+        assert_eq!(call(&reg, ctx, "typeof", &[v(), s("str")]), 1);
+        assert_eq!(call(&reg, ctx, "typeof", &[v(), s("INT")]), -1);
+        assert_eq!(call(&reg, ctx, "not_empty", &[v()]), 1);
+        assert_eq!(call(&reg, ctx, "pv_isset", &[fmt("$avp(none)", pvs.pvs())]), -1);
+        let avp = || fmt("$avp(a)", pvs.pvs());
+        sip_core::pv::parse_pv("$avp(a)", pvs.pvs()).unwrap().set(ctx, Val::Int(7)).unwrap();
+        assert_eq!(call(&reg, ctx, "pv_isset", &[avp()]), 1);
+        assert_eq!(call(&reg, ctx, "typeof", &[avp(), s("int")]), 1);
+        assert_eq!(call(&reg, ctx, "pv_unset", &[avp()]), 1);
+        assert_eq!(call(&reg, ctx, "pv_isset", &[avp()]), -1);
+        assert_eq!(call(&reg, ctx, "typeof", &[avp(), s("null")]), 1);
+
+        assert_eq!(call(&reg, ctx, "xavp_params_explode", &[s("a=1; b = two ;flag;;"), s("p")]), 1);
+        let item = ctx.ext::<sip_core::pvcore::TxnVars>().and_then(|t| t.xavps.get("p")).and_then(|v| v.first()).cloned().unwrap();
+        assert_eq!(item.get("a"), Some(&Val::Str("1".into())));
+        assert_eq!(item.get("b"), Some(&Val::Str("two".into())));
+        assert_eq!(item.get("flag"), Some(&Val::Str(String::new())));
+        assert_eq!(item.len(), 3);
+    });
+    assert!(fixup_fails(&reg, "pv_isset", &[s("not a variable")]));
+}
+
+// ---------------------------------------------------------------- exec
+
+fn exec_registry(params: &[(&str, Arg)]) -> Registry {
+    let m = module("exec").unwrap();
+    for (n, v) in params {
+        m.set_param(n, v).unwrap();
+    }
+    let mut reg = Registry::default();
+    reg.load(m).unwrap();
+    reg
+}
+
+fn avps(ctx: &Ctx<'_, '_>, name: &str) -> Vec<Val> {
+    ctx.ext::<sip_core::TxnVars>().and_then(|t| t.avps.get(name)).cloned().unwrap_or_default()
+}
+
+#[test]
+fn exec_avp_captures_lines_into_avps() {
+    let reg = exec_registry(&[]);
+    with(&opts(), |ctx| {
+        assert_eq!(call(&reg, ctx, "exec_avp", &[s("printf 'one\\n42\\nthree\\n'")]), 1);
+        assert_eq!(avps(ctx, "1"), [Val::Str("one".into())]);
+        assert_eq!(avps(ctx, "2"), [Val::Int(42)]);
+        assert_eq!(avps(ctx, "3"), [Val::Str("three".into())]);
+        assert_eq!(call(&reg, ctx, "exec_avp", &[s("printf 'a\\nb\\nc\\n'"), s("$avp(x);y")]), 1);
+        assert_eq!((avps(ctx, "x"), avps(ctx, "y")), (vec![Val::Str("a".into())], vec![Val::Str("b".into())]), "lines past the list are dropped");
+        assert_eq!(call(&reg, ctx, "exec_avp", &[s("exit 3")]), -1, "a failing command");
+        // The SIP_* environment.
+        assert_eq!(call(&reg, ctx, "exec_avp", &[s("echo \"$SIP_RURI|$SIP_USER|$SIP_SRCIP|$SIP_HF_CALL_ID\""), s("env")]), 1);
+        assert_eq!(avps(ctx, "env"), [Val::Str("sip:bob@192.0.2.7:5070|bob|192.0.2.1|c1@192.0.2.1".into())]);
+    });
+    let quiet = exec_registry(&[("setvars", Arg::Int(0))]);
+    with(&opts(), |ctx| {
+        assert_eq!(call(&quiet, ctx, "exec_avp", &[s("echo \"[$SIP_RURI]\""), s("e")]), 1);
+        assert_eq!(avps(ctx, "e"), [Val::Str("[]".into())], "setvars off");
+    });
+}
+
+#[test]
+fn exec_dset_sets_the_ruri_and_branches_and_exec_msg_pipes_the_message() {
+    let reg = exec_registry(&[]);
+    with(&opts(), |ctx| {
+        // $1 is the R-URI.
+        assert_eq!(call(&reg, ctx, "exec_dset", &[s("f() { echo sip:vm@192.0.2.20; echo not-a-uri; echo \"$1\"; }; f")]), 1);
+        assert_eq!(ctx.ruri(), b"sip:vm@192.0.2.20");
+        let b: Vec<Vec<u8>> = ctx.branches.iter().map(|b| b.uri.clone()).collect();
+        assert_eq!(b, [b"sip:bob@192.0.2.7:5070".to_vec()], "bad lines are skipped");
+        assert_eq!(call(&reg, ctx, "exec_dset", &[s("echo garbage; true")]), -1, "the first line must be a URI");
+        assert_eq!(call(&reg, ctx, "exec_dset", &[s("true")]), -1, "no output");
+        assert_eq!(call(&reg, ctx, "exec_msg", &[s("grep -q '^OPTIONS sip:bob@192.0.2.7:5070 SIP/2.0'")]), 1);
+        assert_eq!(call(&reg, ctx, "exec_msg", &[s("grep -q INVITE")]), -1);
+        assert_eq!(call(&reg, ctx, "exec_cmd", &[s("true")]), 1);
+    });
+}
+
+#[test]
+fn time_to_kill_bounds_the_wait_even_when_the_shell_started_a_child() {
+    let reg = exec_registry(&[("time_to_kill", Arg::Int(200))]);
+    with(&opts(), |ctx| {
+        let t = Instant::now();
+        assert_eq!(call(&reg, ctx, "exec_avp", &[s("echo early; sleep 5; echo late")]), -1);
+        assert!(t.elapsed() < Duration::from_secs(2), "the worker waited {:?}", t.elapsed());
+        let t = Instant::now();
+        assert_eq!(call(&reg, ctx, "exec_msg", &[s("sleep 5; true")]), -1);
+        assert!(t.elapsed() < Duration::from_secs(2), "the worker waited {:?}", t.elapsed());
+    });
 }
