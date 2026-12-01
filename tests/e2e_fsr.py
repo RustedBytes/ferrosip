@@ -729,8 +729,12 @@ check("[feature] values are constants (closed = true → an unconditional 503)",
 c = subprocess.run([BIN, "check", "--config", f"{ROOT}/examples/fsr/ferrosip.toml", "--overlay", f"{ROOT}/examples/fsr/envs/prod.toml"], capture_output=True, text=True)
 f = subprocess.run([BIN, "fmt", "--check", f"{ROOT}/examples/fsr/routes"], capture_output=True, text=True)
 check("examples/fsr checks, and is formatted", c.returncode == 0 and f.returncode == 0, c.stderr + f.stdout + f.stderr)
-for ex in ("fsr", "toml"):
-    l = subprocess.run([BIN, "lint", "--config", "ferrosip.toml", "-D", "warnings"], capture_output=True, text=True, cwd=f"{ROOT}/examples/{ex}")
+f = subprocess.run([BIN, "fmt", "--check", f"{ROOT}/examples/grpc/routing.fsr"], capture_output=True, text=True)
+check("examples/grpc is formatted", f.returncode == 0, f.stdout + f.stderr)
+for ex in ("fsr", "toml", "grpc"):
+    # examples/grpc reads its token from the environment.
+    env = dict(os.environ, GRPC_TOKEN="lint")
+    l = subprocess.run([BIN, "lint", "--config", "ferrosip.toml", "-D", "warnings"], capture_output=True, text=True, cwd=f"{ROOT}/examples/{ex}", env=env)
     check(f"examples/{ex} passes ferrosip lint -D warnings", l.returncode == 0, l.stderr[-1500:])
 # The container's config (Dockerfile, docker-compose.yml).
 c = subprocess.run([BIN, "check", "--config", f"{ROOT}/etc/docker/ferrosip.toml"], capture_output=True, text=True)

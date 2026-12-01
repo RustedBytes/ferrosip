@@ -542,6 +542,8 @@ router = "http://127.0.0.1:50052"   # for grpc.decide
   waits, and the worker doesn't. After a failed `await txn.relay` it picks
   the next carrier (external failover).
 - **Security:** an admin and a read-only bearer token, TLS, and mutual TLS.
+- **Clients:** Python and Go examples, a client and a Router, in
+  [`examples/grpc`](../examples/grpc/README.md).
 - **Shutdown:** health turns `NOT_SERVING` as soon as ferrosip starts
   draining, so probes move traffic away before it exits.
 

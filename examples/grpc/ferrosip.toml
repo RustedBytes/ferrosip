@@ -1,0 +1,21 @@
+# ferrosip for the examples: SIP on 5060, the gRPC API on 50051, and the
+# Router service (router.py / the Go router) on 50052.
+#   ferrosip --config ferrosip.toml
+[core]
+workers = 2
+
+[[listen]]
+proto = "udp"
+addr = "127.0.0.1:5060"
+
+[modules.grpc]
+listen = "127.0.0.1:50051"
+token = "${GRPC_TOKEN}"
+router = "http://127.0.0.1:50052"
+router_timeout = "500ms"
+
+# Bridges (third-party call control); ring_timeout defaults to 30s.
+[modules.b2bua]
+
+[routing]
+entry = "routing.fsr"

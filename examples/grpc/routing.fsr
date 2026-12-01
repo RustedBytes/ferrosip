@@ -1,0 +1,40 @@
+// Calls routed by your own Router service (python/router.py, go/: router):
+// it picks the first carrier, and the next one each time a carrier fails.
+// The caller sees only the final outcome. Registrations are kept for the
+// Registrations service and the events.
+import grpc, location
+
+route main(msg: Request) {
+    guard msg.max_forwards > 0 else reply(TooManyHops)
+    // The examples run on one machine: only local phones and clients. A
+    // real deployment authenticates (auth.check) or checks permissions.
+    guard msg.src.ip == "127.0.0.1" else reply(Forbidden)
+    if msg.method == REGISTER {
+        location.save(msg)
+    }
+    if msg.method == CANCEL {
+        relay(msg)
+    }
+    guard msg.method == INVITE else reply(MethodNotAllowed)
+    let ask = "inbound"
+    let tries = 0
+    while tries < 4 {
+        let d = await grpc.decide(ask)
+        guard d.ok else reply(ServiceUnavailable, "router: {d.error}")
+        if d.action == "reject" {
+            reply(Forbidden, d.reason)
+        }
+        let res = await txn.relay(msg, timeout: 10s)
+        match res {
+            Final(r) if r.code < 300 => exit
+            Final(r) => {
+                ask = "failover {r.code}"
+            }
+            Timeout => {
+                ask = "failover 408"
+            }
+        }
+        tries = tries + 1
+    }
+    reply(ServiceUnavailable, "every carrier failed")
+}

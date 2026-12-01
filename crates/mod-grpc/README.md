@@ -12,6 +12,8 @@ The `grpc` [module](../../docs/glossary.md#module) is ferrosip's
 - let a service of your own decide where calls go.
 
 The API is [`proto/ferrosip/v1/ferrosip.proto`](proto/ferrosip/v1/ferrosip.proto).
+Ready-to-run Python and Go clients and a Router are in
+[`examples/grpc`](../../examples/grpc/README.md).
 
 | Service | Who serves it | What it does |
 |---|---|---|
@@ -229,6 +231,12 @@ the transaction holds that reply and asks again, for example with
 `relay(msg)` sends the call there. The caller sees only the final
 outcome. A CANCEL while the router is deciding sends the held reply at
 once.
+
+The router is asked about the request as the script got it. Headers that
+an earlier decision added aren't on it (as in Kamailio), so a router that
+tracks which carrier a call is on keeps that by Call-ID. The
+[examples](../../examples/grpc/README.md) do this, with a script that
+fails over through any number of carriers.
 
 The script reads the decision as `d.ok`, `d.action` (`continue`, `relay`,
 `reject`), `d.code`, `d.reason`, `d.uri`, `d.dst`, `d.error` and `d.ms`. A

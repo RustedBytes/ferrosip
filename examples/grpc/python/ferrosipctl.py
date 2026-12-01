@@ -1,0 +1,169 @@
+#!/usr/bin/env python3
+"""A small command-line client for ferrosip's gRPC API.
+
+    export FERROSIP_GRPC=127.0.0.1:50051 FERROSIP_TOKEN=...
+    ./ferrosipctl.py call ul.dump
+    ./ferrosipctl.py regs [aor]
+    ./ferrosipctl.py stats tm: --watch 5000
+    ./ferrosipctl.py events registration dialog bridge
+    ./ferrosipctl.py events sip --call-id a84b4c76e66710
+    ./ferrosipctl.py bridge sip:agent7@pbx.example.com sip:+15551234567@pbx.example.com
+    ./ferrosipctl.py move 1 b sip:supervisor@pbx.example.com
+    ./ferrosipctl.py end 1
+
+Run ./gen.sh first (it writes ferrosip/v1/ferrosip_pb2*.py).
+"""
+
+import argparse
+import json
+import os
+import sys
+
+import grpc
+
+from ferrosip.v1 import ferrosip_pb2 as pb
+from ferrosip.v1 import ferrosip_pb2_grpc as rpc
+
+
+def channel():
+    return grpc.insecure_channel(os.environ.get("FERROSIP_GRPC", "127.0.0.1:50051"))
+
+
+def auth():
+    """The bearer token, as call metadata (none when FERROSIP_TOKEN is unset)."""
+    token = os.environ.get("FERROSIP_TOKEN")
+    return [("authorization", f"Bearer {token}")] if token else []
+
+
+def cmd_call(ch, a):
+    r = rpc.ControlStub(ch).Call(pb.CallRequest(method=a.method, params_json=a.params), metadata=auth())
+    print(json.dumps(json.loads(r.result_json), indent=2))
+
+
+def cmd_methods(ch, a):
+    for m in rpc.ControlStub(ch).ListMethods(pb.ListMethodsRequest(), metadata=auth()).methods:
+        print(f"{m.name:32} {m.help}")
+
+
+def cmd_regs(ch, a):
+    r = rpc.RegistrationsStub(ch).List(pb.ListRegistrationsRequest(aor=a.aor), metadata=auth())
+    for aor in r.aors:
+        print(aor.aor)
+        for c in aor.contacts:
+            q = f" q={c.q:g}" if c.HasField("q") else ""
+            print(f"  {c.uri}  {c.expires_secs}s{q}  from {c.received}  {c.user_agent}")
+
+
+def show_stats(snap):
+    for s in snap.stats:
+        change = f"  ({s.delta:+d})" if s.delta else ""
+        print(f"{s.group}:{s.name} = {s.value}{change}")
+
+
+def cmd_stats(ch, a):
+    stub = rpc.StatsStub(ch)
+    if a.watch:
+        for snap in stub.Watch(pb.WatchStatsRequest(spec=a.spec, interval_ms=a.watch), metadata=auth()):
+            print(f"--- {snap.time_unix_ms}")
+            show_stats(snap)
+    else:
+        show_stats(stub.Get(pb.GetStatsRequest(spec=a.spec), metadata=auth()))
+
+
+TOPICS = {
+    "registration": pb.TOPIC_REGISTRATION,
+    "dialog": pb.TOPIC_DIALOG,
+    "destination": pb.TOPIC_DESTINATION,
+    "security": pb.TOPIC_SECURITY,
+    "sip": pb.TOPIC_SIP,
+    "bridge": pb.TOPIC_BRIDGE,
+}
+
+
+def cmd_events(ch, a):
+    req = pb.SubscribeRequest(topics=[TOPICS[t] for t in a.topics], trace=pb.TraceFilter(call_id=a.call_id or ""))
+    for ev in rpc.EventsStub(ch).Subscribe(req, metadata=auth()):
+        if ev.dropped:
+            print(f"(lost {ev.dropped} events: reading too slowly)")
+        kind = ev.WhichOneof("kind")
+        e = getattr(ev, kind)
+        if kind == "sip":
+            print(f"--- {pb.SipMessage.Direction.Name(e.direction)} {e.src} -> {e.dst}\n{e.data.decode(errors='replace')}")
+        elif kind == "registration":
+            print(f"registration {pb.Registration.Change.Name(e.change)} {e.aor} {e.contact} {e.expires}s")
+        elif kind == "dialog":
+            print(f"dialog {e.state} {e.call_id} {e.from_uri} -> {e.to_uri} {e.end_reason}")
+        elif kind == "bridge":
+            print(f"bridge {e.id} {e.state} a={e.a} b={e.b} {e.cause}")
+        else:
+            print(kind, str(e).replace("\n", " "))
+
+
+def cmd_calls(ch, a):
+    for c in rpc.CallsStub(ch).List(pb.ListCallsRequest(), metadata=auth()).calls:
+        print(f"{c.call_id}  {c.state:9}  {c.from_uri} -> {c.to_uri}  {c.duration_secs}s")
+
+
+def cmd_bridge(ch, a):
+    req = pb.CreateBridgeRequest(a=a.a, b=a.b, outbound_proxy=a.proxy or "", ring_timeout_secs=a.ring)
+    print(rpc.BridgesStub(ch).Create(req, metadata=auth()).id)
+
+
+def cmd_move(ch, a):
+    party = pb.PARTY_CALLER if a.party == "a" else pb.PARTY_CALLEE
+    rpc.BridgesStub(ch).Move(pb.MoveRequest(id=a.id, party=party, target=a.target), metadata=auth())
+
+
+def cmd_end(ch, a):
+    rpc.BridgesStub(ch).End(pb.EndRequest(id=a.id), metadata=auth())
+
+
+def main():
+    p = argparse.ArgumentParser(description="ferrosip gRPC client")
+    sub = p.add_subparsers(dest="cmd", required=True)
+    s = sub.add_parser("call", help="run a management command (what ferroctl runs)")
+    s.add_argument("method")
+    s.add_argument("params", nargs="?", default="", help="parameters as a JSON array, e.g. '[\"alice\"]'")
+    s.set_defaults(f=cmd_call)
+    sub.add_parser("methods", help="every command").set_defaults(f=cmd_methods)
+    s = sub.add_parser("regs", help="registrations")
+    s.add_argument("aor", nargs="?", default="")
+    s.set_defaults(f=cmd_regs)
+    s = sub.add_parser("stats", help="statistics")
+    s.add_argument("spec", nargs="?", default="", help="tm:, tm:rpl_received, … (empty: all)")
+    s.add_argument("--watch", type=int, metavar="MS", help="a snapshot every MS milliseconds")
+    s.set_defaults(f=cmd_stats)
+    s = sub.add_parser("events", help="follow events")
+    s.add_argument("topics", nargs="*", choices=sorted(TOPICS), help="none: all but sip")
+    s.add_argument("--call-id", help="sip only: this Call-ID")
+    s.set_defaults(f=cmd_events)
+    sub.add_parser("calls", help="calls in progress (dialog module)").set_defaults(f=cmd_calls)
+    s = sub.add_parser("bridge", help="call a, then b, and join them (b2bua module)")
+    s.add_argument("a")
+    s.add_argument("b")
+    s.add_argument("--proxy", help="outbound proxy (SIP URI)")
+    s.add_argument("--ring", type=int, default=0, help="seconds each party may ring")
+    s.set_defaults(f=cmd_bridge)
+    s = sub.add_parser("move", help="replace a party of a bridge")
+    s.add_argument("id", type=int)
+    s.add_argument("party", choices=["a", "b"])
+    s.add_argument("target")
+    s.set_defaults(f=cmd_move)
+    s = sub.add_parser("end", help="end a bridge")
+    s.add_argument("id", type=int)
+    s.set_defaults(f=cmd_end)
+    a = p.parse_args()
+    # Streams (events, stats --watch) print each line as it comes, piped too.
+    sys.stdout.reconfigure(line_buffering=True)
+    try:
+        with channel() as ch:
+            a.f(ch, a)
+    except grpc.RpcError as e:
+        print(f"{e.code().name}: {e.details()}", file=sys.stderr)
+        sys.exit(1)
+    except KeyboardInterrupt:
+        pass
+
+
+if __name__ == "__main__":
+    main()
