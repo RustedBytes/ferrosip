@@ -24,7 +24,8 @@ New to the vocabulary? The [glossary](docs/glossary.md) explains each term.
   [`ferrosip import`](docs/glossary.md#import). [`ferrosip lint`](docs/glossary.md#lint) gives
   clippy-style suggestions.
 - **Built to run.** It has limits, [graceful shutdown](docs/glossary.md#graceful-shutdown),
-  [Prometheus metrics](docs/glossary.md#prometheus-metric), a [web UI](docs/glossary.md#web-ui) and a
+  [Prometheus metrics](docs/glossary.md#prometheus-metric), a [web UI](docs/glossary.md#web-ui), a
+  [gRPC API](crates/mod-grpc/README.md) (commands, live events, routing by your own service) and a
   container image. CI covers end-to-end tests for every module group,
   [SIPp](docs/glossary.md#sipp) interop, soak runs and fuzzing.
 

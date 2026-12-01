@@ -173,10 +173,15 @@ impl Usrloc {
         let now = self.now();
         let key: Box<[u8]> = aor.into();
         let track = self.handle_lost_tcp.load(Ordering::Relaxed);
+        let events = sip_core::events::wants(sip_core::events::topic::REGISTRATION);
         let (r, conns) = self.table.alter(key.clone(), |cur| {
             let mut v = cur.unwrap_or_default();
+            let before = events.then(|| v.clone());
             v.retain(|c| c.expires_at > now);
             let r = f(&mut v, now);
+            if let Some(before) = before {
+                publish_changes(&key, &before, &v, now, None);
+            }
             let conns: Vec<ConnId> = if track { v.iter().filter_map(|c| c.received.conn).collect() } else { vec![] };
             ((!v.is_empty()).then_some(v), (r, conns))
         });
@@ -217,8 +222,14 @@ impl Usrloc {
         let now = self.now();
         let track = self.db_mode.load(Ordering::Relaxed) > 0;
         let mut changed = Vec::new();
+        let events = sip_core::events::wants(sip_core::events::topic::REGISTRATION);
         self.table.retain(|k, v| {
             let n = v.len();
+            if events && v.iter().any(|c| c.expires_at <= now) {
+                let before = v.clone();
+                v.retain(|c| c.expires_at > now);
+                publish_changes(k, &before, v, now, None);
+            }
             v.retain(|c| c.expires_at > now);
             if track && v.len() != n {
                 changed.push(k.clone());
@@ -417,10 +428,51 @@ impl Usrloc {
         for aor in aors {
             self.table.alter(aor.clone(), |cur| {
                 let mut v = cur.unwrap_or_default();
+                let before = sip_core::events::wants(sip_core::events::topic::REGISTRATION).then(|| v.clone());
                 v.retain(|c| c.received.conn != Some(id));
+                if let Some(before) = before {
+                    publish_changes(&aor, &before, &v, self.now(), Some(sip_core::events::RegChange::Removed));
+                }
                 ((!v.is_empty()).then_some(v), ())
             });
             self.changed(&aor);
+        }
+    }
+}
+
+/// Registration events for one `AoR`: contacts in `after` and not in
+/// `before` were added; in both with a new expiry or `CSeq`, refreshed; in
+/// `before` only, removed, or expired when their time had run out
+/// (`gone` overrides that: a lost connection removes them).
+fn publish_changes(aor: &[u8], before: &[Contact], after: &[Contact], now: u64, gone: Option<sip_core::events::RegChange>) {
+    use sip_core::events::{Event, RegChange, Registration, publish};
+    let ev = |c: &Contact, change: RegChange| {
+        let s = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+        let expires = if matches!(change, RegChange::Removed | RegChange::Expired) { 0 } else { c.remaining_secs(now) };
+        Event::Registration(Registration {
+            change,
+            aor: s(aor),
+            contact: s(&c.uri),
+            expires,
+            received: c.received.to_string(),
+            user_agent: s(&c.user_agent),
+            instance: c.instance.as_deref().map_or_else(String::new, s),
+            reg_id: c.reg_id.unwrap_or(0),
+            ruid: c.ruid.clone(),
+            call_id: s(&c.callid),
+        })
+    };
+    for c in before {
+        if !after.iter().any(|a| a.ruid == c.ruid) {
+            let change = gone.unwrap_or(if c.expires_at <= now { RegChange::Expired } else { RegChange::Removed });
+            publish(&ev(c, change));
+        }
+    }
+    for c in after {
+        match before.iter().find(|b| b.ruid == c.ruid) {
+            None => publish(&ev(c, RegChange::Added)),
+            Some(b) if b.expires_at != c.expires_at || b.cseq != c.cseq => publish(&ev(c, RegChange::Refreshed)),
+            Some(_) => {}
         }
     }
 }

@@ -1238,6 +1238,32 @@ To: <sip:alice@a.example>\nCall-ID: {callid}\nCSeq: {cseq} REGISTER\n{headers}Co
     }
 
     #[test]
+    fn registration_changes_are_published_as_events() {
+        use sip_core::events::{Event, RegChange, subscribe, topic};
+        let got = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let g = got.clone();
+        // Other tests register alice too: keep only this test's contact.
+        let _sub = subscribe(
+            topic::REGISTRATION,
+            Arc::new(move |e| {
+                if let Event::Registration(r) = e
+                    && r.contact == "sip:evt@203.0.113.77"
+                {
+                    sip_core::sync::lock(&g).push((r.change, r.aor.clone(), r.expires, r.call_id.clone()));
+                }
+            }),
+        );
+        let r = registrar();
+        let c = "Contact: <sip:evt@203.0.113.77>;expires=";
+        assert_eq!(save(&r, "ev1", 1, &format!("{c}120\n")).code, 200);
+        assert_eq!(save(&r, "ev1", 2, &format!("{c}300\n")).code, 200);
+        assert_eq!(save(&r, "ev1", 3, &format!("{c}0\n")).code, 200);
+        let got = sip_core::sync::lock(&got).clone();
+        let alice = |change, expires| (change, "alice".to_string(), expires, "ev1".to_string());
+        assert_eq!(got, [alice(RegChange::Added, 120), alice(RegChange::Refreshed, 300), alice(RegChange::Removed, 0)]);
+    }
+
+    #[test]
     fn registrar_rejects_bad_requests() {
         let r = registrar();
         let fail = |headers: &str| {

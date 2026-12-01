@@ -111,6 +111,16 @@ impl Keepalive {
             }
             (old != if up { State::Up } else { State::Down }).then_some(up)
         };
+        if let Some(up) = changed
+            && sip_core::events::wants(sip_core::events::topic::DESTINATION)
+        {
+            sip_core::events::publish(&sip_core::events::Event::Destination(sip_core::events::Destination {
+                source: "keepalive",
+                uri: uri.to_string(),
+                state: if up { "up" } else { "down" }.into(),
+                group: 0,
+            }));
+        }
         if let (Some(up), Some(hub), Some(net)) = (changed, self.hub.get(), self.net.get()) {
             let u = uri.to_string();
             hub.run_event_with(if up { "keepalive:dst-up" } else { "keepalive:dst-down" }, &**net, None, move |ctx| {
@@ -251,6 +261,30 @@ mod tests {
         assert_eq!(g.len(), 1);
         assert_eq!(g["sip:10.0.0.1"].owner, "config");
         assert_eq!(g["sip:10.0.0.1"].state, State::Unknown);
+    }
+
+    #[test]
+    fn up_and_down_changes_are_published() {
+        use sip_core::events::{Event, subscribe, topic};
+        let got = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let g = got.clone();
+        let _sub = subscribe(
+            topic::DESTINATION,
+            std::sync::Arc::new(move |e| {
+                if let Event::Destination(d) = e
+                    && d.uri == "sip:ka-events"
+                {
+                    lock(&g).push((d.source, d.state.clone()));
+                }
+            }),
+        );
+        let k = Keepalive::default();
+        k.add("sip:ka-events", "t");
+        for up in [false, false, true, true, false] {
+            k.result("sip:ka-events", up);
+        }
+        let s = |x: &str| ("keepalive", x.to_string());
+        assert_eq!(*lock(&got), [s("down"), s("up"), s("down")], "changes only");
     }
 
     #[test]

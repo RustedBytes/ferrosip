@@ -52,6 +52,7 @@ fn module_by_name(name: &str) -> Option<Arc<dyn Module>> {
                 .or_else(|| webui_module(other))
                 .or_else(|| ai_module(other))
                 .or_else(|| prometheus_module(other))
+                .or_else(|| grpc_module(other))
                 .or_else(|| mod_ims::module(other))
                 .or_else(|| mod_async::module(other))
                 .or_else(|| mod_ops::module(other))
@@ -77,6 +78,16 @@ fn prometheus_module(name: &str) -> Option<Arc<dyn Module>> {
 
 #[cfg(not(feature = "prometheus"))]
 fn prometheus_module(_name: &str) -> Option<Arc<dyn Module>> {
+    None
+}
+
+#[cfg(feature = "grpc")]
+fn grpc_module(name: &str) -> Option<Arc<dyn Module>> {
+    (name == "grpc").then(|| Arc::new(mod_grpc::Grpc::default()) as Arc<dyn Module>)
+}
+
+#[cfg(not(feature = "grpc"))]
+fn grpc_module(_name: &str) -> Option<Arc<dyn Module>> {
     None
 }
 
@@ -108,6 +119,7 @@ fn feature_for(name: &str) -> Option<&'static str> {
         "webui" if cfg!(not(feature = "webui")) => Some("webui"),
         "ai" if cfg!(not(feature = "ai")) => Some("ai"),
         "prometheus" if cfg!(not(feature = "prometheus")) => Some("prometheus"),
+        "grpc" if cfg!(not(feature = "grpc")) => Some("grpc"),
         "http_client" | "http_async_client" if cfg!(not(feature = "http")) => Some("http"),
         _ => None,
     }
@@ -124,6 +136,7 @@ fn features() -> Vec<&'static str> {
         ("webui", cfg!(feature = "webui")),
         ("ai", cfg!(feature = "ai")),
         ("prometheus", cfg!(feature = "prometheus")),
+        ("grpc", cfg!(feature = "grpc")),
         ("mimalloc", cfg!(feature = "mimalloc")),
     ]
     .into_iter()
@@ -238,6 +251,8 @@ fn all_modules() -> Vec<&'static str> {
     v.push("ai");
     #[cfg(feature = "prometheus")]
     v.push("prometheus");
+    #[cfg(feature = "grpc")]
+    v.push("grpc");
     // Names a feature left out of this build don't resolve.
     v.retain(|m| module_by_name(m).is_some());
     v
@@ -607,7 +622,7 @@ fn run() -> Result<(), String> {
         // Timers and workers start as in a real run; servers that only take
         // inbound connections don't (a test opens no sockets, so a port in
         // use elsewhere can't fail it).
-        let servers = ["prometheus", "webui", "evapi", "xhttp"];
+        let servers = ["prometheus", "webui", "evapi", "xhttp", "grpc"];
         for m in reg.modules.iter().filter(|m| !servers.contains(&m.name())) {
             m.clone().spawn(h.net.clone() as Arc<dyn Outbound>).map_err(|e| format!("{}: {e}", m.name()))?;
         }

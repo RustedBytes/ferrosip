@@ -8,8 +8,8 @@ The default build has everything except the MySQL and PostgreSQL drivers
 and mimalloc. `cargo build --release --features ferrosip/db-all` adds the
 two drivers (about 95 more crates), for a `mysql://` or `postgres://`
 db_url. `cargo build --release -p ferrosip --no-default-features` also
-leaves out SQLite, Lua, the HTTP client, the web UI, the AI and Prometheus
-modules. `ferrosip --version` prints the features a binary has, and
+leaves out SQLite, Lua, the HTTP client, the web UI, the AI, Prometheus and
+gRPC modules. `ferrosip --version` prints the features a binary has, and
 `bin/ferrosip/README.md` lists them. The Docker image has every feature.
 
 > Full reference: [`ferrosip`](../bin/ferrosip/README.md), [`sipflood`](../tools/sipflood/README.md).

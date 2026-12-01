@@ -1574,3 +1574,32 @@ fn dialog_rpc_commands() {
     assert_eq!(state(&d), State::Deleted);
     assert_eq!(rpc(&reg, "dlg.terminate_dlg", json!(["c1", "ft", "tt"])), Err("dialog not found".into()));
 }
+
+#[test]
+fn dialog_changes_are_published_as_events() {
+    use sip_core::events::{Event, subscribe, topic};
+    let got = Arc::new(Mutex::new(Vec::new()));
+    let g = got.clone();
+    // Other tests use Call-ID c1: this one is evt.
+    let _sub = subscribe(
+        topic::DIALOG,
+        Arc::new(move |e| {
+            if let Event::Dialog(d) = e
+                && d.call_id == "evt"
+            {
+                lock(&g).push(d.clone());
+            }
+        }),
+    );
+    let evt = |s: &str| s.replace("Call-ID: c1", "Call-ID: evt");
+    let dlg = Dialog::default();
+    manage(&dlg, &evt(&invite(""))).1.unwrap();
+    dlg.on_reply_out(evt(&String::from_utf8(reply("200 OK", "tt", "Contact: <sip:bob@203.0.113.2>\n")).unwrap()).as_bytes());
+    with_ctx(&evt(&in_dialog("BYE", 1, false, "")), src(CALLEE), |ctx| dlg.on_request(ctx));
+    let got = lock(&got).clone();
+    let states: Vec<_> = got.iter().map(|d| (d.state, d.end_reason)).collect();
+    assert_eq!(states, [("trying", ""), ("confirmed", ""), ("terminated", "callee_bye")]);
+    let end = got.last().unwrap();
+    assert_eq!((end.from_tag.as_str(), end.to_tag.as_str(), end.from_uri.as_str()), ("ft", "tt", "sip:alice@a.example"));
+    assert!(end.start_unix > 0 && end.duration_secs < 5, "{end:?}");
+}

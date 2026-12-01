@@ -486,6 +486,31 @@ route main(msg: Request) {
 - **Security:** take the prompt only from trusted callers, since it
   steers the AI and spends your API credit.
 
+## gRPC API (mod-grpc)
+
+> Full reference: [`mod-grpc`](../crates/mod-grpc/README.md); the API:
+> [`ferrosip.proto`](../crates/mod-grpc/proto/ferrosip/v1/ferrosip.proto).
+
+```toml
+[modules.grpc]
+listen = "127.0.0.1:50051"
+token = "${GRPC_TOKEN}"
+router = "http://127.0.0.1:50052"   # for grpc.decide
+```
+
+- **Control:** every management command (`ul.dump`, `dlg.end_dlg`,
+  `cfg.reload`, …) as `Call(method, params_json)`.
+- **Events:** a stream of registrations, dialog states, destinations
+  going up or down, `pike` blocks, and SIP messages filtered by Call-ID,
+  method or address. A slow subscriber loses events and is told how many.
+  It never slows SIP down.
+- **Health and reflection:** `grpc.health.v1` and `grpcurl` without the
+  `.proto`.
+- **`await grpc.decide(context)`:** your own `Router` service picks the
+  request URI, next hop, extra headers, or a rejection. The transaction
+  waits, and the worker doesn't.
+- **Security:** a bearer token, TLS, and mutual TLS.
+
 ## Prometheus and Grafana (mod-prometheus)
 
 > Full reference: [`mod-prometheus`](../crates/mod-prometheus/README.md);

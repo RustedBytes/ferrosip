@@ -246,6 +246,12 @@ Each function is `namespace.name(…)`; the namespace is the module's ferrosip n
 | `is_member(who: "Request-URI"\|"To"\|"From"\|"Credentials", group: Str)` | Bool | route, after await | `is_user_in(…)` (group) | The user of the R-URI, To, From or credentials is in the group |
 | `uri_is_member(uri: Uri, group: Str)` | Bool | route, after await | `is_user_in(…)` (group) | The user of this URI is in the group |
 
+## grpc
+
+| function | returns | where | calls | |
+|---|---|---|---|---|
+| `decide(context: Str = "")` | await → RouteDecision (ok, action, code, reason, uri, dst, error, ms) | route | `grpc_decide(…)` (grpc) | Ask the router service (`router`) what to do: `let d = await grpc.decide("inbound")`; its URI, next hop and headers are applied |
+
 ## http
 
 | function | returns | where | calls | |

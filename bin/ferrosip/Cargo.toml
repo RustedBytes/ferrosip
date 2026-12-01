@@ -30,6 +30,7 @@ mod-lua = { workspace = true, optional = true }
 mod-webui = { workspace = true, optional = true }
 mod-ai = { workspace = true, optional = true }
 mod-prometheus = { workspace = true, optional = true }
+mod-grpc = { workspace = true, optional = true }
 mod-ims.workspace = true
 mod-async.workspace = true
 mod-ops.workspace = true
@@ -38,14 +39,14 @@ sip-db.workspace = true
 mimalloc = { version = "0.1", default-features = false, optional = true }
 toml = "1"
 
-# Optional stacks. On by default: SQLite, Lua, HTTP, web UI, AI, Prometheus.
+# Optional stacks. On by default: SQLite, Lua, HTTP, web UI, AI, Prometheus, gRPC.
 # Off by default: the MySQL and PostgreSQL drivers (together about 115 of
 # the build's crates) and mimalloc. With every database driver:
 #   cargo build --release -p ferrosip --features db-all
 # The leanest build:
 #   cargo build --release -p ferrosip --no-default-features
 [features]
-default = ["db-sqlite", "lua", "http", "webui", "ai", "prometheus"]
+default = ["db-sqlite", "lua", "http", "webui", "ai", "prometheus", "grpc"]
 # Database drivers for db_url (text:// is always available).
 db-sqlite = ["sip-db/sqlite"]
 db-mysql = ["sip-db/mysql"]
@@ -59,12 +60,22 @@ webui = ["dep:mod-webui"]
 ai = ["dep:mod-ai"]
 # Prometheus exporter with labels and latency histograms (loadmodule "prometheus").
 prometheus = ["dep:mod-prometheus"]
+# The gRPC API: Control, Events, and grpc.decide (loadmodule "grpc"; tonic).
+grpc = ["dep:mod-grpc"]
 # http_client / http_async_client (ureq).
 http = ["mod-async/http"]
 # mimalloc as the global allocator. Off by default (glibc's malloc is fine);
 # the Docker image turns it on, because musl's malloc is slow under
 # multithreaded load.
 mimalloc = ["dep:mimalloc"]
+
+[dev-dependencies]
+# tests/grpc.rs: a client and a Router service against the running proxy.
+mod-grpc.workspace = true
+tonic = { version = "0.14", default-features = false, features = ["transport"] }
+tonic-health = "0.14"
+tokio = { version = "1", default-features = false, features = ["macros", "rt-multi-thread", "net"] }
+tokio-stream = { version = "0.1", default-features = false, features = ["net"] }
 
 [lints]
 workspace = true

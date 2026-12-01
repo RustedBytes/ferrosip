@@ -491,6 +491,14 @@ impl Dispatcher {
     }
 
     fn event(&self, d: &Dst, up: bool) {
+        if sip_core::events::wants(sip_core::events::topic::DESTINATION) {
+            sip_core::events::publish(&sip_core::events::Event::Destination(sip_core::events::Destination {
+                source: "dispatcher",
+                uri: d.uri.clone(),
+                state: if up { "up" } else { "down" }.into(),
+                group: i64::from(d.setid),
+            }));
+        }
         let (Some(hub), Some(net)) = (self.hub.get(), self.net.get()) else { return };
         let name = if up { "dispatcher:dst-up" } else { "dispatcher:dst-down" };
         if !hub.has_event(name) {
@@ -1431,6 +1439,30 @@ To: \"Bob\" <sip:bob@b.example:5070>;tag=9\nCall-ID: two\nCSeq: 1 INVITE\nConten
         d.probe_result(&off, 500);
         d.probe_result(&off, 200);
         assert_eq!(state(&off), DS_DISABLED, "a disabled destination ignores probes");
+    }
+
+    #[test]
+    fn dispatcher_publishes_destination_up_and_down() {
+        use sip_core::events::{Event, subscribe, topic};
+        let got = Arc::new(Mutex::new(Vec::new()));
+        let g = got.clone();
+        let _sub = subscribe(
+            topic::DESTINATION,
+            Arc::new(move |e| {
+                if let Event::Destination(x) = e
+                    && x.uri == "sip:10.9.9.9:5060"
+                {
+                    lock(&g).push((x.source, x.state.clone(), x.group));
+                }
+            }),
+        );
+        let d = loaded("7 sip:10.9.9.9:5060\n");
+        let x = dst(&d, 7, "sip:10.9.9.9:5060");
+        d.set_state(&x, "i");
+        d.set_state(&x, "ip");
+        d.set_state(&x, "a");
+        let want = [("dispatcher", "down".to_string(), 7), ("dispatcher", "up".to_string(), 7)];
+        assert_eq!(*lock(&got), want, "changes only");
     }
 
     #[test]

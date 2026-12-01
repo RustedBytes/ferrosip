@@ -1,0 +1,151 @@
+# mod-grpc
+
+The `grpc` [module](../../docs/glossary.md#module) is ferrosip's
+[gRPC](../../docs/glossary.md#grpc) API. Use it to:
+- run management commands from code in any language, with generated clients;
+- follow registrations, calls and destination health as a live stream,
+  instead of polling;
+- let a service of your own decide where calls go.
+
+The API is [`proto/ferrosip/v1/ferrosip.proto`](proto/ferrosip/v1/ferrosip.proto).
+
+| Service | Who serves it | What it does |
+|---|---|---|
+| `ferrosip.v1.Control` | ferrosip | `Call(method, params_json)`: every [RPC](../../docs/glossary.md#rpc) command `ferroctl` can send; `ListMethods` |
+| `ferrosip.v1.Events` | ferrosip | `Subscribe(topics)`: a stream of events |
+| `grpc.health.v1.Health` | ferrosip | Health checks, for load balancers and Kubernetes probes |
+| `grpc.reflection.v1` | ferrosip | Server reflection: `grpcurl` works without the `.proto` |
+| `ferrosip.v1.Router` | **you** | `Decide(request)`: what the routing script gets from `await grpc.decide(…)` |
+
+```toml
+# ferrosip.toml
+[modules.grpc]
+listen = "127.0.0.1:50051"
+token = "${GRPC_TOKEN}"                 # clients send `authorization: Bearer <token>`
+# tls_cert = "/etc/ferrosip/grpc.pem"   # serve over TLS
+# tls_key = "/etc/ferrosip/grpc.key.pem"
+# tls_client_ca = "/etc/ferrosip/ca.pem"  # mutual TLS: clients need a certificate from this CA
+router = "http://127.0.0.1:50052"       # your Router service, for grpc.decide
+router_timeout = "500ms"
+```
+
+| Parameter | Default | Meaning |
+|---|---|---|
+| `listen` | empty | `ip:port` of the gRPC server. Empty: no server (only the `router` client) |
+| `token` | empty | Bearer token every `Control` and `Events` call must send. Empty: none |
+| `tls_cert`, `tls_key` | empty | Server certificate and key (PEM): serve over TLS |
+| `tls_client_ca` | empty | Client certificates must chain to this CA (mutual TLS) |
+| `stream_buffer` | 1024 | Events queued per subscriber before new ones are dropped |
+| `router` | empty | URL of your `Router` service (`http://` or `https://`) |
+| `router_ca` | empty | The CA that signed an `https://` router's certificate (required for https) |
+| `router_timeout` | 1s | How long `grpc.decide` waits for the router |
+
+The module needs `tm`, which is loaded with it. It is in the default
+build. `--no-default-features` leaves it out, and the `grpc` cargo feature
+brings it back.
+
+## Control
+
+`Call` runs one command, with its parameters as a JSON array, and returns
+the result as JSON. A command that doesn't exist gets `NOT_FOUND`, bad
+`params_json` gets `INVALID_ARGUMENT`, and a command that fails gets
+`FAILED_PRECONDITION` with its message.
+
+```bash
+H='authorization: Bearer s3cret'
+grpcurl -plaintext -H "$H" 127.0.0.1:50051 ferrosip.v1.Control/ListMethods
+grpcurl -plaintext -H "$H" -d '{"method": "ul.dump"}' 127.0.0.1:50051 ferrosip.v1.Control/Call
+grpcurl -plaintext -H "$H" -d '{"method": "dlg.end_dlg", "params_json": "[1234, 5678]"}' \
+  127.0.0.1:50051 ferrosip.v1.Control/Call
+```
+
+## Events
+
+`Subscribe` streams events until the client cancels. Choose the topics
+(none means every topic but `TOPIC_SIP`):
+
+| Topic | Event | When |
+|---|---|---|
+| `TOPIC_REGISTRATION` | `Registration` | A contact is added, refreshed, removed or expires (or its connection closes) |
+| `TOPIC_DIALOG` | `Dialog` | A dialog goes to `trying`, `early`, `confirmed`, `terminated` (with `end_reason` and `duration_secs`) |
+| `TOPIC_DESTINATION` | `Destination` | A `dispatcher` or `keepalive` destination goes up or down |
+| `TOPIC_SECURITY` | `Security` | `pike` blocks a flooding address |
+| `TOPIC_SIP` | `SipMessage` | Every SIP message received and sent. It is busy, so narrow it with `trace` (Call-ID, method, address) |
+
+```bash
+grpcurl -plaintext -H "$H" -d '{"topics": ["TOPIC_REGISTRATION", "TOPIC_DIALOG"]}' \
+  127.0.0.1:50051 ferrosip.v1.Events/Subscribe
+grpcurl -plaintext -H "$H" -d '{"topics": ["TOPIC_SIP"], "trace": {"call_id": "a84b4c76e66710"}}' \
+  127.0.0.1:50051 ferrosip.v1.Events/Subscribe
+```
+
+Events never slow SIP down. A topic nobody subscribes to costs one atomic
+load where it would be published. A subscriber that reads too slowly loses
+events once its `stream_buffer` is full, and the next event it gets says
+how many it lost (`dropped`).
+
+## Routing decisions: `grpc.decide`
+
+```fsr
+import grpc
+
+route main(msg: Request) {
+    guard msg.method == INVITE else reply(MethodNotAllowed)
+    let d = await grpc.decide("inbound")     // the argument is RouteRequest.context
+    if d.ok && d.action == "relay" {
+        relay(msg)
+    }
+    if d.ok && d.action == "reject" {
+        reply(Forbidden, d.reason)
+    }
+    reply(ServiceUnavailable, "router: {d.error}")
+}
+```
+
+Your `Router.Decide` gets the request: method, URIs, Call-ID, source, every
+header, the body and `context`. While it answers, the transaction is
+suspended and the SIP worker goes on with other messages. The decision's
+`request_uri`, `destination` (like `$du`) and `add_headers` are applied
+before the script continues. A header with a line break in its name or
+value is skipped.
+
+The script reads the decision as `d.ok`, `d.action` (`continue`, `relay`,
+`reject`), `d.code`, `d.reason`, `d.uri`, `d.dst`, `d.error` and `d.ms`. A
+`.cfg` script reads the same values as `$grpc(name)`. When the router
+can't be reached, fails, or takes longer than `router_timeout`, `ok` is
+false and `error` says why (`timeout`, or the gRPC status). The request
+is then left unchanged.
+
+A Router in Python (`python -m grpc_tools.protoc -Iproto --python_out=. --grpc_python_out=. proto/ferrosip/v1/ferrosip.proto`):
+
+```python
+import grpc
+from concurrent import futures
+from ferrosip.v1 import ferrosip_pb2 as pb, ferrosip_pb2_grpc as rpc
+
+class Router(rpc.RouterServicer):
+    def Decide(self, req, ctx):
+        if req.request_uri.startswith("sip:+1900"):
+            return pb.RouteDecision(action=pb.RouteDecision.ACTION_REJECT, code=403, reason="Premium numbers barred")
+        return pb.RouteDecision(action=pb.RouteDecision.ACTION_RELAY, destination="sip:10.0.0.5:5060",
+                                add_headers=[pb.Header(name="X-Route", value="carrier-a")])
+
+server = grpc.server(futures.ThreadPoolExecutor(8))
+rpc.add_RouterServicer_to_server(Router(), server)
+server.add_insecure_port("127.0.0.1:50052")
+server.start()
+server.wait_for_termination()
+```
+
+## Security
+
+`Control` can end calls, change routing tables and reload the
+configuration. Listen on 127.0.0.1, or set a `token` and use TLS. With
+`tls_client_ca`, only clients holding a certificate from your CA can
+connect. Health and reflection don't need the token, because they reveal
+only the schema and whether the server is up.
+
+## Compatibility
+
+Version 1 (`ferrosip.v1`) only gains fields and RPCs. Anything that has to
+change incompatibly will go into `ferrosip.v2`, served next to v1.

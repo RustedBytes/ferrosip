@@ -448,13 +448,14 @@ mod tests {
             s.write_all(&frame(false, op::TEXT, b"par")).unwrap();
             s.write_all(&frame(true, op::PING, b"p1")).unwrap();
             s.write_all(&frame(true, op::CONT, b"ts")).unwrap();
-            // The client answers the ping with a pong carrying its payload (masked).
-            let mut b = [0u8; 64];
-            let n = s.read(&mut b).unwrap();
-            assert!(n >= 8 && b[0] == 0x80 | op::PONG && b[1] & 0x80 != 0, "{:?}", &b[..n]);
-            // A text frame from the client.
-            let n = s.read(&mut b).unwrap();
-            assert!(n > 6 && b[0] == 0x80 | op::TEXT, "{:?}", &b[..n]);
+            // The client answers the ping with a pong carrying its payload
+            // (masked: 2 header bytes, 4 mask, "p1"), then sends "{}". Read
+            // each frame by its size: TCP may deliver both in one read.
+            let mut b = [0u8; 8];
+            s.read_exact(&mut b).unwrap();
+            assert!(b[0] == 0x80 | op::PONG && b[1] == 0x80 | 2, "{b:?}");
+            s.read_exact(&mut b).unwrap();
+            assert!(b[0] == 0x80 | op::TEXT && b[1] == 0x80 | 2, "{b:?}");
             let mut close = 1000u16.to_be_bytes().to_vec();
             close.extend_from_slice(b"bye");
             s.write_all(&frame(true, op::CLOSE, &close)).unwrap();

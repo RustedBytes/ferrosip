@@ -1852,6 +1852,12 @@ How ferrosip stops on SIGTERM or SIGINT. It refuses new connections and answers 
 
 See also: [Initial request](#initial-request), [Transaction](#transaction).
 
+### gRPC
+
+An RPC framework over HTTP/2 with typed messages (Protocol Buffers), clients generated for most languages, and server streaming. ferrosip serves its management commands and an event stream over gRPC, and calls your router service with it. [crates/mod-grpc](../crates/mod-grpc/README.md)
+
+See also: [RPC](#rpc).
+
 ### Grafana
 
 A dashboard tool that draws graphs from Prometheus data. The project ships a dashboard in `examples/monitoring`. [grafana.com]

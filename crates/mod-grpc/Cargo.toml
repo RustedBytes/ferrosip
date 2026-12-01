@@ -1,0 +1,33 @@
+[package]
+name = "mod-grpc"
+description = "gRPC API: management commands, event streams, and an external router the script awaits"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+publish.workspace = true
+version.workspace = true
+
+[dependencies]
+sip-core.workspace = true
+sip-parser.workspace = true
+mod-txn.workspace = true
+tonic = { version = "0.14", default-features = false, features = ["codegen", "transport", "router", "server", "channel", "tls-ring"] }
+tonic-prost = "0.14"
+tonic-health = "0.14"
+tonic-reflection = "0.14"
+prost = "0.14"
+tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "net", "sync", "time"] }
+tokio-stream = { version = "0.1", default-features = false, features = ["net"] }
+
+[dev-dependencies]
+bumpalo.workspace = true
+tokio = { version = "1", default-features = false, features = ["macros", "rt-multi-thread"] }
+
+[build-dependencies]
+protox = "0.10"
+prost = "0.14"
+tonic-prost-build = "0.14"
+
+[lints]
+workspace = true

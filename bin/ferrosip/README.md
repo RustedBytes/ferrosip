@@ -95,6 +95,7 @@ mimalloc. `ferrosip --version` prints the features a binary was built with.
 | `lua` | `app_lua` (vendored Lua 5.4) | `loadmodule "app_lua"` fails, naming the feature |
 | `http` | `http_client`, `http_async_client` (ureq) | `loadmodule` of either fails, naming the feature |
 | `webui` | the read-only admin [web UI](../../docs/glossary.md#web-ui) (`loadmodule "webui"`) | `loadmodule "webui"` fails, naming the feature |
+| `grpc` | the [gRPC](../../docs/glossary.md#grpc) API (`[modules.grpc]`, [mod-grpc](../../crates/mod-grpc/README.md)): tonic + tokio, 54 crates and about 15 MiB | `[modules.grpc]` fails, naming the feature |
 | `mimalloc` (off by default) | mimalloc as the global allocator | the system allocator |
 
 `text://` databases and every other module are always built in.
@@ -125,8 +126,8 @@ the release binary (fat LTO, `debug = 1`, so with debug info):
 
 | | crates | binary |
 |---|---|---|
-| default | 78 | 103 MiB |
-| `--features db-all` | 174 | 112 MiB |
+| default | 132 | 120 MiB |
+| `--features db-all` | 213 | 129 MiB |
 | `--no-default-features` | 50 | 78 MiB |
 
 ## Command-line options

@@ -1,0 +1,221 @@
+// ferrosip's gRPC API, version 1.
+//
+// ferrosip serves Control and Events (loadmodule "grpc", `listen`). Router
+// is the other way round: you implement it, and the routing script asks it
+// for a decision with `await grpc.decide(…)` (the module's `router` URL).
+//
+// Compatibility: fields and RPCs are only ever added to ferrosip.v1;
+// anything that has to change incompatibly goes into ferrosip.v2.
+syntax = "proto3";
+
+package ferrosip.v1;
+
+// ---------------------------------------------------------------------------
+// Control: every management command (what ferroctl sends to the JSON-RPC
+// socket: ul.dump, dlg.list, dispatcher.set_state, cfg.reload, …).
+// ---------------------------------------------------------------------------
+
+service Control {
+  // Run one command. A command that doesn't exist is NOT_FOUND; one that
+  // fails is FAILED_PRECONDITION with its message; bad params_json is
+  // INVALID_ARGUMENT.
+  rpc Call(CallRequest) returns (CallResponse);
+  // Every command with its one-line help.
+  rpc ListMethods(ListMethodsRequest) returns (ListMethodsResponse);
+}
+
+message CallRequest {
+  // Command name, e.g. "ul.dump".
+  string method = 1;
+  // Parameters as a JSON array, e.g. "[\"alice\", 1]"; empty: none. A JSON
+  // value that is not an array is sent as the only parameter.
+  string params_json = 2;
+}
+
+message CallResponse {
+  // The command's result as JSON.
+  string result_json = 1;
+}
+
+message ListMethodsRequest {}
+
+message Method {
+  string name = 1;
+  string help = 2;
+}
+
+message ListMethodsResponse {
+  repeated Method methods = 1;
+}
+
+// ---------------------------------------------------------------------------
+// Events: what happens, as it happens.
+// ---------------------------------------------------------------------------
+
+service Events {
+  // Events of the chosen topics until the client cancels. A subscriber that
+  // reads too slowly loses events rather than slowing SIP down: the next
+  // event it gets says how many were dropped.
+  rpc Subscribe(SubscribeRequest) returns (stream Event);
+}
+
+enum Topic {
+  TOPIC_UNSPECIFIED = 0;
+  TOPIC_REGISTRATION = 1;
+  TOPIC_DIALOG = 2;
+  TOPIC_DESTINATION = 3;
+  TOPIC_SECURITY = 4;
+  // Every SIP message received and sent: busy; narrow it with trace.
+  TOPIC_SIP = 5;
+}
+
+message SubscribeRequest {
+  // Topics wanted; empty: every topic except TOPIC_SIP.
+  repeated Topic topics = 1;
+  // TOPIC_SIP only: keep the messages that match every non-empty field.
+  TraceFilter trace = 2;
+}
+
+message TraceFilter {
+  // Exact Call-ID.
+  string call_id = 1;
+  // Request method or the CSeq method of a reply, e.g. "INVITE".
+  string method = 2;
+  // Source or destination IP address.
+  string address = 3;
+}
+
+message Event {
+  uint64 time_unix_ms = 1;
+  // Events this subscriber lost (it read too slowly) just before this one.
+  uint64 dropped = 2;
+  oneof kind {
+    Registration registration = 10;
+    Dialog dialog = 11;
+    Destination destination = 12;
+    Security security = 13;
+    SipMessage sip = 14;
+  }
+}
+
+message Registration {
+  enum Change {
+    CHANGE_UNSPECIFIED = 0;
+    CHANGE_ADDED = 1;
+    CHANGE_REFRESHED = 2;
+    CHANGE_REMOVED = 3;
+    CHANGE_EXPIRED = 4;
+  }
+  Change change = 1;
+  string aor = 2;
+  string contact = 3;
+  // Seconds left; 0 once removed or expired.
+  uint32 expires = 4;
+  // Where the REGISTER came from, e.g. "udp:192.0.2.1:5060".
+  string received = 5;
+  string user_agent = 6;
+  // RFC 5626 +sip.instance and reg-id (empty / 0 when absent).
+  string instance = 7;
+  uint32 reg_id = 8;
+  // Unique id of the binding, kept across refreshes.
+  string ruid = 9;
+  string call_id = 10;
+}
+
+message Dialog {
+  // "trying", "early", "confirmed", "terminated".
+  string state = 1;
+  string call_id = 2;
+  string from_uri = 3;
+  string to_uri = 4;
+  string from_tag = 5;
+  string to_tag = 6;
+  string request_uri = 7;
+  // Once terminated: "caller_bye", "callee_bye", "timeout", "failed", …
+  string end_reason = 8;
+  // Unix seconds it was confirmed (0: never).
+  uint64 start_unix = 9;
+  // Seconds it lasted, once terminated after being confirmed.
+  uint64 duration_secs = 10;
+}
+
+message Destination {
+  // "dispatcher" or "keepalive".
+  string source = 1;
+  string uri = 2;
+  // "up" or "down".
+  string state = 3;
+  // Dispatcher set id (0 for keepalive).
+  int64 group = 4;
+}
+
+message Security {
+  // "pike".
+  string source = 1;
+  string ip = 2;
+  string reason = 3;
+}
+
+message SipMessage {
+  enum Direction {
+    DIRECTION_UNSPECIFIED = 0;
+    DIRECTION_RECEIVED = 1;
+    DIRECTION_SENT = 2;
+  }
+  Direction direction = 1;
+  // "udp", "tcp", "tls", "ws", "wss".
+  string proto = 2;
+  // ip:port
+  string src = 3;
+  string dst = 4;
+  bytes data = 5;
+}
+
+// ---------------------------------------------------------------------------
+// Router: implemented by you, called by ferrosip.
+// ---------------------------------------------------------------------------
+
+service Router {
+  // Decide what to do with a request. ferrosip waits (the transaction is
+  // suspended, the worker is not) up to the module's router_timeout.
+  rpc Decide(RouteRequest) returns (RouteDecision);
+}
+
+message Header {
+  string name = 1;
+  string value = 2;
+}
+
+message RouteRequest {
+  string method = 1;
+  string request_uri = 2;
+  string from_uri = 3;
+  string to_uri = 4;
+  string call_id = 5;
+  // Where the request came from, e.g. "udp:192.0.2.1:5060".
+  string source = 6;
+  // Every header, in order.
+  repeated Header headers = 7;
+  bytes body = 8;
+  // The script's argument: `await grpc.decide("…")`.
+  string context = 9;
+}
+
+message RouteDecision {
+  enum Action {
+    // Let the script carry on (it reads the decision).
+    ACTION_CONTINUE = 0;
+    ACTION_RELAY = 1;
+    ACTION_REJECT = 2;
+  }
+  Action action = 1;
+  // New request URI (empty: unchanged).
+  string request_uri = 2;
+  // Next hop as a SIP URI, like $du (empty: unchanged).
+  string destination = 3;
+  // Headers to add to the request.
+  repeated Header add_headers = 4;
+  // ACTION_REJECT: the reply to send.
+  uint32 code = 5;
+  string reason = 6;
+}

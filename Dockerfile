@@ -14,7 +14,7 @@
 # ---------------------------------------------------------------- build ---
 # Rust 1.100, as rust-toolchain.toml (both change together, by hand).
 FROM rust:1.100-alpine AS build
-ARG FEATURES="db-sqlite db-mysql db-postgres lua http webui ai prometheus mimalloc"
+ARG FEATURES="db-sqlite db-mysql db-postgres lua http webui ai prometheus grpc mimalloc"
 # gcc and musl-dev, needed for the bundled C code (SQLite, Lua, ring), come
 # with the image. No debug info; symbols stay for panic backtraces.
 ENV CARGO_PROFILE_RELEASE_DEBUG=0 \

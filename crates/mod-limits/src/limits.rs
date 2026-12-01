@@ -134,6 +134,13 @@ impl Module for Pike {
                 let (blocked, newly) = me.hit(ip);
                 if newly {
                     sip_core::log::log(sip_core::log::L_WARN, &format!("pike: {ip} is flooding, blocked"));
+                    if sip_core::events::wants(sip_core::events::topic::SECURITY) {
+                        sip_core::events::publish(&sip_core::events::Event::Security(sip_core::events::Security {
+                            source: "pike",
+                            ip: ip.to_string(),
+                            reason: "flooding".into(),
+                        }));
+                    }
                     if let (Some(hub), Some(net)) = (me.hub.get(), me.net.get())
                         && hub.has_event("pike:blocked")
                     {
@@ -983,6 +990,30 @@ mod module_tests {
         assert_eq!(check(), -1);
         assert_eq!(check(), -1);
         assert_eq!(*lock(&rec.0), [src.addr], "once, when the address starts flooding");
+    }
+
+    #[test]
+    fn pike_publishes_a_security_event_when_an_address_starts_flooding() {
+        use sip_core::events::{Event, subscribe, topic};
+        let got = Arc::new(Mutex::new(Vec::new()));
+        let g = got.clone();
+        let _sub = subscribe(
+            topic::SECURITY,
+            Arc::new(move |e| {
+                if let Event::Security(s) = e
+                    && s.ip == "192.0.2.77"
+                {
+                    lock(&g).push((s.source, s.reason.clone()));
+                }
+            }),
+        );
+        let (_pk, reg) = pike(1);
+        let src = Dest::new(Proto::Udp, "192.0.2.77:5070".parse().unwrap());
+        let req = request("INVITE");
+        for _ in 0..3 {
+            call_from(&reg, "pike_check_req", &[], &req, Some(src));
+        }
+        assert_eq!(*lock(&got), [("pike", "flooding".to_string())], "once");
     }
 
     #[test]

@@ -23,6 +23,7 @@ ferrosip/
 │   │   ├── route.rs           RouteHub: modules run failure/onreply/branch/event routes
 │   │   ├── pv.rs / pvcore.rs  pseudo-variables, transformations, templates; core $vars
 │   │   ├── rpc.rs / stats.rs  JSON-RPC control socket; counters and gauges
+│   │   ├── events.rs          event bus (registrations, dialogs, destinations, …) for gRPC Events
 │   │   ├── json.rs            JSON paths for {json.parse} and jansson
 │   │   ├── blst.rs            destination blocklist (dst_blocklist)
 │   │   ├── dns.rs             DNS client + cache, RFC 3263 resolve_uri (NAPTR → SRV → A)
@@ -61,6 +62,7 @@ ferrosip/
 │   ├── mod-ai/                ai: answer calls with OpenAI Realtime / Gemini Live
 │   ├── sip-ua/                sans-IO SIP UA engine (UAC/UAS dialogs) for B2BUAs (docs/sip-ua.md)
 │   ├── mod-prometheus/        prometheus: exporter with labels, latency histograms
+│   ├── mod-grpc/              grpc: Control, Events streams, health, grpc.decide (tonic)
 │   ├── sip-diameter/          Diameter base (RFC 6733): codec, peers (CER/DWR), Kamailio XML config
 │   ├── mod-ims/               cdp, ims_auth, ims_usrloc/registrar_scscf (+ reg event), ims_isc,
 │   │                          ims_icscf, ims_usrloc/registrar_pcscf, ims_ipsec_pcscf,

@@ -8,6 +8,7 @@ pub mod cfgvars;
 pub mod corefns;
 pub mod dns;
 pub mod error;
+pub mod events;
 pub mod flow;
 pub mod hex;
 pub mod json;

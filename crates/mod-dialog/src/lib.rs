@@ -396,6 +396,25 @@ impl Dialog {
     }
 
     fn changed(&self, d: &DlgRef, state: &'static str) {
+        if sip_core::events::wants(sip_core::events::topic::DIALOG) {
+            let ev = {
+                let g = lock(d);
+                let ended = state == "terminated";
+                sip_core::events::Dialog {
+                    state,
+                    call_id: g.callid.clone(),
+                    from_uri: g.from_uri.clone(),
+                    to_uri: g.to_uri.clone(),
+                    from_tag: g.caller.tag.clone(),
+                    to_tag: g.callee.tag.clone(),
+                    request_uri: g.req_uri.clone(),
+                    end_reason: if ended { g.end_reason } else { "" },
+                    start_unix: g.start_ts,
+                    duration_secs: if ended && g.start_ts > 0 { g.end_ts.saturating_sub(g.start_ts) } else { 0 },
+                }
+            };
+            sip_core::events::publish(&sip_core::events::Event::Dialog(ev));
+        }
         let hooks = read(&self.state_hooks).clone();
         if hooks.is_empty() {
             return;

@@ -138,6 +138,7 @@ fn from_any_gw lcr
 fn from_gw lcr
 fn get_profile_size dialog
 fn get_redirects uac_redirect
+fn grpc_decide grpc
 fn handle_publish presence
 fn handle_ruri_alias nathelper
 fn handle_subscribe presence
@@ -468,6 +469,7 @@ pv dlg_ctx dialog
 pv dlg_var dialog
 pv dns ipops
 pv evapi evapi
+pv grpc grpc
 pv hm xhttp
 pv hp xhttp
 pv hq xhttp

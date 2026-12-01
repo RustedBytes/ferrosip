@@ -48,6 +48,7 @@ mod-webui = { path = "crates/mod-webui" }
 mod-ai = { path = "crates/mod-ai" }
 sip-ua = { path = "crates/sip-ua", default-features = false }
 mod-prometheus = { path = "crates/mod-prometheus" }
+mod-grpc = { path = "crates/mod-grpc" }
 
 # Lints every crate opts into with `[lints] workspace = true`.
 [workspace.lints.rust]

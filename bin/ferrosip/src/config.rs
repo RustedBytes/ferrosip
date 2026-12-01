@@ -292,6 +292,7 @@ pub const DEPS: &[(&str, &[&str])] = &[
     ("ai", &["tm"]),
     ("async", &["tm"]),
     ("http_async_client", &["tm"]),
+    ("grpc", &["tm"]),
     ("uac", &["tm"]),
     ("acc", &["tm"]),
     ("lcr", &["tm"]),
