@@ -1,17 +1,27 @@
 //! Production SQL drivers: `mysql://user:pass@host[:port]/db` (Kamailio
 //! `db_mysql`) and `postgres://user:pass@host[:port]/db` (`db_postgres`).
 //! Both share one query builder (identifier quoting and placeholders per
-//! dialect) and a small connection pool: a connection that fails at the
+//! dialect) and a connection pool: a connection that fails at the
 //! transport level is dropped and the statement retried once on a fresh
 //! one, so a restarted database server is picked up without a restart.
+//!
+//! Writers and readers: writes (and raw SQL) go to the URL's server, the
+//! primary. Reads (`query`) go to the replicas named by
+//! `?replica=host[:port][,host[:port]…]` (same user, password and
+//! database), in turn; a replica that can't be reached is left alone for
+//! a few seconds and its reads go to the primary. Each server has its own
+//! pool of at most `?pool_size=N` connections (default 8); a caller waits
+//! for a free one rather than opening more.
 //!
 //! TLS: `postgres://…?sslmode=require` (encrypted, server not verified, as
 //! in libpq), `sslmode=verify-full&sslrootcert=/path/ca.pem` (verified);
 //! `mysql://…?ssl=1[&ssl_ca=/path/ca.pem][&ssl_verify=0|1]` (verified
 //! against `ssl_ca` when given).
 
-use crate::{DbConn, DbError, DbVal, Filter, Rows};
-use std::sync::Mutex;
+use crate::{DbConn, DbError, DbVal, Filter, Rows, take_params};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 #[cfg_attr(not(all(feature = "mysql", feature = "postgres")), allow(dead_code, reason = "one driver alone leaves the other dialect unused"))]
 #[derive(Clone, Copy)]
@@ -69,68 +79,79 @@ impl Dialect {
     }
 }
 
-/// Split ferrosip's own query parameters off a URL (they are not the
-/// driver's): returns the URL without `keys`, and their values.
-fn take_params(url: &str, keys: &[&str]) -> (String, std::collections::HashMap<String, String>) {
-    let Some((base, q)) = url.split_once('?') else { return (url.to_string(), std::collections::HashMap::default()) };
-    let mut taken = std::collections::HashMap::new();
-    let kept: Vec<&str> = q
-        .split('&')
-        .filter(|kv| {
-            let (k, v) = kv.split_once('=').unwrap_or((kv, ""));
-            if keys.contains(&k) {
-                taken.insert(k.to_string(), percent_decode(v));
-                false
-            } else {
-                true
-            }
-        })
-        .collect();
-    (if kept.is_empty() { base.to_string() } else { format!("{base}?{}", kept.join("&")) }, taken)
-}
-
-/// A URL query value with `%XX` escapes decoded (a malformed escape stays
-/// as written).
-fn percent_decode(v: &str) -> String {
-    let mut out = Vec::with_capacity(v.len());
-    let mut b = v.as_bytes().iter();
-    while let Some(&c) = b.next() {
-        if c == b'%' {
-            let rest = b.as_slice();
-            let hex = rest.get(..2).and_then(|h| std::str::from_utf8(h).ok()).filter(|h| h.bytes().all(|d| d.is_ascii_hexdigit()));
-            if let Some(byte) = hex.and_then(|h| u8::from_str_radix(h, 16).ok()) {
-                out.push(byte);
-                b.nth(1);
-                continue;
-            }
-        }
-        out.push(c);
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
 fn is_select(sql: &str) -> bool {
     let t = sql.trim_start().to_ascii_lowercase();
     t.starts_with("select") || t.starts_with("with") || t.starts_with("show") || t.starts_with("explain") || t.starts_with("describe")
 }
 
-/// Idle connections; at most `max` kept.
+/// Connections per server by default (`pool_size`).
+const POOL_SIZE: usize = 8;
+/// How long a caller waits for a free connection.
+const POOL_WAIT: Duration = Duration::from_secs(10);
+/// How long a replica that can't be reached is left alone.
+const REPLICA_DOWN: Duration = Duration::from_secs(5);
+
+/// At most `max` connections to one server: idle ones are reused, a caller
+/// waits when all are in use.
 struct Pool<C> {
-    idle: Mutex<Vec<C>>,
+    st: Mutex<PoolState<C>>,
+    freed: Condvar,
     max: usize,
 }
 
+struct PoolState<C> {
+    idle: Vec<C>,
+    /// Open connections, idle or in use (or being opened).
+    open: usize,
+}
+
 impl<C> Pool<C> {
-    /// Seeded with the connection opened to validate the URL (MySQL).
-    #[cfg(feature = "mysql")]
-    fn new(first: C) -> Self {
-        Self { idle: Mutex::new(vec![first]), max: 8 }
+    fn new(max: usize) -> Self {
+        Self { st: Mutex::new(PoolState { idle: Vec::new(), open: 0 }), freed: Condvar::new(), max: max.max(1) }
     }
 
-    /// Connections are opened lazily (PostgreSQL).
-    #[cfg(feature = "postgres")]
-    fn new_empty() -> Self {
-        Self { idle: Mutex::new(Vec::new()), max: 8 }
+    /// Seeded with the connection opened to validate the URL.
+    fn with(max: usize, first: C) -> Self {
+        let p = Self::new(max);
+        p.lock().open = 1;
+        p.put(Some(first));
+        p
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, PoolState<C>> {
+        self.st.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// An idle connection, or `None`: a slot to open one in. Waits while
+    /// every connection is in use.
+    fn take(&self) -> Result<Option<C>, DbError> {
+        let deadline = Instant::now().checked_add(POOL_WAIT);
+        let mut g = self.lock();
+        loop {
+            if let Some(c) = g.idle.pop() {
+                return Ok(Some(c));
+            }
+            if g.open < self.max {
+                g.open = g.open.saturating_add(1);
+                return Ok(None);
+            }
+            let left = deadline.map_or(POOL_WAIT, |d| d.saturating_duration_since(Instant::now()));
+            if left.is_zero() {
+                return Err(DbError::Conn(format!("all {} connections busy for {}s", self.max, POOL_WAIT.as_secs())));
+            }
+            g = self.freed.wait_timeout(g, left).unwrap_or_else(std::sync::PoisonError::into_inner).0;
+        }
+    }
+
+    /// Gives a connection back (`None`: it was closed, its slot is free).
+    fn put(&self, c: Option<C>) {
+        let mut g = self.lock();
+        match c {
+            Some(c) => g.idle.push(c),
+            None => g.open = g.open.saturating_sub(1),
+        }
+        drop(g);
+        self.freed.notify_one();
     }
 
     /// Runs `f` on a pooled connection. A broken connection
@@ -138,33 +159,116 @@ impl<C> Pool<C> {
     /// a refused statement is returned as is.
     fn run<R>(&self, connect: impl Fn() -> Result<C, DbError>, mut f: impl FnMut(&mut C) -> Result<R, DbError>) -> Result<R, DbError> {
         for attempt in 0..2 {
-            let pooled = self.idle.lock().unwrap_or_else(std::sync::PoisonError::into_inner).pop();
-            let mut c = match pooled {
+            let mut c = match self.take()? {
                 Some(c) if attempt == 0 => c,
-                _ => connect()?,
+                // The retry: on a fresh connection (the idle ones likely
+                // broke the same way), in this one's slot.
+                _ => match connect() {
+                    Ok(c) => c,
+                    Err(e) => {
+                        self.put(None);
+                        return Err(e);
+                    }
+                },
             };
             match f(&mut c) {
                 Ok(r) => {
-                    self.put(c);
+                    self.put(Some(c));
                     return Ok(r);
                 }
                 Err(e @ (DbError::Stmt(_) | DbError::Config(_))) => {
-                    self.put(c);
+                    self.put(Some(c));
                     return Err(e);
                 }
-                Err(e @ DbError::Conn(_)) if attempt == 1 => return Err(e),
-                Err(DbError::Conn(_)) => {} // dropped; retry on a fresh connection
+                Err(e @ DbError::Conn(_)) => {
+                    self.put(None);
+                    if attempt == 1 {
+                        return Err(e);
+                    }
+                }
             }
         }
         Err(DbError::Conn("no connection".into()))
     }
+}
 
-    fn put(&self, c: C) {
-        let mut g = self.idle.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if g.len() < self.max {
-            g.push(c);
-        }
+/// A read replica: its own pool, and when it last failed.
+struct Replica<T, C> {
+    target: T,
+    pool: Pool<C>,
+    down_until: Mutex<Option<Instant>>,
+}
+
+/// Where reads go: the replicas in turn (one that is down skipped). Empty:
+/// the primary.
+struct Reads<T, C> {
+    replicas: Vec<Replica<T, C>>,
+    next: AtomicUsize,
+}
+
+impl<T, C> Reads<T, C> {
+    fn new(targets: Vec<T>, pool_size: usize) -> Self {
+        let replicas = targets.into_iter().map(|target| Replica { target, pool: Pool::new(pool_size), down_until: Mutex::new(None) }).collect();
+        Self { replicas, next: AtomicUsize::new(0) }
     }
+
+    /// Runs a read on a replica that is up. `None`: none is (or there are
+    /// none), the primary should. A replica that can't be reached is
+    /// marked down and the read goes to the next one.
+    fn run<R>(&self, connect: impl Fn(&T) -> Result<C, DbError>, mut f: impl FnMut(&mut C) -> Result<R, DbError>) -> Option<Result<R, DbError>> {
+        let n = self.replicas.len();
+        let first = self.next.fetch_add(1, Ordering::Relaxed);
+        for k in 0..n {
+            let rep = self.replicas.get(first.wrapping_add(k).checked_rem(n)?)?;
+            let mut down = rep.down_until.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if down.is_some_and(|t| Instant::now() < t) {
+                continue;
+            }
+            *down = None;
+            drop(down);
+            match rep.pool.run(|| connect(&rep.target), &mut f) {
+                Err(DbError::Conn(_)) => {
+                    *rep.down_until.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Instant::now().checked_add(REPLICA_DOWN);
+                }
+                r => return Some(r),
+            }
+        }
+        None
+    }
+}
+
+/// Our own URL parameters: the pool size and the replicas' `host[:port]`s.
+struct Topology {
+    url: String,
+    pool_size: usize,
+    replicas: Vec<String>,
+}
+
+fn topology(url: &str) -> Result<Topology, DbError> {
+    let (url, p) = take_params(url, &["pool_size", "replica"]);
+    let pool_size = match p.get("pool_size") {
+        None => POOL_SIZE,
+        Some(n) => n.parse().ok().filter(|n| *n > 0).ok_or_else(|| DbError::Config(format!("pool_size={n:?}: a number of connections, 1 or more")))?,
+    };
+    let replicas = match p.get("replica") {
+        None => Vec::new(),
+        Some(list) => list.split(',').map(str::trim).filter(|h| !h.is_empty()).map(|h| with_host(&url, h)).collect::<Result<_, _>>()?,
+    };
+    Ok(Topology { url, pool_size, replicas })
+}
+
+/// `url` with its `host[:port]` replaced (user, password, database and
+/// parameters kept).
+fn with_host(url: &str, host: &str) -> Result<String, DbError> {
+    let bad = || DbError::Config(format!("replica {host:?}: not usable with {url:?}"));
+    if host.contains(['/', '@', '?']) {
+        return Err(bad());
+    }
+    let (scheme, rest) = url.split_once("://").ok_or_else(bad)?;
+    let end = rest.find(['/', '?']).unwrap_or(rest.len());
+    let (authority, tail) = rest.split_at(end);
+    let user = authority.rfind('@').map_or("", |i| authority.get(..=i).unwrap_or(""));
+    Ok(format!("{scheme}://{user}{host}{tail}"))
 }
 
 #[cfg(feature = "mysql")]
@@ -291,9 +395,16 @@ mod tests {
         }
     }
 
-    /// A pool of numbered fake connections; `connect` hands out new numbers.
+    /// A pool of numbered fake connections, `idle` open and idle.
     fn pool(max: usize, idle: Vec<u32>) -> Pool<u32> {
-        Pool { idle: Mutex::new(idle), max }
+        let p = Pool::new(max);
+        p.lock().open = idle.len();
+        p.lock().idle = idle;
+        p
+    }
+
+    fn idle(p: &Pool<u32>) -> Vec<u32> {
+        p.lock().idle.clone()
     }
 
     #[test]
@@ -312,7 +423,7 @@ mod tests {
             Err(DbError::Stmt("syntax".into()))
         });
         assert_eq!((r, calls.get()), (Err(DbError::Stmt("syntax".into())), 1));
-        assert_eq!(*p.idle.lock().unwrap(), [1]);
+        assert_eq!(idle(&p), [1]);
         // A broken pooled connection: dropped, the statement runs again on a new one.
         let used = std::cell::RefCell::new(Vec::new());
         let r = p.run(connect, |c| {
@@ -321,24 +432,91 @@ mod tests {
         });
         assert_eq!(r, Ok(101));
         assert_eq!(*used.borrow(), [1, 101]);
-        assert_eq!(*p.idle.lock().unwrap(), [101], "the broken one is gone, the new one kept");
+        assert_eq!(idle(&p), [101], "the broken one is gone, the new one kept");
+        assert_eq!(p.lock().open, 1);
         // Broken twice: the error is returned and nothing is pooled.
         let r: Result<(), _> = p.run(connect, |_| Err(DbError::Conn("down".into())));
         assert_eq!(r, Err(DbError::Conn("down".into())));
-        assert!(p.idle.lock().unwrap().is_empty());
-        // Connecting fails: that error.
+        assert!(idle(&p).is_empty());
+        assert_eq!(p.lock().open, 0, "both slots given back");
+        // Connecting fails: that error, and the slot is free again.
         let r: Result<(), _> = p.run(|| Err(DbError::Conn("refused".into())), |_| Ok(()));
         assert_eq!(r, Err(DbError::Conn("refused".into())));
+        assert_eq!(p.lock().open, 0);
     }
 
     #[test]
-    fn pool_keeps_at_most_max_idle() {
-        let p = pool(2, vec![]);
-        for c in 1..=5 {
-            p.put(c);
-        }
-        assert_eq!(*p.idle.lock().unwrap(), [1, 2]);
+    fn pool_reuses_the_most_recent_connection() {
+        let p = pool(2, vec![1, 2]);
         let r = p.run(|| Ok(9), |c| Ok(*c));
         assert_eq!(r, Ok(2), "the most recently pooled connection is used first");
+        assert_eq!(p.lock().open, 2, "none opened");
+    }
+
+    /// At most `max` connections: the next caller waits for one to be
+    /// given back, it doesn't open another.
+    #[test]
+    fn pool_is_bounded() {
+        let p = std::sync::Arc::new(Pool::<u32>::new(2));
+        let opened = std::sync::Arc::new(AtomicUsize::new(0));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let threads: Vec<_> = (0..6)
+            .map(|_| {
+                let (p, opened, tx) = (p.clone(), opened.clone(), tx.clone());
+                std::thread::spawn(move || {
+                    p.run(
+                        || Ok(u32::try_from(opened.fetch_add(1, Ordering::SeqCst)).unwrap()),
+                        |_| {
+                            tx.send(()).unwrap();
+                            std::thread::sleep(Duration::from_millis(20));
+                            Ok(())
+                        },
+                    )
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap().unwrap();
+        }
+        assert_eq!(rx.try_iter().count(), 6, "every statement ran");
+        assert_eq!(opened.load(Ordering::SeqCst), 2, "only two connections were opened");
+        assert_eq!(p.lock().open, 2);
+    }
+
+    #[test]
+    fn replicas_take_turns_and_one_that_is_down_is_skipped() {
+        fn connect(t: &&'static str) -> Result<&'static str, DbError> {
+            if *t == "r2" { Err(DbError::Conn("refused".into())) } else { Ok(*t) }
+        }
+        let reads: Reads<&'static str, &'static str> = Reads::new(vec!["r1", "r2"], 2);
+        let mut seen = Vec::new();
+        for _ in 0..4 {
+            seen.push(reads.run(connect, |c| Ok(c.to_string())));
+        }
+        // r2 is refused: its read goes to r1, and r2 is then left alone.
+        assert!(seen.iter().all(|r| r.as_ref() == Some(&Ok("r1".to_string()))), "{seen:?}");
+        assert!(reads.replicas[1].down_until.lock().unwrap().is_some());
+        // A refused statement is the answer (not retried elsewhere).
+        let r: Option<Result<(), _>> = reads.run(connect, |_| Err(DbError::Stmt("no table".into())));
+        assert_eq!(r, Some(Err(DbError::Stmt("no table".into()))));
+        // Every replica down: the primary answers.
+        let none: Reads<&'static str, &'static str> = Reads::new(vec!["r2"], 2);
+        assert!(none.run(connect, |c| Ok(c.to_string())).is_none());
+        assert!(Reads::<&'static str, &'static str>::new(vec![], 2).run(connect, |_| Ok(())).is_none(), "no replicas");
+    }
+
+    #[test]
+    fn topology_params() {
+        let t = topology("postgres://u:p@db1:5432/k?sslmode=require&replica=db2,db3:5433&pool_size=3").unwrap();
+        assert_eq!(t.url, "postgres://u:p@db1:5432/k?sslmode=require");
+        assert_eq!(t.pool_size, 3);
+        assert_eq!(t.replicas, ["postgres://u:p@db2/k?sslmode=require", "postgres://u:p@db3:5433/k?sslmode=require"]);
+        let t = topology("mysql://u@h/k").unwrap();
+        assert_eq!((t.pool_size, t.replicas.len()), (POOL_SIZE, 0));
+        assert_eq!(with_host("mysql://h/k", "[::1]:3306").unwrap(), "mysql://[::1]:3306/k");
+        assert_eq!(with_host("mysql://a:b@c@h", "r").unwrap(), "mysql://a:b@c@r", "the password may hold an @");
+        for bad in ["postgres://h/k?pool_size=0", "postgres://h/k?pool_size=x", "postgres://h/k?replica=a/b", "postgres://h/k?replica=u@r"] {
+            assert!(matches!(topology(bad), Err(DbError::Config(_))), "{bad}");
+        }
     }
 }

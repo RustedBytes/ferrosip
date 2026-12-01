@@ -4,7 +4,16 @@ use super::*;
 
 pub struct MySqlDb {
     opts: mysql::Opts,
+    /// The primary: writes, raw SQL, and reads when no replica is up.
     pool: Pool<mysql::Conn>,
+    reads: Reads<mysql::Opts, mysql::Conn>,
+}
+
+/// Prepared statements kept per connection (the driver's cache).
+const STMT_CACHE: usize = 256;
+
+fn my_connect(opts: &mysql::Opts) -> Result<mysql::Conn, DbError> {
+    mysql::Conn::new(opts.clone()).map_err(|e| DbError::Conn(format!("mysql connect: {e}")))
 }
 
 fn my_param(v: &DbVal) -> mysql::Value {
@@ -72,56 +81,64 @@ fn my_rows<P: mysql::prelude::Protocol>(mut r: mysql::QueryResult<'_, '_, '_, P>
 
 impl MySqlDb {
     pub fn open(url: &str) -> Result<Self, DbError> {
-        let (url, p) = take_params(url, &["ssl", "ssl_ca", "ssl_verify"]);
-        let mut opts = mysql::Opts::from_url(&url).map_err(|e| DbError::Config(format!("mysql url: {e}")))?;
-        if matches!(p.get("ssl").map(String::as_str), Some("1" | "true" | "on")) {
-            let verify = p.get("ssl_verify").map_or(p.contains_key("ssl_ca"), |v| v != "0" && v != "false");
-            let mut ssl = mysql::SslOpts::default().with_danger_accept_invalid_certs(!verify).with_danger_skip_domain_validation(!verify);
-            if let Some(ca) = p.get("ssl_ca") {
-                ssl = ssl.with_root_cert_path(Some(std::path::PathBuf::from(ca)));
+        let t = topology(url)?;
+        let opts = |url: &str| -> Result<mysql::Opts, DbError> {
+            let (url, p) = take_params(url, &["ssl", "ssl_ca", "ssl_verify"]);
+            let mut b = mysql::OptsBuilder::from_opts(mysql::Opts::from_url(&url).map_err(|e| DbError::Config(format!("mysql url: {e}")))?)
+                .stmt_cache_size(Some(STMT_CACHE));
+            if matches!(p.get("ssl").map(String::as_str), Some("1" | "true" | "on")) {
+                let verify = p.get("ssl_verify").map_or(p.contains_key("ssl_ca"), |v| v != "0" && v != "false");
+                let mut ssl = mysql::SslOpts::default().with_danger_accept_invalid_certs(!verify).with_danger_skip_domain_validation(!verify);
+                if let Some(ca) = p.get("ssl_ca") {
+                    ssl = ssl.with_root_cert_path(Some(std::path::PathBuf::from(ca)));
+                }
+                b = b.ssl_opts(Some(ssl));
             }
-            opts = mysql::OptsBuilder::from_opts(opts).ssl_opts(Some(ssl)).into();
-        }
-        let first = mysql::Conn::new(opts.clone()).map_err(|e| DbError::Conn(format!("mysql connect: {e}")))?;
-        Ok(Self { opts, pool: Pool::new(first) })
+            Ok(b.into())
+        };
+        let primary = opts(&t.url)?;
+        let replicas = t.replicas.iter().map(|u| opts(u)).collect::<Result<Vec<_>, _>>()?;
+        let first = my_connect(&primary)?;
+        Ok(Self { pool: Pool::with(t.pool_size, first), reads: Reads::new(replicas, t.pool_size), opts: primary })
     }
 
-    fn exec(&self, sql: &str, params: &[DbVal]) -> Result<(Rows, u64), DbError> {
+    /// A statement, prepared once per connection (the driver caches it).
+    /// `replica`: a read, on a replica when one is up.
+    fn exec(&self, sql: &str, params: &[DbVal], replica: bool) -> Result<(Rows, u64), DbError> {
         use mysql::prelude::Queryable;
         let p: Vec<mysql::Value> = params.iter().map(my_param).collect();
-        self.pool.run(
-            || mysql::Conn::new(self.opts.clone()).map_err(|e| DbError::Conn(format!("mysql connect: {e}"))),
-            |c| {
-                let r = if p.is_empty() { c.exec_iter(sql, ()) } else { c.exec_iter(sql, mysql::Params::Positional(p.clone())) };
-                my_rows(r.map_err(my_fail)?)
-            },
-        )
+        let mut f = |c: &mut mysql::Conn| {
+            let r = if p.is_empty() { c.exec_iter(sql, ()) } else { c.exec_iter(sql, mysql::Params::Positional(p.clone())) };
+            my_rows(r.map_err(my_fail)?)
+        };
+        if replica && let Some(r) = self.reads.run(my_connect, &mut f) {
+            return r;
+        }
+        self.pool.run(|| my_connect(&self.opts), f)
     }
 }
 
 impl DbConn for MySqlDb {
     fn query(&self, table: &str, cols: &[&str], filter: Filter<'_>) -> Result<Rows, DbError> {
         let (sql, p) = Dialect::MySql.select(table, cols, filter).map_err(DbError::Stmt)?;
-        self.exec(&sql, &p).map(|r| r.0)
+        self.exec(&sql, &p, true).map(|r| r.0)
     }
     fn insert(&self, table: &str, cols: &[&str], vals: &[DbVal]) -> Result<(), DbError> {
         let (sql, p) = Dialect::MySql.insert(table, cols, vals).map_err(DbError::Stmt)?;
-        self.exec(&sql, &p).map(|_| ())
+        self.exec(&sql, &p, false).map(|_| ())
     }
     fn update(&self, table: &str, filter: Filter<'_>, set: &[(&str, DbVal)]) -> Result<usize, DbError> {
         let (sql, p) = Dialect::MySql.update(table, filter, set).map_err(DbError::Stmt)?;
-        self.exec(&sql, &p).map(|r| crate::count_usize(r.1))
+        self.exec(&sql, &p, false).map(|r| crate::count_usize(r.1))
     }
     fn delete(&self, table: &str, filter: Filter<'_>) -> Result<usize, DbError> {
         let (sql, p) = Dialect::MySql.delete(table, filter).map_err(DbError::Stmt)?;
-        self.exec(&sql, &p).map(|r| crate::count_usize(r.1))
+        self.exec(&sql, &p, false).map(|r| crate::count_usize(r.1))
     }
     fn raw(&self, sql: &str) -> Result<Rows, DbError> {
         use mysql::prelude::Queryable;
-        let (rows, affected) = self.pool.run(
-            || mysql::Conn::new(self.opts.clone()).map_err(|e| DbError::Conn(format!("mysql connect: {e}"))),
-            |c| my_rows(c.query_iter(sql).map_err(my_fail)?),
-        )?;
+        // Raw SQL on the primary, as text (each one is new).
+        let (rows, affected) = self.pool.run(|| my_connect(&self.opts), |c| my_rows(c.query_iter(sql).map_err(my_fail)?))?;
         if is_select(sql) { Ok(rows) } else { Ok(Rows { cols: vec!["affected".into()], rows: vec![vec![DbVal::Int(crate::count_i64(affected))]] }) }
     }
 }
@@ -129,7 +146,6 @@ impl DbConn for MySqlDb {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Mutex;
 
     /// A BIGINT UNSIGNED past `i64::MAX` clamps to `i64::MAX`, never negative.
     #[test]
@@ -209,7 +225,7 @@ mod tests {
 
     #[test]
     fn statements_are_built_before_connecting() {
-        let db = MySqlDb { opts: mysql::Opts::from_url(&refused()).unwrap(), pool: Pool { idle: Mutex::new(Vec::new()), max: 8 } };
+        let db = MySqlDb { opts: mysql::Opts::from_url(&refused()).unwrap(), pool: Pool::new(8), reads: Reads::new(vec![], 8) };
         let f: &[(&str, DbVal)] = &[("username", "a".into())];
         let set: &[(&str, DbVal)] = &[("expires", DbVal::Int(1))];
         for e in [

@@ -51,7 +51,42 @@ impl rustls::client::danger::ServerCertVerifier for NoVerify {
 pub struct PgDb {
     url: String,
     tls: Option<postgres_rustls::MakeTlsConnector>,
-    pool: Pool<postgres::Client>,
+    /// The primary: writes, raw SQL, and reads when no replica is up.
+    pool: Pool<PgConn>,
+    reads: Reads<String, PgConn>,
+}
+
+/// Prepared statements kept per connection.
+const STMT_CACHE: usize = 256;
+
+/// A connection and the statements it has prepared: each statement is
+/// parsed and planned by the server once, not at every call.
+struct PgConn {
+    client: postgres::Client,
+    stmts: std::collections::HashMap<String, postgres::Statement>,
+}
+
+impl PgConn {
+    fn stmt(&mut self, sql: &str) -> Result<postgres::Statement, DbError> {
+        if let Some(st) = self.stmts.get(sql) {
+            return Ok(st.clone());
+        }
+        let st = self.client.prepare(sql).map_err(|e| pg_fail(&self.client, e))?;
+        if self.stmts.len() >= STMT_CACHE {
+            self.stmts.clear();
+        }
+        self.stmts.insert(sql.to_string(), st.clone());
+        Ok(st)
+    }
+
+    /// A refused statement is forgotten (the table may have changed under
+    /// it: it is prepared again next time).
+    fn forget<R>(&mut self, sql: &str, r: Result<R, DbError>) -> Result<R, DbError> {
+        if matches!(r, Err(DbError::Stmt(_))) {
+            self.stmts.remove(sql);
+        }
+        r
+    }
 }
 
 /// A parameter sent in text format, so Postgres converts it to whatever
@@ -175,42 +210,50 @@ impl PgDb {
             // tokio-postgres itself only knows disable/prefer/require.
             url.push_str(if url.contains('?') { "&sslmode=require" } else { "?sslmode=require" });
         }
-        let me = Self { url, tls, pool: Pool::new_empty() };
-        let first = me.connect()?;
-        me.pool.put(first);
+        let t = topology(&url)?;
+        let me = Self { url: t.url, tls, pool: Pool::new(t.pool_size), reads: Reads::new(t.replicas, t.pool_size) };
+        let first = me.connect(&me.url)?;
+        me.pool.lock().open = 1;
+        me.pool.put(Some(first));
         Ok(me)
     }
 
-    fn connect(&self) -> Result<postgres::Client, DbError> {
+    fn connect(&self, url: &str) -> Result<PgConn, DbError> {
         let r = match &self.tls {
-            Some(t) => postgres::Client::connect(&self.url, t.clone()),
-            None => postgres::Client::connect(&self.url, postgres::NoTls),
+            Some(t) => postgres::Client::connect(url, t.clone()),
+            None => postgres::Client::connect(url, postgres::NoTls),
         };
-        r.map_err(|e| DbError::Conn(format!("postgres connect: {e}")))
+        let client = r.map_err(|e| DbError::Conn(format!("postgres connect: {e}")))?;
+        Ok(PgConn { client, stmts: std::collections::HashMap::new() })
     }
 
-    fn select(&self, sql: &str, params: &[DbVal]) -> Result<Rows, DbError> {
+    /// A read (`replica`: on a replica when one is up) or a raw SELECT.
+    fn select(&self, sql: &str, params: &[DbVal], replica: bool) -> Result<Rows, DbError> {
         let p: Vec<PgText> = params.iter().map(pg_param).collect();
-        self.pool.run(
-            || self.connect(),
-            |c| {
-                let refs: Vec<&(dyn postgres::types::ToSql + Sync)> = p.iter().map(|x| x as &(dyn postgres::types::ToSql + Sync)).collect();
-                let st = c.prepare(sql).map_err(|e| pg_fail(c, e))?;
-                let rows = c.query(&st, &refs).map_err(|e| pg_fail(c, e))?;
-                let cols: Vec<String> = st.columns().iter().map(|c| c.name().to_string()).collect();
-                let rows = rows.iter().map(|r| (0..cols.len()).map(|i| r.try_get::<_, PgAny>(i).map_or(DbVal::Null, |v| v.0)).collect()).collect();
-                Ok(Rows { cols: cols.clone(), rows })
-            },
-        )
+        let mut f = |c: &mut PgConn| {
+            let refs: Vec<&(dyn postgres::types::ToSql + Sync)> = p.iter().map(|x| x as &(dyn postgres::types::ToSql + Sync)).collect();
+            let st = c.stmt(sql)?;
+            let rows = c.client.query(&st, &refs).map_err(|e| pg_fail(&c.client, e));
+            let rows = c.forget(sql, rows)?;
+            let cols: Vec<String> = st.columns().iter().map(|c| c.name().to_string()).collect();
+            let rows = rows.iter().map(|r| (0..cols.len()).map(|i| r.try_get::<_, PgAny>(i).map_or(DbVal::Null, |v| v.0)).collect()).collect();
+            Ok(Rows { cols, rows })
+        };
+        if replica && let Some(r) = self.reads.run(|u| self.connect(u), &mut f) {
+            return r;
+        }
+        self.pool.run(|| self.connect(&self.url), f)
     }
 
     fn exec(&self, sql: &str, params: &[DbVal]) -> Result<u64, DbError> {
         let p: Vec<PgText> = params.iter().map(pg_param).collect();
         self.pool.run(
-            || self.connect(),
+            || self.connect(&self.url),
             |c| {
                 let refs: Vec<&(dyn postgres::types::ToSql + Sync)> = p.iter().map(|x| x as &(dyn postgres::types::ToSql + Sync)).collect();
-                c.execute(sql, &refs).map_err(|e| pg_fail(c, e))
+                let st = c.stmt(sql)?;
+                let n = c.client.execute(&st, &refs).map_err(|e| pg_fail(&c.client, e));
+                c.forget(sql, n)
             },
         )
     }
@@ -219,7 +262,7 @@ impl PgDb {
 impl DbConn for PgDb {
     fn query(&self, table: &str, cols: &[&str], filter: Filter<'_>) -> Result<Rows, DbError> {
         let (sql, p) = Dialect::Pg.select(table, cols, filter).map_err(DbError::Stmt)?;
-        self.select(&sql, &p)
+        self.select(&sql, &p, true)
     }
     fn insert(&self, table: &str, cols: &[&str], vals: &[DbVal]) -> Result<(), DbError> {
         let (sql, p) = Dialect::Pg.insert(table, cols, vals).map_err(DbError::Stmt)?;
@@ -234,10 +277,21 @@ impl DbConn for PgDb {
         self.exec(&sql, &p).map(crate::count_usize)
     }
     fn raw(&self, sql: &str) -> Result<Rows, DbError> {
+        // Raw SQL on the primary, unprepared (each text is new): a SELECT
+        // may lock rows or call a function that writes.
         if is_select(sql) {
-            return self.select(sql, &[]);
+            return self.pool.run(
+                || self.connect(&self.url),
+                |c| {
+                    let st = c.client.prepare(sql).map_err(|e| pg_fail(&c.client, e))?;
+                    let rows = c.client.query(&st, &[]).map_err(|e| pg_fail(&c.client, e))?;
+                    let cols: Vec<String> = st.columns().iter().map(|c| c.name().to_string()).collect();
+                    let rows = rows.iter().map(|r| (0..cols.len()).map(|i| r.try_get::<_, PgAny>(i).map_or(DbVal::Null, |v| v.0)).collect()).collect();
+                    Ok(Rows { cols, rows })
+                },
+            );
         }
-        let n = self.pool.run(|| self.connect(), |c| c.execute(sql, &[]).map_err(|e| pg_fail(c, e)))?;
+        let n = self.pool.run(|| self.connect(&self.url), |c| c.client.execute(sql, &[]).map_err(|e| pg_fail(&c.client, e)))?;
         Ok(Rows { cols: vec!["affected".into()], rows: vec![vec![DbVal::Int(crate::count_i64(n))]] })
     }
 }
@@ -348,7 +402,7 @@ mod tests {
 
     #[test]
     fn statements_are_built_before_connecting() {
-        let db = PgDb { url: refused(""), tls: None, pool: Pool::new_empty() };
+        let db = PgDb { url: refused(""), tls: None, pool: Pool::new(8), reads: Reads::new(vec![], 8) };
         let f: &[(&str, DbVal)] = &[("username", "a".into())];
         let set: &[(&str, DbVal)] = &[("expires", DbVal::Int(1))];
         for e in [

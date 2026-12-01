@@ -248,18 +248,28 @@ SIP over WebSocket, one client (50k each, no losses):
 - **sip-db**: one `DbConn` interface, four drivers chosen by `db_url`:
   - `text:///dir`: Kamailio's db_text format, re-read when the file changes
     and rewritten atomically.
-  - `sqlite:///file`: bundled rusqlite.
+  - `sqlite:///file`: bundled rusqlite, in WAL mode: one writer
+    connection and up to `?readers=N` (4) readers that run in parallel.
   - `mysql://user:pass@host[:port]/db`: MySQL / MariaDB via the `mysql`
     crate.
   - `postgres://user:pass@host[:port]/db`: the `postgres` crate.
     Parameters are sent as text, so Postgres converts them to the column's
     type. Results are decoded by type, timestamps included.
 
+  A `db_url` is opened once and shared by every module that names it, and
+  by every request (`auth_db` looks a user up per request without opening
+  a connection).
+
   The SQL drivers share one query builder (quoting and placeholders per
-  dialect) and keep a small connection pool. A connection broken at the
-  transport level is replaced and the statement retried once, so a
-  restarted database is picked up without restarting ferrosip. All drivers
-  except db_text run raw SQL (`sqlops`).
+  dialect), prepare each statement once per connection, and keep a pool
+  of at most `?pool_size=N` (8) connections per server. A connection
+  broken at the transport level is replaced and the statement retried
+  once, so a restarted database is picked up without restarting ferrosip.
+  Reads can go to replicas: `?replica=host[:port][,…]` (same user,
+  password and database); writes and raw SQL stay on the URL's server. A
+  replica that is down is skipped for 5 s. Replicas lag, so don't give
+  them to a module that reads back its own writes (usrloc `db_mode=3`).
+  All drivers except db_text run raw SQL (`sqlops`).
 
   Table and column names follow Kamailio's schema. `etc/schema/postgres.sql`
   and `etc/schema/mysql.sql` create the tables the modules use. Times such

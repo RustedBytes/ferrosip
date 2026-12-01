@@ -12,6 +12,11 @@
 //!   servers (see `sql.rs`); schemas in `etc/schema/`.
 //!
 //! Table and column names follow Kamailio's schema (see `etc/schema/`).
+//!
+//! [`connect`] opens a URL once: every module, and every request, using the
+//! same `db_url` shares its connections (SQLite: one writer and a pool of
+//! readers; MySQL / PostgreSQL: a writer pool and a reader pool, the readers
+//! on replicas when the URL names some).
 #![forbid(unsafe_code)]
 // An ignored Result here is a decision: say why (`#[allow]` + reason).
 #![warn(clippy::let_underscore_must_use)]
@@ -226,8 +231,74 @@ impl DbConn for NullDb {
     }
 }
 
+/// An open database, shared by everyone using its URL.
+struct Shared {
+    db: Arc<dyn DbConn>,
+    /// SQLite: the file it opened. Replaced on disk (or removed), the URL is
+    /// opened again, as a fresh connection would.
+    file: Option<(PathBuf, Option<FileId>)>,
+}
+
+/// Which file a path is (device and inode), to notice it being replaced.
+type FileId = (u64, u64);
+
+fn file_id(p: &Path) -> Option<FileId> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(p).ok().map(|m| (m.dev(), m.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::metadata(p).ok().map(|_| (0, 0))
+    }
+}
+
+static OPEN: std::sync::LazyLock<Mutex<HashMap<String, Shared>>> = std::sync::LazyLock::new(Mutex::default);
+
+/// The SQLite file a URL names (`None`: in memory, or not SQLite).
+fn sqlite_file(url: &str) -> Option<PathBuf> {
+    let p = url.strip_prefix("sqlite://").or_else(|| url.strip_prefix("sqlite:"))?;
+    let p = p.split_once('?').map_or(p, |(p, _)| p);
+    (p != ":memory:").then(|| PathBuf::from(p))
+}
+
 /// Open a database by URL (`text://…`, `sqlite://…`, `mysql://…`, `postgres://…`).
+///
+/// A URL is opened once and shared: calling this per request costs a map
+/// lookup (and, for SQLite, a `stat` of the file), not a new connection.
+/// `sqlite::memory:` is the exception: each call is a new, empty database.
+/// A URL that fails to open is not remembered, so the next call tries again.
 pub fn connect(url: &str) -> Result<Arc<dyn DbConn>, DbError> {
+    if CHECK_ONLY.load(std::sync::atomic::Ordering::Relaxed) {
+        return open(url);
+    }
+    let memory = url.starts_with("sqlite") && sqlite_file(url).is_none();
+    if memory {
+        return open(url);
+    }
+    let file = sqlite_file(url);
+    {
+        let open = OPEN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(sh) = open.get(url) {
+            let same = sh.file.as_ref().is_none_or(|(p, id)| id.is_some() && file_id(p) == *id);
+            if same {
+                return Ok(sh.db.clone());
+            }
+        }
+    }
+    // Opened without the lock held: a slow server doesn't stall other URLs.
+    // Two callers racing both open; the last one is kept, both work.
+    let db = open(url)?;
+    let file = file.map(|p| {
+        let id = file_id(&p);
+        (p, id)
+    });
+    OPEN.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(url.to_string(), Shared { db: db.clone(), file });
+    Ok(db)
+}
+
+fn open(url: &str) -> Result<Arc<dyn DbConn>, DbError> {
     if CHECK_ONLY.load(std::sync::atomic::Ordering::Relaxed) {
         const SCHEMES: [&str; 7] = ["text:", "sqlite:", "mysql://", "postgres://", "postgresql://", "text://", "sqlite://"];
         if !SCHEMES.iter().any(|s| url.starts_with(s)) {
@@ -261,6 +332,46 @@ pub fn connect(url: &str) -> Result<Arc<dyn DbConn>, DbError> {
         return Err(not_built(url, "postgres"));
     }
     Err(DbError::Config(format!("unsupported db_url {url:?} (use text:///dir, sqlite:///file, mysql://… or postgres://…)")))
+}
+
+/// Split ferrosip's own query parameters off a URL (they are not the
+/// driver's): returns the URL without `keys`, and their values.
+pub(crate) fn take_params(url: &str, keys: &[&str]) -> (String, std::collections::HashMap<String, String>) {
+    let Some((base, q)) = url.split_once('?') else { return (url.to_string(), std::collections::HashMap::default()) };
+    let mut taken = std::collections::HashMap::new();
+    let kept: Vec<&str> = q
+        .split('&')
+        .filter(|kv| {
+            let (k, v) = kv.split_once('=').unwrap_or((kv, ""));
+            if keys.contains(&k) {
+                taken.insert(k.to_string(), percent_decode(v));
+                false
+            } else {
+                true
+            }
+        })
+        .collect();
+    (if kept.is_empty() { base.to_string() } else { format!("{base}?{}", kept.join("&")) }, taken)
+}
+
+/// A URL query value with `%XX` escapes decoded (a malformed escape stays
+/// as written).
+fn percent_decode(v: &str) -> String {
+    let mut out = Vec::with_capacity(v.len());
+    let mut b = v.as_bytes().iter();
+    while let Some(&c) = b.next() {
+        if c == b'%' {
+            let rest = b.as_slice();
+            let hex = rest.get(..2).and_then(|h| std::str::from_utf8(h).ok()).filter(|h| h.bytes().all(|d| d.is_ascii_hexdigit()));
+            if let Some(byte) = hex.and_then(|h| u8::from_str_radix(h, 16).ok()) {
+                out.push(byte);
+                b.nth(1);
+                continue;
+            }
+        }
+        out.push(c);
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// A `db_url` whose driver was left out of this build (Cargo features).
