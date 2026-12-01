@@ -115,11 +115,24 @@ impl Compiler<'_> {
             }
             return V { e: bin(op, x.e, y.e), ty: Ty::Any };
         }
+        // Kamailio's `defined x`: set at all (`x != $null` is also false
+        // for "" and 0).
+        if method.text == "defined" {
+            let [a] = args else {
+                self.err(fx.src, span, "kamailio.defined(x)");
+                return V::err();
+            };
+            let x = self.expr(fx, &a.value, out);
+            return V { e: S::Expr::Defined(Box::new(x.e)), ty: Ty::Bool };
+        }
         if method.text != "call" {
             self.err(
                 fx.src,
                 method.span,
-                format!("kamailio has call(\"fn\", args…), bitor(a, b), bitand(a, b), myself, and the kamailio.*_route handlers, not {}", method.text),
+                format!(
+                    "kamailio has call(\"fn\", args…), bitor(a, b), bitand(a, b), defined(x), myself, and the kamailio.*_route handlers, not {}",
+                    method.text
+                ),
             );
             return V::err();
         }

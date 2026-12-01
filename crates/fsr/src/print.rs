@@ -61,6 +61,7 @@ pub fn expr(e: &Expr) -> String {
         Expr::Route(r, _) => format!("route({r})"),
         Expr::Not(x) => format!("!{}", atom(x)),
         Expr::Neg(x) => format!("-{}", atom(x)),
+        Expr::Defined(x) => format!("defined {}", atom(x)),
         Expr::Bin(o, a, b) => format!("{} {} {}", atom(a), op(*o), atom(b)),
         Expr::Myself => "myself".into(),
     }
@@ -68,7 +69,7 @@ pub fn expr(e: &Expr) -> String {
 
 fn atom(e: &Expr) -> String {
     match e {
-        Expr::Bin(..) => format!("({})", expr(e)),
+        Expr::Bin(..) | Expr::Defined(_) => format!("({})", expr(e)),
         _ => expr(e),
     }
 }

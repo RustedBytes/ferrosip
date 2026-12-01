@@ -76,7 +76,7 @@ impl<'a> TxnFlow<'a> {
                 let r = if self.bodies.contains_key(n.as_str()) { self.returns.get(n.as_str()).copied().flatten() } else { Some(true) };
                 r.map(|r| r || tx)
             }
-            Expr::Not(x) | Expr::Neg(x) => self.expr(x, Some(tx)),
+            Expr::Not(x) | Expr::Neg(x) | Expr::Defined(x) => self.expr(x, Some(tx)),
             // The right side may not run.
             Expr::Bin(BinOp::Or | BinOp::And, a, b) => {
                 let l = self.expr(a, Some(tx));
@@ -196,7 +196,7 @@ pub(super) fn route_calls(stmts: &[Stmt], out: &mut Vec<(String, bool)>) {
     fn expr(e: &Expr, value: bool, out: &mut Vec<(String, bool)>) {
         match e {
             Expr::Route(n, _) => out.push((n.clone(), value)),
-            Expr::Not(x) | Expr::Neg(x) => expr(x, true, out),
+            Expr::Not(x) | Expr::Neg(x) | Expr::Defined(x) => expr(x, true, out),
             Expr::Bin(_, a, b) => {
                 expr(a, true, out);
                 expr(b, true, out);

@@ -73,6 +73,9 @@ pub enum Expr {
     Route(String, usize),
     Not(Box<Expr>),
     Neg(Box<Expr>),
+    /// `defined x`: true unless x is `$null` (an unset variable, a missing
+    /// header or AVP). Kamailio's DEFINED operator.
+    Defined(Box<Expr>),
     Bin(BinOp, Box<Expr>, Box<Expr>),
     /// The `myself` keyword (our own addresses and domains).
     Myself,
@@ -442,6 +445,10 @@ impl P {
     fn unary(&mut self) -> Result<Expr, String> {
         if self.eat(&Tok::Bang) {
             return Ok(Expr::Not(Box::new(self.unary()?)));
+        }
+        if matches!(self.peek(), Some(Tok::Ident(k)) if k == "defined") && matches!(self.peek2(), Some(Tok::Pv(_) | Tok::LParen | Tok::Str(_) | Tok::Int(_))) {
+            self.advance(1);
+            return Ok(Expr::Defined(Box::new(self.unary()?)));
         }
         if self.eat(&Tok::Minus) {
             return Ok(match self.unary()? {

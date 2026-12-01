@@ -270,7 +270,7 @@ fn cfg_walk(stmts: &[sip_script::Stmt], loc: &dyn Fn(usize) -> Option<(String, u
             Expr::Route(n, _) => {
                 used.insert(("route", n.clone()));
             }
-            Expr::Not(x) | Expr::Neg(x) => expr(x, loc, files, f, used),
+            Expr::Not(x) | Expr::Neg(x) | Expr::Defined(x) => expr(x, loc, files, f, used),
             Expr::Bin(op, a, b) => {
                 use sip_script::BinOp::*;
                 let si = |x: &Expr| matches!(x, Expr::Pv(p, _) if p == "$si" || p == "$srcip");

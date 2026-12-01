@@ -96,7 +96,7 @@ fn shared_tables() {
     has(
         &lower(SCRIPT),
         &[
-            "if ($sht(bans=>$si) != $null) {\n        drop;",
+            "if (defined $sht(bans=>$si)) {\n        drop;",
             "if ($shtinc(hits=>$si) > 20) {\n",
             "sht_setxi(\"bans\", $si, $avp(t__1), 600);",
             "= $shtinc(hits=>total);",

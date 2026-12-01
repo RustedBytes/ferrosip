@@ -230,7 +230,7 @@ fn strings_of(ast: &Ast) -> BTreeSet<String> {
                     }
                 }
             }
-            Expr::Not(x) | Expr::Neg(x) => expr(x, out),
+            Expr::Not(x) | Expr::Neg(x) | Expr::Defined(x) => expr(x, out),
             Expr::Bin(_, a, b) => {
                 expr(a, out);
                 expr(b, out);

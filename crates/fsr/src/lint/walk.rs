@@ -132,7 +132,9 @@ pub(super) fn lit_str(e: &Expr) -> Option<&str> {
 pub(super) fn kamailio_fn(c: &Expr, args: &[CallArg]) -> Option<String> {
     match &c.kind {
         ExprKind::Field(b, n) if ident(b) == Some("kamailio") && n.text == "call" => lit_str(&args.first()?.value).map(str::to_string),
-        ExprKind::Field(b, n) if ident(b) == Some("kamailio") && matches!(n.text.as_str(), "bitor" | "bitand") => Some(format!("kamailio.{}", n.text)),
+        ExprKind::Field(b, n) if ident(b) == Some("kamailio") && matches!(n.text.as_str(), "bitor" | "bitand" | "defined") => {
+            Some(format!("kamailio.{}", n.text))
+        }
         _ => None,
     }
 }

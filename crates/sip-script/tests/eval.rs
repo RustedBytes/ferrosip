@@ -101,8 +101,19 @@ fn string_and_number_coercions() {
         ("1 + \"x\"", "1"),
         ("\"1\" + \"2\"", "12"),
         ("$null + 4", "4"),
-        ("$null == \"\"", "0"),
+        // Unset takes the other side's type, as in Kamailio: "" or 0.
+        ("$null == \"\"", "1"),
+        ("\"\" == $null", "1"),
+        ("$null == 0", "1"),
+        ("0 == $null", "1"),
+        ("$null == \"0\"", "0"),
+        ("$null == \"a\"", "0"),
+        ("$null != 5", "1"),
         ("$null == $null", "1"),
+        ("defined $null", "0"),
+        ("defined \"\"", "1"),
+        ("defined 0", "1"),
+        ("!defined $null", "1"),
         ("\"10\" < \"9\"", "1"),
         ("\"10\" < 9", "0"),
         ("\"b\" > \"a\"", "1"),
@@ -162,6 +173,19 @@ fn variable_assignment() {
         note("xavp front $xavp(r=>a) [$xavp(r=>b)] $xavp(r[1]=>b)");
     }"#);
     assert_eq!(got, ["var 2", "unset [0]", "avp two one two,one", "avp after delete one", "xavp 1 2", "xavp front new [] 2"]);
+}
+
+/// An empty AVP equals `$null` (Kamailio); `defined` tells them apart.
+#[test]
+fn defined_tells_unset_from_empty() {
+    let got = run(r#"request_route {
+        $avp(e) = "";
+        if ($avp(e) == $null) { note("empty == null"); }
+        if (defined $avp(e)) { note("empty defined"); }
+        if (!defined $avp(none) && $avp(none) == "") { note("unset == \"\""); }
+        if (defined($hdr(X-None))) { note("wrong"); }
+    }"#);
+    assert_eq!(got, ["empty == null", "empty defined", "unset == \"\""]);
 }
 
 #[test]

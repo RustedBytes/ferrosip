@@ -531,3 +531,13 @@ fn a_missing_str_table_key_reads_empty() {
     );
     assert!(cfg.contains(r"$(avp(l__main__hop)[*]) = $(sht(routes=>$rU){s.substr,0,0});"), "{cfg}");
 }
+
+#[test]
+fn contains_is_true_for_a_key_holding_empty_or_zero() {
+    // `!= $null` would be false for "" and 0 (Kamailio compares unset as
+    // either); `defined` is only false for a missing key.
+    let cfg = lower(
+        "shared table bans: Map<Str, Bool>\nroute main(msg: Request) {\n    if bans.contains(msg.from.user) {\n        reply(Forbidden)\n    }\n    drop\n}\n",
+    );
+    assert!(cfg.contains("if (defined $sht(bans=>$fU))"), "{cfg}");
+}

@@ -454,6 +454,7 @@ For what has no typed form (mostly configs from `ferrosip import`):
 | `pv("$avp(x)")`, `pv("$avp(x)") = v` | `$avp(x)`, `$avp(x) = v` (exactly: for an AVP that adds a value) |
 | `kamailio.call("fn", a, b)` | `fn(a, b)`, any module function, arguments as templates |
 | `kamailio.bitor(a, b)`, `kamailio.bitand(a, b)` | `a \| b`, `a & b` |
+| `kamailio.defined(x)` | `defined x`: x is set (`x != $null` is false for "" and 0 too) |
 | `kamailio.myself` | `myself` (compare a URI or host with it) |
 | `on kamailio.failure_route(msg: Request, name: "X") { … }` | `failure_route[X]`, armed with `kamailio.call("t_on_failure", "X")` |
 | `on kamailio.branch_route(msg: Request, name: "X")`, `on kamailio.onreply_route(msg: Reply, name: "X")` | `branch_route[X]`, `onreply_route[X]` |

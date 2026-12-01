@@ -182,10 +182,12 @@ writes stdout.
   - function calls and `route(NAME);`;
   - `return;` / `return(expr);`, `exit;`, `drop;`, `break;`.
 - **Expressions**, from lowest to highest precedence: `||`, `&&`,
-  comparisons (`== != < > <= >= =~ !~`), `+ -`, `* / %`, unary `! -`.
+  comparisons (`== != < > <= >= =~ !~`), `+ -`, `* / %`, unary `! -`
+  and `defined`.
   - A comparison is numeric when one side is an integer, and a string
     comparison otherwise.
-  - `$null` only equals `$null`.
+  - `$null` (unset) takes the other side's type, as in Kamailio: it equals
+    `""`, `0` and `$null`. `defined x` is false only when x is unset.
   - `+` is typed by its left operand: integer add or string concatenation.
     `$null + x` gives `x`.
   - Division or modulo by zero yields 0.

@@ -142,3 +142,11 @@ on kamailio.event_route(name: "tm:local-request") {
     );
     assert!(e.contains("the route's name") && e.contains("takes no message parameter"), "{e}");
 }
+
+#[test]
+fn defined_lowers_to_kamailio_defined() {
+    let cfg = lower(
+        "route main(msg: Request) {\n    if kamailio.defined(pv(\"$avp(x)\")) && !kamailio.defined(pv(\"$hdr(X-A)\")) {\n        exit\n    }\n    drop\n}\n",
+    );
+    assert!(cfg.contains("if ((defined $avp(x)) && !(defined $hdr(X-A)))"), "{cfg}");
+}

@@ -7,7 +7,7 @@ pub(super) fn each_call<'a>(ss: &'a [Stmt], f: &mut dyn FnMut(&'a str, &'a [RawA
     fn expr<'a>(e: &'a Expr, f: &mut dyn FnMut(&'a str, &'a [RawArg])) {
         match e {
             Expr::Call { name, args, .. } => f(name, args),
-            Expr::Not(x) | Expr::Neg(x) => expr(x, f),
+            Expr::Not(x) | Expr::Neg(x) | Expr::Defined(x) => expr(x, f),
             Expr::Bin(_, a, b) => {
                 expr(a, f);
                 expr(b, f);
@@ -64,7 +64,7 @@ impl<'a> RelaySite<'a> {
         fn pure(e: &Expr) -> bool {
             match e {
                 Expr::Call { name, .. } => matches!(name.as_str(), "is_method" | "has_totag"),
-                Expr::Not(x) | Expr::Neg(x) => pure(x),
+                Expr::Not(x) | Expr::Neg(x) | Expr::Defined(x) => pure(x),
                 Expr::Bin(_, a, b) => pure(a) && pure(b),
                 Expr::Route(..) => false,
                 Expr::Str(_) | Expr::Int(_) | Expr::Pv(..) | Expr::Myself => true,

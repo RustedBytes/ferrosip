@@ -33,7 +33,11 @@ event_route[dispatcher:dst-down] { log("gateway $ru down"); }
 - **Expressions**: `+ - * / %` (`mod`), binary `| &`, comparisons, `=~` /
   `!~` (regex compiled at startup when constant), `&& || !`, `(int)` /
   `(str)` casts. `+` is typed by its left operand
-  (integer add, string concatenation), as in Kamailio. Statements:
+  (integer add, string concatenation), as in Kamailio. An unset value
+  (`$null`: a missing header, AVP or table key) compares as `""` or `0`,
+  whichever the other side is (Kamailio's rule), so `$avp(x) == $null` is
+  also true when it holds `""`; `defined $avp(x)` is only false when it is
+  unset. Statements:
   `if/else`, `while`, `switch/case/default/break`, `route(NAME)` /
   `return(n)` (sets `$rc`), `exit`, `drop`, assignments. `//`, `/* */` and
   `#` comments.

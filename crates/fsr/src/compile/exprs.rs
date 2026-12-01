@@ -518,7 +518,8 @@ impl Compiler<'_> {
                     v @ TableVal::Str => V { e: S::Expr::Pv(format!("$(sht({table}=>{key}){{s.substr,0,0}})"), line), ty: v.ty() },
                 }
             }
-            "contains" => V { e: bin(S::BinOp::Ne, S::Expr::Pv(slot("sht"), line), S::Expr::Pv("$null".into(), line)), ty: Ty::Bool },
+            // Not `!= $null`: that is also false for a key holding "" or 0.
+            "contains" => V { e: S::Expr::Defined(Box::new(S::Expr::Pv(slot("sht"), line))), ty: Ty::Bool },
             "remove" => {
                 out.push(S::Stmt::Assign(slot("sht"), S::Expr::Pv("$null".into(), line), line));
                 V { e: S::Expr::Int(0), ty: Ty::Void }

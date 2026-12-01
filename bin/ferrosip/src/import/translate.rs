@@ -408,6 +408,11 @@ impl Tr {
                 let t = self.expr(x, sc, false);
                 (format!("-{}", wrap(t, P_UNARY)), P_UNARY)
             }
+            Expr::Defined(x) => {
+                self.raw = self.raw.saturating_add(1);
+                let (t, _) = self.expr(x, sc, false);
+                (format!("kamailio.defined({t})"), P_ATOM)
+            }
             Expr::Bin(op, a, b) => self.binary(*op, a, b, sc, cond),
         }
     }

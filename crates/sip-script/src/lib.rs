@@ -59,7 +59,7 @@ fn uses_expr(e: &Expr, u: &mut Uses) {
                 }
             }
         }
-        Expr::Not(x) | Expr::Neg(x) => uses_expr(x, u),
+        Expr::Not(x) | Expr::Neg(x) | Expr::Defined(x) => uses_expr(x, u),
         Expr::Bin(_, a, b) => {
             uses_expr(a, u);
             uses_expr(b, u);
@@ -142,6 +142,7 @@ enum CExpr {
     Route(usize),
     Not(Box<CExpr>),
     Neg(Box<CExpr>),
+    Defined(Box<CExpr>),
     Bin(BinOp, Box<CExpr>, Box<CExpr>),
     Match(Box<CExpr>, Re, bool),
     /// `$rm == "INVITE"` fast path.
@@ -301,6 +302,7 @@ impl Compiler<'_> {
             Expr::Route(n, line) => CExpr::Route(*self.routes.get(n).ok_or_else(|| format!("line {line}: no route[{n}]"))?),
             Expr::Not(x) => CExpr::Not(Box::new(self.expr(x)?)),
             Expr::Neg(x) => CExpr::Neg(Box::new(self.expr(x)?)),
+            Expr::Defined(x) => CExpr::Defined(Box::new(self.expr(x)?)),
             Expr::Myself => return Err("myself can only be compared with == or !=".into()),
             Expr::Bin(op @ (BinOp::Eq | BinOp::Ne), a, b) if matches!(**a, Expr::Myself) || matches!(**b, Expr::Myself) => {
                 let other = if matches!(**a, Expr::Myself) { b } else { a };
@@ -718,6 +720,7 @@ impl Engine {
             CExpr::Route(i) => Val::Int(i64::from(self.call_route(*i, ctx)?)),
             CExpr::Not(_) | CExpr::Method(..) | CExpr::Bin(BinOp::And | BinOp::Or, ..) => Val::Int(i64::from(self.truth(e, ctx)?)),
             CExpr::Neg(x) => Val::Int(self.eval(x, ctx)?.as_int().unwrap_or(0).wrapping_neg()),
+            CExpr::Defined(x) => Val::Int(i64::from(self.eval(x, ctx)? != Val::Null)),
             CExpr::Myself(x, neg) => {
                 let v = self.eval(x, ctx)?;
                 Val::Int(i64::from(sip_core::net::is_myself(ctx.net, &v.as_str()) != *neg))
@@ -742,11 +745,14 @@ impl Engine {
 }
 
 /// `==` semantics: integers compare numerically (a string that parses as an
-/// integer counts), otherwise as strings; `$null` only equals `$null`.
+/// integer counts), otherwise as strings. `$null` (unset) takes the other
+/// side's type, as in Kamailio (rvalue.c): it equals "", 0 and `$null`.
+/// `defined x` tells an unset value from an empty one.
 fn equal(x: &Val, y: &Val) -> bool {
     match (x, y) {
         (Val::Null, Val::Null) => true,
-        (Val::Null, _) | (_, Val::Null) => false,
+        (Val::Null, Val::Int(a)) | (Val::Int(a), Val::Null) => *a == 0,
+        (Val::Null, v) | (v, Val::Null) => v.as_str().is_empty(),
         (Val::Int(a), b) | (b, Val::Int(a)) if b.as_int().is_some() => Some(*a) == b.as_int(),
         _ => x.as_str() == y.as_str(),
     }
@@ -1169,7 +1175,10 @@ mod tests {
     fn value_semantics() {
         let s = |x: &str| Val::Str(x.into());
         assert!(equal(&Val::Int(5), &s("5")));
-        assert!(!equal(&Val::Null, &s("")));
+        assert!(equal(&Val::Null, &s("")), "unset reads as \"\" (Kamailio)");
+        assert!(equal(&s(""), &Val::Null));
+        assert!(equal(&Val::Null, &Val::Int(0)) && equal(&Val::Int(0), &Val::Null));
+        assert!(!equal(&Val::Null, &s("0")) && !equal(&Val::Null, &s("abc")) && !equal(&Val::Null, &Val::Int(5)));
         assert_eq!(binop(BinOp::Add, Val::Int(2), Val::Int(3)), Val::Int(5));
         assert_eq!(binop(BinOp::Add, s("sip:"), s("bob")), s("sip:bob"));
         assert_eq!(binop(BinOp::Add, s("n"), Val::Int(1)), s("n1"));
