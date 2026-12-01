@@ -511,7 +511,9 @@ router = "http://127.0.0.1:50052"   # for grpc.decide
 - **`await grpc.decide(context)`:** your own `Router` service picks the
   request URI, next hop, extra headers, or a rejection. The transaction
   waits, and the worker doesn't.
-- **Security:** a bearer token, TLS, and mutual TLS.
+- **Security:** an admin and a read-only bearer token, TLS, and mutual TLS.
+- **Shutdown:** health turns `NOT_SERVING` as soon as ferrosip starts
+  draining, so probes move traffic away before it exits.
 
 ## Prometheus and Grafana (mod-prometheus)
 

@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 use tonic::transport::Channel;
 
 const TOKEN: &str = "t0ken";
+const READ_TOKEN: &str = "r3ad";
 
 const ROUTING: &str = r#"import grpc, location
 
@@ -56,7 +57,7 @@ fn start(name: &str, sip: u16, grpc: u16, router: u16, routing: &str) -> Proxy {
     std::fs::create_dir_all(&d).unwrap();
     let toml = format!(
         "[core]\nworkers = 2\nrpc_socket = \"none\"\n\n[[listen]]\nproto = \"udp\"\naddr = \"127.0.0.1:{sip}\"\n\n\
-[modules.grpc]\nlisten = \"127.0.0.1:{grpc}\"\ntoken = \"{TOKEN}\"\nrouter = \"http://127.0.0.1:{router}\"\nrouter_timeout = \"1s\"\n\n\
+[modules.grpc]\nlisten = \"127.0.0.1:{grpc}\"\ntoken = \"{TOKEN}\"\nread_token = \"{READ_TOKEN}\"\nrouter = \"http://127.0.0.1:{router}\"\nrouter_timeout = \"1s\"\n\n\
 [routing]\nentry = \"main.fsr\"\n"
     );
     std::fs::write(d.join("ferrosip.toml"), toml).unwrap();
@@ -88,8 +89,12 @@ fn start(name: &str, sip: u16, grpc: u16, router: u16, routing: &str) -> Proxy {
 }
 
 fn with_token<T>(m: T) -> tonic::Request<T> {
+    bearer(m, TOKEN)
+}
+
+fn bearer<T>(m: T, token: &str) -> tonic::Request<T> {
     let mut r = tonic::Request::new(m);
-    r.metadata_mut().insert("authorization", format!("Bearer {TOKEN}").parse().unwrap());
+    r.metadata_mut().insert("authorization", format!("Bearer {token}").parse().unwrap());
     r
 }
 
@@ -192,6 +197,13 @@ async fn grpc_control_events_health_and_decide() {
     assert_eq!(e.code(), tonic::Code::NotFound);
     let e = control.call(with_token(pb::CallRequest { method: "core.info".into(), params_json: "[1,".into() })).await.unwrap_err();
     assert_eq!(e.code(), tonic::Code::InvalidArgument);
+    // The read-only token reads, and nothing else.
+    let read = |method: &str| bearer(pb::CallRequest { method: method.into(), params_json: String::new() }, READ_TOKEN);
+    assert!(control.call(read("core.info")).await.is_ok());
+    assert!(control.list_methods(bearer(pb::ListMethodsRequest {}, READ_TOKEN)).await.is_ok());
+    for m in ["cfg.reload", "stats.reset_statistics"] {
+        assert_eq!(control.call(read(m)).await.unwrap_err().code(), tonic::Code::PermissionDenied, "{m}");
+    }
 
     // Health, without a token (for probes).
     let mut health = tonic_health::pb::health_client::HealthClient::new(ch.clone());
@@ -329,7 +341,8 @@ route main(msg: Request) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn grpc_calls_list_transfer_hangup_and_originate() {
     let (sip, grpc) = (free_port(), free_port());
-    let _proxy = tokio::task::spawn_blocking(move || start("calls", sip, grpc, free_port(), CALLS_ROUTING)).await.unwrap();
+    let proxy_handle = tokio::task::spawn_blocking(move || start("calls", sip, grpc, free_port(), CALLS_ROUTING)).await.unwrap();
+    let proxy_pid = proxy_handle.0.id();
     let mut calls = pb::calls_client::CallsClient::new(channel(grpc).await);
     let proxy: SocketAddr = format!("127.0.0.1:{sip}").parse().unwrap();
     let (caller, callee) = (std::sync::Arc::new(udp()), std::sync::Arc::new(udp()));
@@ -410,4 +423,43 @@ From: <sip:alice@example.com>;tag=a1\nTo: <sip:bob@example.com>\nCall-ID: grpc-c
     assert!(refer.contains("\r\nRefer-To: <sip:bob@example.com>\r\n"), "{refer}");
     let bad = pb::OriginateRequest { from: "agent".into(), to: "sip:bob@example.com".into(), outbound_proxy: String::new() };
     assert_eq!(calls.originate(with_token(bad)).await.unwrap_err().code(), tonic::Code::InvalidArgument);
+
+    // The read-only token lists calls but can't act on them.
+    assert!(calls.list(bearer(pb::ListCallsRequest::default(), READ_TOKEN)).await.is_ok());
+    let e = calls.hangup(bearer(pb::HangupRequest { call_id: "x".into() }, READ_TOKEN)).await.unwrap_err();
+    assert_eq!(e.code(), tonic::Code::PermissionDenied);
+    let o = pb::OriginateRequest { from: "sip:a@b".into(), to: "sip:c@d".into(), outbound_proxy: String::new() };
+    assert_eq!(calls.originate(bearer(o, READ_TOKEN)).await.unwrap_err().code(), tonic::Code::PermissionDenied);
+
+    // SIGTERM while a call is ringing (unanswered: ferrosip keeps draining):
+    // health turns NOT_SERVING at once, and no new call can be originated.
+    let k = caller.clone();
+    tokio::task::spawn_blocking(move || {
+        let inv = sip_msg(&format!(
+            "INVITE sip:bob@{ce} SIP/2.0\nVia: SIP/2.0/UDP {ca};branch=z9hG4bK-call2\nMax-Forwards: 70\n\
+From: <sip:alice@example.com>;tag=a2\nTo: <sip:bob@example.com>\nCall-ID: grpc-call-2\nCSeq: 1 INVITE\nContact: <sip:alice@{ca}>"
+        ));
+        k.send_to(&inv, proxy).unwrap();
+    })
+    .await
+    .unwrap();
+    let c = callee.clone();
+    tokio::task::spawn_blocking(move || expect_request(&c, "INVITE")).await.unwrap();
+    let st = Command::new("kill").args(["-TERM", &proxy_pid.to_string()]).status().unwrap();
+    assert!(st.success());
+    let mut health = tonic_health::pb::health_client::HealthClient::new(channel(grpc).await);
+    let not_serving = tonic_health::pb::health_check_response::ServingStatus::NotServing as i32;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let st = health.check(tonic_health::pb::HealthCheckRequest { service: String::new() }).await.unwrap().into_inner().status;
+        if st == not_serving {
+            break;
+        }
+        assert!(Instant::now() < deadline, "still {st} after SIGTERM");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let st = health.check(tonic_health::pb::HealthCheckRequest { service: "ferrosip.v1.Calls".into() }).await.unwrap().into_inner().status;
+    assert_eq!(st, not_serving);
+    let o = pb::OriginateRequest { from: "sip:a@b".into(), to: "sip:c@d".into(), outbound_proxy: String::new() };
+    assert_eq!(calls.originate(with_token(o)).await.unwrap_err().code(), tonic::Code::Unavailable);
 }

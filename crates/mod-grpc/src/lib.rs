@@ -16,6 +16,7 @@
 //! [modules.grpc]
 //! listen = "127.0.0.1:50051"
 //! token = "${GRPC_TOKEN}"            # clients send `authorization: Bearer <token>`
+//! read_token = "${GRPC_READ_TOKEN}"  # may only watch and read
 //! tls_cert = "/etc/ferrosip/grpc.pem"
 //! tls_key = "/etc/ferrosip/grpc.key.pem"
 //! tls_client_ca = "/etc/ferrosip/ca.pem"   # mutual TLS: clients need a certificate from this CA
@@ -27,6 +28,7 @@
 //! away from the SIP workers. A slow event subscriber loses events (and is
 //! told how many) rather than slowing SIP down.
 
+mod auth;
 mod calls;
 mod control;
 mod events;
@@ -53,7 +55,6 @@ use std::time::Duration;
 use tokio::runtime::Runtime;
 use tokio::sync::Notify;
 use tonic::transport::{Certificate, Channel, ClientTlsConfig, Endpoint, Identity, Server, ServerTlsConfig};
-use tonic::{Request, Status};
 
 pub use router::{DECISION, Decision};
 
@@ -61,6 +62,7 @@ pub use router::{DECISION, Decision};
 struct Params {
     listen: String,
     token: String,
+    read_token: String,
     tls_cert: String,
     tls_key: String,
     tls_client_ca: String,
@@ -96,26 +98,6 @@ impl Default for Grpc {
 
 fn read_file(what: &str, path: &str) -> Result<Vec<u8>, String> {
     std::fs::read(path).map_err(|e| format!("grpc: {what} {path}: {e}"))
-}
-
-/// Constant-time comparison, for the bearer token.
-fn same(a: &[u8], b: &[u8]) -> bool {
-    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
-}
-
-/// Rejects a call without `authorization: Bearer <token>` (no token set:
-/// every call is let through).
-#[derive(Clone)]
-struct Auth(Arc<str>);
-
-impl tonic::service::Interceptor for Auth {
-    fn call(&mut self, req: Request<()>) -> Result<Request<()>, Status> {
-        if self.0.is_empty() {
-            return Ok(req);
-        }
-        let given = req.metadata().get("authorization").and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer ")).unwrap_or_default();
-        if same(given.as_bytes(), self.0.as_bytes()) { Ok(req) } else { Err(Status::unauthenticated("bad or missing bearer token")) }
-    }
 }
 
 impl Grpc {
@@ -165,7 +147,13 @@ impl Grpc {
         } else if !p.tls_client_ca.is_empty() {
             return Err("grpc: tls_client_ca needs tls_cert and tls_key".into());
         }
-        let auth = Auth(p.token.as_str().into());
+        if !p.read_token.is_empty() && p.token.is_empty() {
+            return Err("grpc: read_token needs token (otherwise admin calls would need none)".into());
+        }
+        if !p.read_token.is_empty() && p.read_token == p.token {
+            return Err("grpc: read_token must differ from token".into());
+        }
+        let auth = auth::Auth { admin: p.token.as_str().into(), read: p.read_token.as_str().into() };
         let reflection = tonic_reflection::server::Builder::configure()
             .register_encoded_file_descriptor_set(pb::DESCRIPTOR)
             .register_encoded_file_descriptor_set(tonic_health::pb::FILE_DESCRIPTOR_SET)
@@ -191,6 +179,19 @@ impl Grpc {
             health.set_serving::<pb::control_server::ControlServer<control::ControlSvc>>().await;
             health.set_serving::<pb::events_server::EventsServer<events::EventsSvc>>().await;
             health.set_serving::<pb::calls_server::CallsServer<calls::CallsSvc>>().await;
+            // Draining (SIGTERM): NOT_SERVING at once, so load balancers and
+            // probes move away while calls in progress finish; the server
+            // itself keeps answering until ferrosip exits.
+            let h = health.clone();
+            tokio::spawn(async move {
+                while !sip_core::shutdown::draining() {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                h.set_service_status("", tonic_health::ServingStatus::NotServing).await;
+                h.set_not_serving::<pb::control_server::ControlServer<control::ControlSvc>>().await;
+                h.set_not_serving::<pb::events_server::EventsServer<events::EventsSvc>>().await;
+                h.set_not_serving::<pb::calls_server::CallsServer<calls::CallsSvc>>().await;
+            });
             let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
             if let Err(e) = router.serve_with_incoming_shutdown(incoming, stop.notified()).await {
                 sip_core::log::log(sip_core::log::L_ERR, &format!("grpc: server stopped: {e}"));
@@ -224,7 +225,8 @@ impl Module for Grpc {
     fn params(&self) -> Option<Vec<ParamSpec>> {
         Some(vec![
             p("listen", Ty::Str, "", "ip:port of the gRPC server (empty: no server, only the router client)"),
-            p("token", Ty::Str, "", "Bearer token every Control and Events call must send (empty: none)"),
+            p("token", Ty::Str, "", "Admin bearer token: every Control, Calls and Events call must send it or read_token (empty: none)"),
+            p("read_token", Ty::Str, "", "Read-only bearer token: Events, Calls.List and read-only commands (needs token)"),
             p("tls_cert", Ty::Str, "", "Server certificate (PEM): serve over TLS"),
             p("tls_key", Ty::Str, "", "Server private key (PEM)"),
             p("tls_client_ca", Ty::Str, "", "CA (PEM) client certificates must chain to: mutual TLS"),
@@ -241,6 +243,7 @@ impl Module for Grpc {
         match name {
             "listen" => p.listen = v.str()?.to_string(),
             "token" => p.token = v.str()?.to_string(),
+            "read_token" => p.read_token = v.str()?.to_string(),
             "tls_cert" => p.tls_cert = v.str()?.to_string(),
             "tls_key" => p.tls_key = v.str()?.to_string(),
             "tls_client_ca" => p.tls_client_ca = v.str()?.to_string(),
@@ -346,25 +349,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn bearer_tokens_are_checked() {
-        use tonic::service::Interceptor;
-        let req = |auth: Option<&str>| {
-            let mut r = Request::new(());
-            if let Some(a) = auth {
-                r.metadata_mut().insert("authorization", a.parse().unwrap());
-            }
-            r
-        };
-        let mut open = Auth("".into());
-        assert!(open.call(req(None)).is_ok(), "no token configured");
-        let mut a = Auth("s3cret".into());
-        assert!(a.call(req(Some("Bearer s3cret"))).is_ok());
-        for bad in [None, Some("Bearer s3cre"), Some("Bearer s3cret!"), Some("s3cret"), Some("Basic s3cret")] {
-            assert_eq!(a.call(req(bad)).unwrap_err().code(), tonic::Code::Unauthenticated, "{bad:?}");
-        }
-    }
-
-    #[test]
     fn params_are_checked_at_startup() {
         let g = Arc::new(Grpc::default());
         assert!(g.set_param("nope", &Arg::Int(1)).is_err());
@@ -374,5 +358,9 @@ mod tests {
         let p = Params { listen: "127.0.0.1:0".into(), tls_client_ca: "/x.pem".into(), ..Params::default() };
         let _ = g.rpc.set(Arc::default());
         assert!(g.start_server(&p).unwrap_err().contains("needs tls_cert"));
+        let p = Params { listen: "127.0.0.1:0".into(), read_token: "r".into(), ..Params::default() };
+        assert!(g.start_server(&p).unwrap_err().contains("read_token needs token"));
+        let p = Params { listen: "127.0.0.1:0".into(), read_token: "t".into(), token: "t".into(), ..Params::default() };
+        assert!(g.start_server(&p).unwrap_err().contains("must differ"));
     }
 }

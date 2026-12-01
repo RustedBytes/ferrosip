@@ -24,6 +24,7 @@ The API is [`proto/ferrosip/v1/ferrosip.proto`](proto/ferrosip/v1/ferrosip.proto
 [modules.grpc]
 listen = "127.0.0.1:50051"
 token = "${GRPC_TOKEN}"                 # clients send `authorization: Bearer <token>`
+read_token = "${GRPC_READ_TOKEN}"       # optional: may only watch and read
 # tls_cert = "/etc/ferrosip/grpc.pem"   # serve over TLS
 # tls_key = "/etc/ferrosip/grpc.key.pem"
 # tls_client_ca = "/etc/ferrosip/ca.pem"  # mutual TLS: clients need a certificate from this CA
@@ -34,7 +35,8 @@ router_timeout = "500ms"
 | Parameter | Default | Meaning |
 |---|---|---|
 | `listen` | empty | `ip:port` of the gRPC server. Empty: no server (only the `router` client) |
-| `token` | empty | Bearer token every `Control` and `Events` call must send. Empty: none |
+| `token` | empty | Admin bearer token: every `Control`, `Calls` and `Events` call must send it (or `read_token`). Empty: no check |
+| `read_token` | empty | Read-only bearer token (needs `token`, and must differ from it): see [Security](#security) |
 | `tls_cert`, `tls_key` | empty | Server certificate and key (PEM): serve over TLS |
 | `tls_client_ca` | empty | Client certificates must chain to this CA (mutual TLS) |
 | `stream_buffer` | 1024 | Events queued per subscriber before new ones are dropped |
@@ -169,10 +171,41 @@ server.wait_for_termination()
 ## Security
 
 `Control` and `Calls` can end and place calls, change routing tables and
-reload the configuration. Listen on 127.0.0.1, or set a `token` and use TLS. `Calls` needs the token too. With
-`tls_client_ca`, only clients holding a certificate from your CA can
-connect. Health and reflection don't need the token, because they reveal
-only the schema and whether the server is up.
+reload the configuration. Listen on 127.0.0.1, or set a `token` and use
+TLS. With `tls_client_ca`, only clients holding a certificate from your CA
+can connect.
+
+Two tokens give two roles:
+
+| Role | Token | May call |
+|---|---|---|
+| admin | `token` | everything |
+| read-only | `read_token` | `Events.Subscribe`, `Calls.List`, `Control.ListMethods`, and `Control.Call` of read-only commands |
+
+Anything else with the read-only token gets `PERMISSION_DENIED`. A command
+counts as read-only when every word of its name after the module is a
+reading word: `ul.dump`, `dlg.list_ctx`, `dlg.profile_get_size`,
+`stats.get_statistics`, `core.info`. One other word (`reload`, `set`,
+`end`, `reset`, `enable`, or a word of a command added later) makes it
+admin-only. Give dashboards and event consumers the read-only token.
+
+Health and reflection don't need a token, because they reveal only the
+schema and whether the server is up.
+
+## Health and shutdown
+
+`grpc.health.v1` reports `SERVING` for the server (`""`) and for each
+service. On SIGTERM ferrosip drains: calls in progress finish, and new
+ones get 503. Health turns `NOT_SERVING` as soon as draining starts, so
+load balancers and Kubernetes readiness probes move traffic away before
+the process exits. The server keeps answering until then: streams go on
+and commands still work, but `Calls.Originate` returns `UNAVAILABLE`.
+
+```yaml
+readinessProbe:
+  grpc:
+    port: 50051
+```
 
 ## Compatibility
 

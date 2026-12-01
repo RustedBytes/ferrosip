@@ -44,9 +44,13 @@ pub fn params(s: &str) -> Result<Value, Status> {
 #[tonic::async_trait]
 impl pb::control_server::Control for ControlSvc {
     async fn call(&self, req: Request<pb::CallRequest>) -> Result<Response<pb::CallResponse>, Status> {
+        let role = crate::auth::role(&req);
         let r = req.into_inner();
         if r.method.is_empty() {
             return Err(Status::invalid_argument("method is empty"));
+        }
+        if role == crate::auth::Role::Read && !crate::auth::read_only(&r.method) {
+            return Err(Status::permission_denied(format!("{} changes state: it needs the admin token", r.method)));
         }
         let resp = run(&self.rpc, &r.method, params(&r.params_json)?).await?;
         Ok(Response::new(pb::CallResponse { result_json: outcome(&resp)? }))

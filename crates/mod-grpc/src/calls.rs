@@ -78,6 +78,7 @@ impl pb::calls_server::Calls for CallsSvc {
     }
 
     async fn hangup(&self, req: Request<pb::HangupRequest>) -> Result<Response<pb::HangupResponse>, Status> {
+        crate::auth::need_admin(&req)?;
         let cid = req.into_inner().call_id;
         if cid.is_empty() {
             return Err(Status::invalid_argument("call_id is empty"));
@@ -87,6 +88,7 @@ impl pb::calls_server::Calls for CallsSvc {
     }
 
     async fn transfer(&self, req: Request<pb::TransferRequest>) -> Result<Response<pb::TransferResponse>, Status> {
+        crate::auth::need_admin(&req)?;
         let r = req.into_inner();
         if r.call_id.is_empty() {
             return Err(Status::invalid_argument("call_id is empty"));
@@ -102,6 +104,10 @@ impl pb::calls_server::Calls for CallsSvc {
     }
 
     async fn originate(&self, req: Request<pb::OriginateRequest>) -> Result<Response<pb::OriginateResponse>, Status> {
+        crate::auth::need_admin(&req)?;
+        if sip_core::shutdown::draining() {
+            return Err(Status::unavailable("shutting down: no new calls"));
+        }
         let r = req.into_inner();
         let (from, to) = (sip_uri("from", &r.from)?, sip_uri("to", &r.to)?);
         let proxy = if r.outbound_proxy.trim().is_empty() { String::new() } else { sip_uri("outbound_proxy", &r.outbound_proxy)? };
