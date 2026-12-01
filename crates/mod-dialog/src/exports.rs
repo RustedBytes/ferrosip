@@ -627,6 +627,29 @@ impl Module for Dialog {
             Ok(json!(0))
         });
         let me = self.clone();
+        reg.rpc.add("dlg.end_callid", "dlg.end_callid <callid>: BYE both sides of the confirmed call with this Call-ID", move |p| {
+            let cid = sip_core::rpc::str_param(p, 0)?;
+            if me.end_by_callid(&cid) { Ok(json!(0)) } else { Err("no confirmed dialog with this Call-ID".into()) }
+        });
+        let me = self.clone();
+        reg.rpc.add("dlg.refer", "dlg.refer <callid> <caller|callee> <target>: REFER that party of the confirmed call to target (blind transfer)", move |p| {
+            let (cid, side, target) = (sip_core::rpc::str_param(p, 0)?, sip_core::rpc::str_param(p, 1)?, sip_core::rpc::str_param(p, 2)?);
+            let to_callee = match side.as_str() {
+                "caller" => false,
+                "callee" => true,
+                s => return Err(format!("{s:?} is not caller|callee")),
+            };
+            if target.trim().is_empty() {
+                return Err("an empty transfer target".into());
+            }
+            let d = me
+                .by_callid(&cid, None)
+                .into_iter()
+                .find(|d| matches!(lock(d).state, State::Confirmed | State::ConfirmedAck))
+                .ok_or("no confirmed dialog with this Call-ID")?;
+            if me.refer(&d, to_callee, target.trim()) { Ok(json!(0)) } else { Err("the REFER could not be sent".into()) }
+        });
+        let me = self.clone();
         reg.rpc.add("dlg.is_alive", "dlg.is_alive <h_entry> <h_id>: ok if the dialog is confirmed", move |p| {
             let id = u32::try_from(sip_core::rpc::int_param(p, 1)?).map_err(|_| "dialog not found")?;
             let d = me.by_id(id).ok_or("dialog not found")?;

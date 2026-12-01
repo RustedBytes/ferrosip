@@ -48,9 +48,9 @@ impl Drop for Proxy {
     }
 }
 
-/// ferrosip with a UDP listener, the gRPC server and `router`; returns once
-/// the gRPC server listens.
-fn start(name: &str, sip: u16, grpc: u16, router: u16) -> Proxy {
+/// ferrosip with a UDP listener, the gRPC server, `router` and this
+/// routing; returns once the gRPC server listens.
+fn start(name: &str, sip: u16, grpc: u16, router: u16, routing: &str) -> Proxy {
     let d = std::env::temp_dir().join(format!("ferrosip-grpc-{}-{name}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).unwrap();
@@ -60,7 +60,7 @@ fn start(name: &str, sip: u16, grpc: u16, router: u16) -> Proxy {
 [routing]\nentry = \"main.fsr\"\n"
     );
     std::fs::write(d.join("ferrosip.toml"), toml).unwrap();
-    std::fs::write(d.join("main.fsr"), ROUTING).unwrap();
+    std::fs::write(d.join("main.fsr"), routing).unwrap();
     let mut child = Command::new(env!("CARGO_BIN_EXE_ferrosip"))
         .current_dir(&d)
         .args(["--config", "ferrosip.toml"])
@@ -176,7 +176,7 @@ async fn grpc_control_events_health_and_decide() {
     let router_task = tokio::spawn(
         tonic::transport::Server::builder().add_service(router).serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(router_listener)),
     );
-    let _proxy = tokio::task::spawn_blocking(move || start("main", sip, grpc, router_port)).await.unwrap();
+    let _proxy = tokio::task::spawn_blocking(move || start("main", sip, grpc, router_port, ROUTING)).await.unwrap();
     let ch = channel(grpc).await;
 
     // Control: the token is required; commands run; errors map to codes.
@@ -278,4 +278,136 @@ async fn grpc_control_events_health_and_decide() {
     .unwrap();
     assert!(reply.starts_with("SIP/2.0 503 router: timeout\r\n"), "{reply}");
     router_task.abort();
+}
+
+/// The reply to `req` (copies Via, Record-Route, From, To with a tag,
+/// `Call-ID` and `CSeq`) with our Contact.
+fn answer(req: &str, status: &str, contact: SocketAddr) -> Vec<u8> {
+    let mut lines = vec![format!("SIP/2.0 {status}")];
+    for l in req.split("\r\n").skip(1).take_while(|l| !l.is_empty()) {
+        let name = l.split(':').next().unwrap_or_default().trim().to_ascii_lowercase();
+        match name.as_str() {
+            "via" | "record-route" | "from" | "call-id" | "cseq" => lines.push(l.to_string()),
+            "to" if l.contains(";tag=") => lines.push(l.to_string()),
+            "to" => lines.push(format!("{l};tag=ua{}", contact.port())),
+            _ => {}
+        }
+    }
+    lines.push(format!("Contact: <sip:ua@{contact}>\r\nContent-Length: 0\r\n"));
+    lines.join("\r\n").into_bytes()
+}
+
+/// The next request on `s` with this method (anything else is skipped).
+fn expect_request(s: &UdpSocket, method: &str) -> (String, SocketAddr) {
+    let mut buf = vec![0u8; 65535];
+    let end = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < end {
+        let Ok((n, from)) = s.recv_from(&mut buf) else { continue };
+        let m = String::from_utf8_lossy(&buf[..n]).into_owned();
+        if m.starts_with(&format!("{method} ")) {
+            return (m, from);
+        }
+    }
+    panic!("no {method} on {:?}", s.local_addr());
+}
+
+const CALLS_ROUTING: &str = r#"import dialog, route_set
+
+route main(msg: Request) {
+    if msg.has_to_tag {
+        guard route_set.follow() else reply(NotFound, "Not here")
+        relay(msg)
+    }
+    guard msg.method == INVITE else reply(MethodNotAllowed)
+    dialog.manage()
+    route_set.record()
+    msg.dst_uri = "sip:{msg.ruri.host}:{msg.ruri.port}"
+    relay(msg)
+}
+"#;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn grpc_calls_list_transfer_hangup_and_originate() {
+    let (sip, grpc) = (free_port(), free_port());
+    let _proxy = tokio::task::spawn_blocking(move || start("calls", sip, grpc, free_port(), CALLS_ROUTING)).await.unwrap();
+    let mut calls = pb::calls_client::CallsClient::new(channel(grpc).await);
+    let proxy: SocketAddr = format!("127.0.0.1:{sip}").parse().unwrap();
+    let (caller, callee) = (std::sync::Arc::new(udp()), std::sync::Arc::new(udp()));
+    let (ca, ce) = (caller.local_addr().unwrap(), callee.local_addr().unwrap());
+
+    // A call through the proxy: INVITE, answered by the callee.
+    let (k, c) = (caller.clone(), callee.clone());
+    tokio::task::spawn_blocking(move || {
+        let inv = sip_msg(&format!(
+            "INVITE sip:bob@{ce} SIP/2.0\nVia: SIP/2.0/UDP {ca};branch=z9hG4bK-call1\nMax-Forwards: 70\n\
+From: <sip:alice@example.com>;tag=a1\nTo: <sip:bob@example.com>\nCall-ID: grpc-call-1\nCSeq: 1 INVITE\nContact: <sip:alice@{ca}>"
+        ));
+        k.send_to(&inv, proxy).unwrap();
+        let (req, from) = expect_request(&c, "INVITE");
+        c.send_to(&answer(&req, "200 OK", ce), from).unwrap();
+        assert!(recv(&k).starts_with("SIP/2.0 200 OK\r\n"));
+    })
+    .await
+    .unwrap();
+
+    let list = calls.list(with_token(pb::ListCallsRequest::default())).await.unwrap().into_inner().calls;
+    assert_eq!(list.len(), 1, "{list:?}");
+    let call = &list[0];
+    assert_eq!((call.call_id.as_str(), call.state.as_str(), call.from_tag.as_str()), ("grpc-call-1", "confirmed", "a1"));
+    assert_eq!((call.from_uri.as_str(), call.to_uri.as_str()), ("sip:alice@example.com", "sip:bob@example.com"));
+    assert!(call.start_unix > 0 && !call.to_tag.is_empty());
+    let other = calls.list(with_token(pb::ListCallsRequest { call_id: "nope".into() })).await.unwrap().into_inner().calls;
+    assert!(other.is_empty());
+
+    // Blind transfer of the callee.
+    let t = pb::TransferRequest { call_id: "grpc-call-1".into(), party: pb::Party::Callee.into(), target: "sip:carol@example.com".into() };
+    calls.transfer(with_token(t)).await.unwrap();
+    let c = callee.clone();
+    let refer = tokio::task::spawn_blocking(move || {
+        let (req, from) = expect_request(&c, "REFER");
+        c.send_to(&answer(&req, "202 Accepted", ce), from).unwrap();
+        req
+    })
+    .await
+    .unwrap();
+    assert!(refer.starts_with(&format!("REFER sip:ua@{ce} SIP/2.0\r\n")), "{refer}");
+    assert!(refer.contains("\r\nRefer-To: <sip:carol@example.com>\r\n"), "{refer}");
+
+    // Hang up: a BYE to each side; then the call is gone.
+    calls.hangup(with_token(pb::HangupRequest { call_id: "grpc-call-1".into() })).await.unwrap();
+    let (k, c) = (caller.clone(), callee.clone());
+    tokio::task::spawn_blocking(move || {
+        for s in [&k, &c] {
+            let (req, from) = expect_request(s, "BYE");
+            assert!(req.contains("Call-ID: grpc-call-1\r\n"), "{req}");
+            s.send_to(&answer(&req, "200 OK", s.local_addr().unwrap()), from).unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    let e = calls.hangup(with_token(pb::HangupRequest { call_id: "grpc-call-1".into() })).await.unwrap_err();
+    assert_eq!(e.code(), tonic::Code::NotFound);
+    assert!(calls.list(with_token(pb::ListCallsRequest::default())).await.unwrap().into_inner().calls.is_empty());
+
+    // Click-to-dial: the agent is called, then REFERred to bob, then left.
+    let agent = std::sync::Arc::new(udp());
+    let ag = agent.local_addr().unwrap();
+    let o = pb::OriginateRequest { from: format!("sip:agent@{ag}"), to: "sip:bob@example.com".into(), outbound_proxy: String::new() };
+    calls.originate(with_token(o)).await.unwrap();
+    let a = agent.clone();
+    let refer = tokio::task::spawn_blocking(move || {
+        let (inv, from) = expect_request(&a, "INVITE");
+        assert!(inv.starts_with(&format!("INVITE sip:agent@{ag} SIP/2.0\r\n")), "{inv}");
+        a.send_to(&answer(&inv, "200 OK", ag), from).unwrap();
+        expect_request(&a, "ACK");
+        let (refer, from) = expect_request(&a, "REFER");
+        a.send_to(&answer(&refer, "202 Accepted", ag), from).unwrap();
+        expect_request(&a, "BYE");
+        refer
+    })
+    .await
+    .unwrap();
+    assert!(refer.contains("\r\nRefer-To: <sip:bob@example.com>\r\n"), "{refer}");
+    let bad = pb::OriginateRequest { from: "agent".into(), to: "sip:bob@example.com".into(), outbound_proxy: String::new() };
+    assert_eq!(calls.originate(with_token(bad)).await.unwrap_err().code(), tonic::Code::InvalidArgument);
 }

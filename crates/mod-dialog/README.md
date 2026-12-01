@@ -165,6 +165,8 @@ fields and the declared `dialog var`s.
 | `dlg.terminate_dlg <callid> <from_tag> <to_tag>` | The same, for the dialog with these ids. |
 | `dlg.is_alive <h_entry> <h_id>` | 0 if the dialog is confirmed, else an error. |
 | `dlg.bridge_dlg <from> <to> [op]` | `dlg_bridge(from, to, op)`. |
+| `dlg.end_callid <callid>` | Sends BYE both ways and ends the confirmed call with this Call-ID (ferrosip's own; gRPC `Calls.Hangup`). |
+| `dlg.refer <callid> <caller\|callee> <target>` | `dlg_refer` from outside the script: REFER that party of the confirmed call to `target`, a blind transfer (ferrosip's own; gRPC `Calls.Transfer`). |
 | `dlg.profile_get_size <profile> [value]` | Number of dialogs in a profile. |
 | `dlg.profile_list <profile> [value]` | The dialogs in a profile, in the `dlg.list` format. |
 | `dlg.stats_active` | Counts by state: `starting` (1), `connecting` (2), `answering` (3), `ongoing` (4), `all`. |

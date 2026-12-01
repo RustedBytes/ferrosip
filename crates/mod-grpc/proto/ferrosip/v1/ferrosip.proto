@@ -49,6 +49,85 @@ message ListMethodsResponse {
 }
 
 // ---------------------------------------------------------------------------
+// Calls: the calls going through ferrosip (needs the dialog module).
+// ---------------------------------------------------------------------------
+
+service Calls {
+  // Calls in progress (all, or those with one Call-ID).
+  rpc List(ListCallsRequest) returns (ListCallsResponse);
+  // BYE both parties of an answered call. NOT_FOUND: no answered call
+  // with this Call-ID.
+  rpc Hangup(HangupRequest) returns (HangupResponse);
+  // Blind transfer: REFER one party of an answered call to target.
+  rpc Transfer(TransferRequest) returns (TransferResponse);
+  // Click-to-dial: call `from`; once it answers, REFER it to `to` and leave
+  // the call. Returns once the first INVITE is sent: follow the outcome on
+  // the Events stream (TOPIC_SIP) or with List.
+  rpc Originate(OriginateRequest) returns (OriginateResponse);
+}
+
+message ListCallsRequest {
+  // Only calls with this Call-ID; empty: every call.
+  string call_id = 1;
+}
+
+message Call {
+  string call_id = 1;
+  string from_uri = 2;
+  string to_uri = 3;
+  string from_tag = 4;
+  string to_tag = 5;
+  // "trying", "early", "confirmed".
+  string state = 6;
+  // Unix seconds it was answered (0: not yet).
+  uint64 start_unix = 7;
+  // Seconds since it was answered.
+  uint64 duration_secs = 8;
+  string caller_contact = 9;
+  string callee_contact = 10;
+  // The dialog's id for dlg.end_dlg and other dlg.* commands.
+  uint64 h_entry = 11;
+  uint64 h_id = 12;
+}
+
+message ListCallsResponse {
+  repeated Call calls = 1;
+}
+
+message HangupRequest {
+  string call_id = 1;
+}
+
+message HangupResponse {}
+
+enum Party {
+  PARTY_UNSPECIFIED = 0;
+  PARTY_CALLER = 1;
+  PARTY_CALLEE = 2;
+}
+
+message TransferRequest {
+  string call_id = 1;
+  // The party that is sent the REFER (and moves to target).
+  Party party = 2;
+  // SIP URI to transfer to.
+  string target = 3;
+}
+
+message TransferResponse {}
+
+message OriginateRequest {
+  // Called first, e.g. the agent's phone (SIP URI).
+  string from = 1;
+  // Where `from` is then sent (SIP URI).
+  string to = 2;
+  // Send the INVITE through this proxy (SIP URI); empty: to `from` directly.
+  string outbound_proxy = 3;
+}
+
+message OriginateResponse {}
+
+// ---------------------------------------------------------------------------
 // Events: what happens, as it happens.
 // ---------------------------------------------------------------------------
 

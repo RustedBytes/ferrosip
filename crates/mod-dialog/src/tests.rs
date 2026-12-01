@@ -1603,3 +1603,28 @@ fn dialog_changes_are_published_as_events() {
     assert_eq!((end.from_tag.as_str(), end.to_tag.as_str(), end.from_uri.as_str()), ("ft", "tt", "sip:alice@a.example"));
     assert!(end.start_unix > 0 && end.duration_secs < 5, "{end:?}");
 }
+
+#[test]
+fn rpc_end_callid_and_refer_act_on_the_confirmed_call() {
+    let dlg = Arc::new(Dialog::default());
+    let reg = registry(&dlg);
+    let wire = start(&reg, &dlg);
+    let rpc = |m: &str, p: Value| reg.rpc.call(&json!({"jsonrpc": "2.0", "id": 1, "method": m, "params": p}));
+    let err = |r: &Value| r["error"]["message"].as_str().unwrap_or_default().to_string();
+    // Nothing yet, or only an early dialog.
+    let early = manage(&dlg, &invite("").replace("c1", "c2")).1.unwrap();
+    assert_eq!(err(&rpc("dlg.end_callid", json!(["c2"]))), "no confirmed dialog with this Call-ID");
+    assert_eq!(err(&rpc("dlg.refer", json!(["c2", "caller", "sip:x@y"]))), "no confirmed dialog with this Call-ID");
+    assert_eq!(state(&early), State::Unconfirmed, "untouched");
+    let d = confirmed(&dlg, "", "");
+    assert_eq!(err(&rpc("dlg.refer", json!(["c1", "both", "sip:x@y"]))), "\"both\" is not caller|callee");
+    assert_eq!(err(&rpc("dlg.refer", json!(["c1", "callee", " "]))), "an empty transfer target");
+    assert_eq!(rpc("dlg.refer", json!(["c1", "callee", "sip:carol@c.example"]))["result"], json!(0));
+    let r = &wire.requests("REFER")[0].1;
+    assert!(r.starts_with("REFER sip:bob@203.0.113.2 SIP/2.0\r\n"), "{r}");
+    assert_eq!(hdr(r, "Refer-To").as_deref(), Some("<sip:carol@c.example>"));
+    assert_eq!(rpc("dlg.end_callid", json!(["c1"]))["result"], json!(0));
+    assert_eq!(wire.requests("BYE").len(), 2, "both sides");
+    assert_eq!((state(&d), lock(&d).end_reason), (State::Deleted, "admin"));
+    assert_eq!(err(&rpc("dlg.end_callid", json!(["c1"]))), "no confirmed dialog with this Call-ID", "already ended");
+}

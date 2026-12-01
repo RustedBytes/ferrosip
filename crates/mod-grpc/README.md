@@ -3,6 +3,7 @@
 The `grpc` [module](../../docs/glossary.md#module) is ferrosip's
 [gRPC](../../docs/glossary.md#grpc) API. Use it to:
 - run management commands from code in any language, with generated clients;
+- list, hang up, transfer and originate calls;
 - follow registrations, calls and destination health as a live stream,
   instead of polling;
 - let a service of your own decide where calls go.
@@ -12,6 +13,7 @@ The API is [`proto/ferrosip/v1/ferrosip.proto`](proto/ferrosip/v1/ferrosip.proto
 | Service | Who serves it | What it does |
 |---|---|---|
 | `ferrosip.v1.Control` | ferrosip | `Call(method, params_json)`: every [RPC](../../docs/glossary.md#rpc) command `ferroctl` can send; `ListMethods` |
+| `ferrosip.v1.Calls` | ferrosip | `List`, `Hangup`, `Transfer`, `Originate`: call control (needs the dialog module) |
 | `ferrosip.v1.Events` | ferrosip | `Subscribe(topics)`: a stream of events |
 | `grpc.health.v1.Health` | ferrosip | Health checks, for load balancers and Kubernetes probes |
 | `grpc.reflection.v1` | ferrosip | Server reflection: `grpcurl` works without the `.proto` |
@@ -57,6 +59,33 @@ grpcurl -plaintext -H "$H" 127.0.0.1:50051 ferrosip.v1.Control/ListMethods
 grpcurl -plaintext -H "$H" -d '{"method": "ul.dump"}' 127.0.0.1:50051 ferrosip.v1.Control/Call
 grpcurl -plaintext -H "$H" -d '{"method": "dlg.end_dlg", "params_json": "[1234, 5678]"}' \
   127.0.0.1:50051 ferrosip.v1.Control/Call
+```
+
+## Calls
+
+Call control works on the calls the dialog module tracks, so the routing
+script must call `dialog.manage()` (or set `dlg_flag`). Each method has a
+dialog RPC command behind it, so `ferroctl` can do the same.
+
+| Method | What it does | RPC command |
+|---|---|---|
+| `List(call_id)` | Calls in progress: Call-ID, URIs, tags, `state` (`trying`, `early`, `confirmed`), `start_unix`, `duration_secs`, contacts, `h_entry`/`h_id` | `dlg.list`, `dlg.dlg_list` |
+| `Hangup(call_id)` | BYE to both parties of an answered call | `dlg.end_callid` |
+| `Transfer(call_id, party, target)` | Blind transfer: REFER `party` (`PARTY_CALLER` or `PARTY_CALLEE`) to `target` | `dlg.refer` |
+| `Originate(from, to, outbound_proxy)` | Click-to-dial: call `from`. Once it answers, REFER it to `to` and leave the call | `dlg.bridge_dlg` |
+
+`Hangup` and `Transfer` return `NOT_FOUND` when no answered call has that
+Call-ID. URIs that aren't `sip:` or `sips:` get `INVALID_ARGUMENT`.
+Without the dialog module, every method returns `FAILED_PRECONDITION`.
+`Originate` returns once the first INVITE is sent. Follow what happens
+next with `TOPIC_SIP` events or `List`.
+
+```bash
+grpcurl -plaintext -H "$H" 127.0.0.1:50051 ferrosip.v1.Calls/List
+grpcurl -plaintext -H "$H" -d '{"call_id": "a84b4c76e66710", "party": "PARTY_CALLEE", "target": "sip:carol@example.com"}' \
+  127.0.0.1:50051 ferrosip.v1.Calls/Transfer
+grpcurl -plaintext -H "$H" -d '{"from": "sip:agent7@pbx.example.com", "to": "sip:+15551234567@pbx.example.com"}' \
+  127.0.0.1:50051 ferrosip.v1.Calls/Originate
 ```
 
 ## Events
@@ -139,8 +168,8 @@ server.wait_for_termination()
 
 ## Security
 
-`Control` can end calls, change routing tables and reload the
-configuration. Listen on 127.0.0.1, or set a `token` and use TLS. With
+`Control` and `Calls` can end and place calls, change routing tables and
+reload the configuration. Listen on 127.0.0.1, or set a `token` and use TLS. `Calls` needs the token too. With
 `tls_client_ca`, only clients holding a certificate from your CA can
 connect. Health and reflection don't need the token, because they reveal
 only the schema and whether the server is up.

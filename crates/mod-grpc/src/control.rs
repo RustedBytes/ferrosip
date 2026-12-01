@@ -25,6 +25,14 @@ pub fn outcome(resp: &Value) -> Result<String, Status> {
     })
 }
 
+/// Run one command and return its JSON-RPC envelope. Commands are
+/// synchronous and some take a while (`cfg.reload`): off the async threads.
+pub async fn run(rpc: &Arc<RpcTable>, method: &str, params: Value) -> Result<Value, Status> {
+    let call = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params});
+    let rpc = rpc.clone();
+    tokio::task::spawn_blocking(move || rpc.call(&call)).await.map_err(|e| Status::internal(e.to_string()))
+}
+
 /// `params_json` as JSON-RPC params: empty is none.
 pub fn params(s: &str) -> Result<Value, Status> {
     if s.trim().is_empty() {
@@ -40,10 +48,7 @@ impl pb::control_server::Control for ControlSvc {
         if r.method.is_empty() {
             return Err(Status::invalid_argument("method is empty"));
         }
-        let call = json!({"jsonrpc": "2.0", "id": 1, "method": r.method, "params": params(&r.params_json)?});
-        let rpc = self.rpc.clone();
-        // Commands are synchronous and some take a while (cfg.reload).
-        let resp = tokio::task::spawn_blocking(move || rpc.call(&call)).await.map_err(|e| Status::internal(e.to_string()))?;
+        let resp = run(&self.rpc, &r.method, params(&r.params_json)?).await?;
         Ok(Response::new(pb::CallResponse { result_json: outcome(&resp)? }))
     }
 

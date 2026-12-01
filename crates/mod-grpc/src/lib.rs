@@ -3,6 +3,8 @@
 //! * `ferrosip.v1.Control`: every management command (what `ferroctl`
 //!   sends to the JSON-RPC socket) as `Call(method, params_json)`, and
 //!   `ListMethods`.
+//! * `ferrosip.v1.Calls`: list, hang up, transfer (REFER) and originate
+//!   (click-to-dial) calls, through the dialog module.
 //! * `ferrosip.v1.Events`: a stream of registration, dialog, destination,
 //!   security and (filtered) SIP message events per subscriber.
 //! * `grpc.health.v1` and server reflection (`grpcurl` works without the
@@ -25,6 +27,7 @@
 //! away from the SIP workers. A slow event subscriber loses events (and is
 //! told how many) rather than slowing SIP down.
 
+mod calls;
 mod control;
 mod events;
 mod router;
@@ -177,15 +180,17 @@ impl Grpc {
             tokio::net::TcpListener::from_std(std_listener).map_err(|e| format!("grpc: {e}"))?
         };
         let (health, health_svc) = tonic_health::server::health_reporter();
+        let calls = pb::calls_server::CallsServer::with_interceptor(calls::CallsSvc { rpc: rpc.clone() }, auth.clone());
         let control = pb::control_server::ControlServer::with_interceptor(control::ControlSvc { rpc }, auth.clone());
         let events = pb::events_server::EventsServer::with_interceptor(events::EventsSvc { buffer: self.stream_buffer.load(Ordering::Relaxed) }, auth);
-        let router = builder.add_service(health_svc).add_service(reflection).add_service(control).add_service(events);
+        let router = builder.add_service(health_svc).add_service(reflection).add_service(control).add_service(calls).add_service(events);
         let stop = self.stop.clone();
         let tls = if p.tls_cert.is_empty() { "" } else { " (TLS)" };
         sip_core::elog!("grpc: listening on {}{tls}", p.listen);
         rt.spawn(async move {
             health.set_serving::<pb::control_server::ControlServer<control::ControlSvc>>().await;
             health.set_serving::<pb::events_server::EventsServer<events::EventsSvc>>().await;
+            health.set_serving::<pb::calls_server::CallsServer<calls::CallsSvc>>().await;
             let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
             if let Err(e) = router.serve_with_incoming_shutdown(incoming, stop.notified()).await {
                 sip_core::log::log(sip_core::log::L_ERR, &format!("grpc: server stopped: {e}"));
