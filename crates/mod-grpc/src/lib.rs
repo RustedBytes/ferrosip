@@ -5,8 +5,10 @@
 //!   `ListMethods`.
 //! * `ferrosip.v1.Calls`: list, hang up, transfer (REFER) and originate
 //!   (click-to-dial) calls, through the dialog module.
+//! * `ferrosip.v1.Bridges`: third-party call control through the `b2bua`
+//!   module: connect two parties, move either one, end the call.
 //! * `ferrosip.v1.Events`: a stream of registration, dialog, destination,
-//!   security and (filtered) SIP message events per subscriber.
+//!   security, bridge and (filtered) SIP message events per subscriber.
 //! * `grpc.health.v1` and server reflection (`grpcurl` works without the
 //!   `.proto`).
 //! * `await grpc.decide(context)` in the routing script: ask your
@@ -29,6 +31,7 @@
 //! told how many) rather than slowing SIP down.
 
 mod auth;
+mod bridges;
 mod calls;
 mod control;
 mod events;
@@ -169,9 +172,10 @@ impl Grpc {
         };
         let (health, health_svc) = tonic_health::server::health_reporter();
         let calls = pb::calls_server::CallsServer::with_interceptor(calls::CallsSvc { rpc: rpc.clone() }, auth.clone());
+        let bridges = pb::bridges_server::BridgesServer::with_interceptor(bridges::BridgesSvc { rpc: rpc.clone() }, auth.clone());
         let control = pb::control_server::ControlServer::with_interceptor(control::ControlSvc { rpc }, auth.clone());
         let events = pb::events_server::EventsServer::with_interceptor(events::EventsSvc { buffer: self.stream_buffer.load(Ordering::Relaxed) }, auth);
-        let router = builder.add_service(health_svc).add_service(reflection).add_service(control).add_service(calls).add_service(events);
+        let router = builder.add_service(health_svc).add_service(reflection).add_service(control).add_service(calls).add_service(bridges).add_service(events);
         let stop = self.stop.clone();
         let tls = if p.tls_cert.is_empty() { "" } else { " (TLS)" };
         sip_core::elog!("grpc: listening on {}{tls}", p.listen);
@@ -179,6 +183,7 @@ impl Grpc {
             health.set_serving::<pb::control_server::ControlServer<control::ControlSvc>>().await;
             health.set_serving::<pb::events_server::EventsServer<events::EventsSvc>>().await;
             health.set_serving::<pb::calls_server::CallsServer<calls::CallsSvc>>().await;
+            health.set_serving::<pb::bridges_server::BridgesServer<bridges::BridgesSvc>>().await;
             // Draining (SIGTERM): NOT_SERVING at once, so load balancers and
             // probes move away while calls in progress finish; the server
             // itself keeps answering until ferrosip exits.
@@ -191,6 +196,7 @@ impl Grpc {
                 h.set_not_serving::<pb::control_server::ControlServer<control::ControlSvc>>().await;
                 h.set_not_serving::<pb::events_server::EventsServer<events::EventsSvc>>().await;
                 h.set_not_serving::<pb::calls_server::CallsServer<calls::CallsSvc>>().await;
+                h.set_not_serving::<pb::bridges_server::BridgesServer<bridges::BridgesSvc>>().await;
             });
             let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
             if let Err(e) = router.serve_with_incoming_shutdown(incoming, stop.notified()).await {
@@ -225,8 +231,8 @@ impl Module for Grpc {
     fn params(&self) -> Option<Vec<ParamSpec>> {
         Some(vec![
             p("listen", Ty::Str, "", "ip:port of the gRPC server (empty: no server, only the router client)"),
-            p("token", Ty::Str, "", "Admin bearer token: every Control, Calls and Events call must send it or read_token (empty: none)"),
-            p("read_token", Ty::Str, "", "Read-only bearer token: Events, Calls.List and read-only commands (needs token)"),
+            p("token", Ty::Str, "", "Admin bearer token: every Control, Calls, Bridges and Events call must send it or read_token (empty: none)"),
+            p("read_token", Ty::Str, "", "Read-only bearer token: Events, Calls.List, Bridges.List and read-only commands (needs token)"),
             p("tls_cert", Ty::Str, "", "Server certificate (PEM): serve over TLS"),
             p("tls_key", Ty::Str, "", "Server private key (PEM)"),
             p("tls_client_ca", Ty::Str, "", "CA (PEM) client certificates must chain to: mutual TLS"),

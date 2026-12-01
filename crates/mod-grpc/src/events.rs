@@ -32,6 +32,7 @@ pub fn mask(topics: &[i32]) -> Result<u32, Status> {
             Ok(pb::Topic::Destination) => topic::DESTINATION,
             Ok(pb::Topic::Security) => topic::SECURITY,
             Ok(pb::Topic::Sip) => topic::SIP,
+            Ok(pb::Topic::Bridge) => topic::BRIDGE,
             Ok(pb::Topic::Unspecified) | Err(_) => return Err(Status::invalid_argument(format!("unknown topic {t}"))),
         };
         Ok(m | bit)
@@ -114,6 +115,7 @@ pub fn to_pb(e: &Event, dropped: u64) -> pb::Event {
             dst: m.dst.to_string(),
             data: m.data.to_vec(),
         }),
+        Event::Bridge(b) => Kind::Bridge(pb::BridgeEvent { id: b.id, state: b.state.into(), a: b.a.clone(), b: b.b.clone(), cause: b.cause.clone() }),
     };
     pb::Event { time_unix_ms: sip_core::time::unix_ms(), dropped, kind: Some(kind) }
 }

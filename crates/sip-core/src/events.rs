@@ -24,7 +24,8 @@ pub mod topic {
     pub const DESTINATION: u32 = 1 << 2;
     pub const SECURITY: u32 = 1 << 3;
     pub const SIP: u32 = 1 << 4;
-    pub const ALL: u32 = REGISTRATION | DIALOG | DESTINATION | SECURITY | SIP;
+    pub const BRIDGE: u32 = 1 << 5;
+    pub const ALL: u32 = REGISTRATION | DIALOG | DESTINATION | SECURITY | SIP | BRIDGE;
 }
 
 /// What happened to a registered contact.
@@ -88,6 +89,19 @@ pub struct Security {
     pub reason: String,
 }
 
+/// A call ferrosip set up between two parties (the `b2bua` module).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Bridge {
+    pub id: u64,
+    /// `calling_a`, `calling_b`, `connected`, `ended`.
+    pub state: &'static str,
+    pub a: String,
+    pub b: String,
+    /// What just happened: `moved`, `move_failed: b_busy`, `a_hangup`…; empty
+    /// for a plain state change.
+    pub cause: String,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Direction {
     Received,
@@ -110,6 +124,7 @@ pub enum Event {
     Destination(Destination),
     Security(Security),
     Sip(SipMessage),
+    Bridge(Bridge),
 }
 
 impl Event {
@@ -120,6 +135,7 @@ impl Event {
             Event::Destination(_) => topic::DESTINATION,
             Event::Security(_) => topic::SECURITY,
             Event::Sip(_) => topic::SIP,
+            Event::Bridge(_) => topic::BRIDGE,
         }
     }
 }

@@ -1,8 +1,9 @@
 // ferrosip's gRPC API, version 1.
 //
-// ferrosip serves Control and Events (loadmodule "grpc", `listen`). Router
-// is the other way round: you implement it, and the routing script asks it
-// for a decision with `await grpc.decide(…)` (the module's `router` URL).
+// ferrosip serves Control, Calls, Bridges and Events (loadmodule "grpc",
+// `listen`). Router is the other way round: you implement it, and the
+// routing script asks it for a decision with `await grpc.decide(…)` (the
+// module's `router` URL).
 //
 // Compatibility: fields and RPCs are only ever added to ferrosip.v1;
 // anything that has to change incompatibly goes into ferrosip.v2.
@@ -128,6 +129,83 @@ message OriginateRequest {
 message OriginateResponse {}
 
 // ---------------------------------------------------------------------------
+// Bridges: calls ferrosip sets up between two parties and stays in (third-
+// party call control; needs the b2bua module). Unlike Calls.Originate, the
+// call stays under control: either party can be moved, the call ended.
+// ---------------------------------------------------------------------------
+
+service Bridges {
+  // Call a; once it answers (it waits on hold), call b and join them.
+  // Returns once a is being called: follow the bridge on the Events stream
+  // (TOPIC_BRIDGE) or with List.
+  rpc Create(CreateBridgeRequest) returns (CreateBridgeResponse);
+  // Bridges in progress.
+  rpc List(ListBridgesRequest) returns (ListBridgesResponse);
+  // Replace one party of a connected bridge: call target, join it with the
+  // other party, then hang up the one replaced. If target doesn't answer,
+  // the call goes on as it was (TOPIC_BRIDGE says "move_failed: …").
+  rpc Move(MoveRequest) returns (MoveResponse);
+  // End a bridge: BYE (or CANCEL) every party. NOT_FOUND: no such bridge.
+  rpc End(EndRequest) returns (EndResponse);
+}
+
+message CreateBridgeRequest {
+  // Called first, e.g. the agent's phone (SIP URI).
+  string a = 1;
+  // Called once a answers (SIP URI).
+  string b = 2;
+  // Send the INVITEs through this proxy (SIP URI); empty: straight to each party.
+  string outbound_proxy = 3;
+  // How long each party may ring; 0: the module's ring_timeout.
+  uint32 ring_timeout_secs = 4;
+}
+
+message CreateBridgeResponse {
+  // The bridge's id, for Move, End and the events.
+  uint64 id = 1;
+}
+
+message ListBridgesRequest {}
+
+message Bridge {
+  uint64 id = 1;
+  // "calling_a", "calling_b" (a waits on hold), "connected".
+  string state = 2;
+  string a = 3;
+  string b = 4;
+  string a_call_id = 5;
+  string b_call_id = 6;
+  // Unix seconds it was created, and connected (0: not yet).
+  uint64 created_unix = 7;
+  uint64 start_unix = 8;
+  // Seconds since it was connected.
+  uint64 duration_secs = 9;
+  // A Move in progress: the party being replaced, and who is being called.
+  Party moving_party = 10;
+  string moving_to = 11;
+}
+
+message ListBridgesResponse {
+  repeated Bridge bridges = 1;
+}
+
+message MoveRequest {
+  uint64 id = 1;
+  // PARTY_CALLER is a (called first), PARTY_CALLEE is b.
+  Party party = 2;
+  // SIP URI of the new party.
+  string target = 3;
+}
+
+message MoveResponse {}
+
+message EndRequest {
+  uint64 id = 1;
+}
+
+message EndResponse {}
+
+// ---------------------------------------------------------------------------
 // Events: what happens, as it happens.
 // ---------------------------------------------------------------------------
 
@@ -146,6 +224,8 @@ enum Topic {
   TOPIC_SECURITY = 4;
   // Every SIP message received and sent: busy; narrow it with trace.
   TOPIC_SIP = 5;
+  // Bridges (the b2bua module) changing state.
+  TOPIC_BRIDGE = 6;
 }
 
 message SubscribeRequest {
@@ -174,6 +254,7 @@ message Event {
     Destination destination = 12;
     Security security = 13;
     SipMessage sip = 14;
+    BridgeEvent bridge = 15;
   }
 }
 
@@ -233,6 +314,17 @@ message Security {
   string source = 1;
   string ip = 2;
   string reason = 3;
+}
+
+message BridgeEvent {
+  uint64 id = 1;
+  // "calling_a", "calling_b", "connected", "ended".
+  string state = 2;
+  string a = 3;
+  string b = 4;
+  // What happened: "moved", "move_failed: b_busy", "a_hangup", "b_no_answer",
+  // "hangup" (End), …; empty for a plain state change.
+  string cause = 5;
 }
 
 message SipMessage {

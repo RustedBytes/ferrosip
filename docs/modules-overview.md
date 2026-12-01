@@ -486,6 +486,29 @@ route main(msg: Request) {
 - **Security:** take the prompt only from trusted callers, since it
   steers the AI and spends your API credit.
 
+## Third-party call control (mod-b2bua)
+
+> Full reference: [`mod-b2bua`](../crates/mod-b2bua/README.md).
+
+```toml
+[modules.b2bua]
+ring_timeout = "30s"
+```
+
+ferrosip calls two parties itself and joins them (RFC 3725), staying in
+the call as a back-to-back user agent:
+- **Connect:** call A, keep it on hold while B rings, then join them with
+  a re-INVITE. The media goes directly between the phones.
+- **Move:** replace either party at any time. The new party is joined
+  first, and the replaced one gets a BYE only then. A move that fails
+  leaves the call as it was.
+- **Hang up:** from your application, or when either party sends BYE.
+- **Driven by:** the gRPC `Bridges` service, or `ferroctl b2bua.*`.
+  Changes are `TOPIC_BRIDGE` events.
+- **Routing:** the legs' in-dialog requests are taken before the routing
+  script, so the script needs no changes. Phones registered here are
+  reached with the proxy itself as the outbound proxy.
+
 ## gRPC API (mod-grpc)
 
 > Full reference: [`mod-grpc`](../crates/mod-grpc/README.md); the API:
@@ -502,8 +525,10 @@ router = "http://127.0.0.1:50052"   # for grpc.decide
   `cfg.reload`, …) as `Call(method, params_json)`.
 - **Calls:** list calls, hang up, blind transfer (REFER) and click-to-dial,
   through the dialog module.
+- **Bridges:** calls ferrosip sets up between two parties and stays in:
+  connect, move either party, end (the `b2bua` module).
 - **Events:** a stream of registrations, dialog states, destinations
-  going up or down, `pike` blocks, and SIP messages filtered by Call-ID,
+  going up or down, `pike` blocks, bridges, and SIP messages filtered by Call-ID,
   method or address. A slow subscriber loses events and is told how many.
   It never slows SIP down.
 - **Health and reflection:** `grpc.health.v1` and `grpcurl` without the

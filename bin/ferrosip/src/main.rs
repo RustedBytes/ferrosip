@@ -40,6 +40,7 @@ fn module_by_name(name: &str) -> Option<Arc<dyn Module>> {
         "auth_ephemeral" => Arc::new(mod_auth::AuthEphemeral::default()),
         "dialog" => Arc::new(mod_dialog::Dialog::default()),
         "dlgs" => Arc::new(mod_dialog::dlgs::Dlgs::default()),
+        "b2bua" => Arc::new(mod_b2bua::B2bua::default()),
         other => {
             return mod_sip::module(other)
                 .or_else(|| mod_routing::module(other))
@@ -223,7 +224,7 @@ struct Opts {
 }
 
 /// The modules `module_by_name` resolves itself (before the crates').
-const BIN_MODULES: &[&str] = &["tm", "maxfwd", "usrloc", "registrar", "auth", "auth_db", "auth_ephemeral", "dialog", "dlgs"];
+const BIN_MODULES: &[&str] = &["tm", "maxfwd", "usrloc", "registrar", "auth", "auth_db", "auth_ephemeral", "dialog", "dlgs", "b2bua"];
 
 /// Every module in this build (`ferrosip schema`, implicit loading, and a
 /// test that each one has a schema).

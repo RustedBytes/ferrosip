@@ -338,6 +338,8 @@ pub struct Engine {
     reply_route: Option<Vec<Act>>,
     /// Modules with `observes()` (dialog…).
     observers: Vec<Arc<dyn sip_core::Module>>,
+    /// Modules that take some requests before the script (`claim_request`).
+    claimers: Vec<Arc<dyn sip_core::Module>>,
     route_names: HashMap<String, usize>,
 }
 
@@ -416,6 +418,7 @@ impl Engine {
         let reply_route = ast.reply_route.as_ref().map(|b| c.block(b)).transpose()?;
         drop(c);
         let observers = reg.modules.iter().filter(|m| m.observes()).cloned().collect();
+        let claimers = reg.modules.iter().filter(|m| m.claims_requests()).cloned().collect();
         let route_names = ast.routes.iter().enumerate().map(|(i, (n, _))| (n.clone(), i)).collect();
         let list = |l: &[(String, Vec<Stmt>)]| l.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>();
         let names = AllNames {
@@ -425,7 +428,20 @@ impl Engine {
             branch: list(&ast.branch_routes),
             event: list(&ast.event_routes),
         };
-        Ok(Self { reg, names, request_route, routes, failure_routes, onreply_routes, branch_routes, event_routes, reply_route, observers, route_names })
+        Ok(Self {
+            reg,
+            names,
+            request_route,
+            routes,
+            failure_routes,
+            onreply_routes,
+            branch_routes,
+            event_routes,
+            reply_route,
+            observers,
+            claimers,
+            route_names,
+        })
     }
 
     /// Make the compiled routes callable from modules (tm, events).
@@ -893,6 +909,11 @@ impl Handler for Engine {
             let (count, time) = route_metrics(ctx.msg.method().unwrap_or(Method::Other));
             sip_core::stats::inc(count);
             let start = std::time::Instant::now();
+            for m in &self.claimers {
+                if m.claim_request(ctx) {
+                    return;
+                }
+            }
             for m in &self.observers {
                 m.observe_request(ctx);
             }

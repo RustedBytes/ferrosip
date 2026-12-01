@@ -1,5 +1,5 @@
 //! Who may do what: the admin `token` may call everything; the
-//! `read_token` may only watch (`Events`, `Calls.List`,
+//! `read_token` may only watch (`Events`, `Calls.List`, `Bridges.List`,
 //! `Control.ListMethods`) and run commands that only read.
 //!
 //! A command counts as read-only when every word of its name after the
@@ -170,6 +170,7 @@ mod tests {
             "system.methodHelp",
             "prometheus.metrics",
             "rtpengine.show",
+            "b2bua.list",
         ] {
             assert!(read_only(m), "{m}");
         }
@@ -197,6 +198,9 @@ mod tests {
             "echo",
             "dlg.",
             "dlg.list_and_purge",
+            "b2bua.connect",
+            "b2bua.move",
+            "b2bua.hangup",
         ] {
             assert!(!read_only(m), "{m}");
         }

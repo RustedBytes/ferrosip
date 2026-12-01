@@ -22,6 +22,7 @@ mod-sip.workspace = true
 mod-routing.workspace = true
 mod-limits.workspace = true
 mod-dialog.workspace = true
+mod-b2bua.workspace = true
 mod-media.workspace = true
 mod-carrier.workspace = true
 mod-presence.workspace = true

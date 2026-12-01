@@ -4,6 +4,8 @@ The `grpc` [module](../../docs/glossary.md#module) is ferrosip's
 [gRPC](../../docs/glossary.md#grpc) API. Use it to:
 - run management commands from code in any language, with generated clients;
 - list, hang up, transfer and originate calls;
+- set up calls between two parties that ferrosip stays in, and move or end
+  them;
 - follow registrations, calls and destination health as a live stream,
   instead of polling;
 - let a service of your own decide where calls go.
@@ -14,6 +16,7 @@ The API is [`proto/ferrosip/v1/ferrosip.proto`](proto/ferrosip/v1/ferrosip.proto
 |---|---|---|
 | `ferrosip.v1.Control` | ferrosip | `Call(method, params_json)`: every [RPC](../../docs/glossary.md#rpc) command `ferroctl` can send; `ListMethods` |
 | `ferrosip.v1.Calls` | ferrosip | `List`, `Hangup`, `Transfer`, `Originate`: call control (needs the dialog module) |
+| `ferrosip.v1.Bridges` | ferrosip | `Create`, `List`, `Move`, `End`: third-party call control (needs the b2bua module) |
 | `ferrosip.v1.Events` | ferrosip | `Subscribe(topics)`: a stream of events |
 | `grpc.health.v1.Health` | ferrosip | Health checks, for load balancers and Kubernetes probes |
 | `grpc.reflection.v1` | ferrosip | Server reflection: `grpcurl` works without the `.proto` |
@@ -35,7 +38,7 @@ router_timeout = "500ms"
 | Parameter | Default | Meaning |
 |---|---|---|
 | `listen` | empty | `ip:port` of the gRPC server. Empty: no server (only the `router` client) |
-| `token` | empty | Admin bearer token: every `Control`, `Calls` and `Events` call must send it (or `read_token`). Empty: no check |
+| `token` | empty | Admin bearer token: every `Control`, `Calls`, `Bridges` and `Events` call must send it (or `read_token`). Empty: no check |
 | `read_token` | empty | Read-only bearer token (needs `token`, and must differ from it): see [Security](#security) |
 | `tls_cert`, `tls_key` | empty | Server certificate and key (PEM): serve over TLS |
 | `tls_client_ca` | empty | Client certificates must chain to this CA (mutual TLS) |
@@ -80,7 +83,8 @@ dialog RPC command behind it, so `ferroctl` can do the same.
 Call-ID. URIs that aren't `sip:` or `sips:` get `INVALID_ARGUMENT`.
 Without the dialog module, every method returns `FAILED_PRECONDITION`.
 `Originate` returns once the first INVITE is sent. Follow what happens
-next with `TOPIC_SIP` events or `List`.
+next with `TOPIC_SIP` events or `List`. `Originate` leaves the call once
+the REFER is sent. For a call that stays under control, use `Bridges`.
 
 ```bash
 grpcurl -plaintext -H "$H" 127.0.0.1:50051 ferrosip.v1.Calls/List
@@ -88,6 +92,41 @@ grpcurl -plaintext -H "$H" -d '{"call_id": "a84b4c76e66710", "party": "PARTY_CAL
   127.0.0.1:50051 ferrosip.v1.Calls/Transfer
 grpcurl -plaintext -H "$H" -d '{"from": "sip:agent7@pbx.example.com", "to": "sip:+15551234567@pbx.example.com"}' \
   127.0.0.1:50051 ferrosip.v1.Calls/Originate
+```
+
+## Bridges
+
+A bridge is a call that ferrosip sets up between two parties and stays in,
+as a back-to-back user agent (the [`b2bua`](../mod-b2bua/README.md)
+module, `[modules.b2bua]`). Unlike `Calls.Originate`, the call stays under
+control: either party can be moved, and the call ended, at any time. The
+phones don't need to support REFER.
+
+| Method | What it does | RPC command |
+|---|---|---|
+| `Create(a, b, outbound_proxy, ring_timeout_secs)` | Call `a`; once it answers (it waits on hold), call `b` and join them. Returns the bridge `id` once `a` is being called | `b2bua.connect` |
+| `List()` | Bridges in progress: `id`, `state` (`calling_a`, `calling_b`, `connected`), parties, Call-IDs, times, and a move in progress | `b2bua.list` |
+| `Move(id, party, target)` | Replace `party` (`PARTY_CALLER` is a, `PARTY_CALLEE` is b) with `target`. The target is joined first, then the replaced party gets a BYE. If the target doesn't answer, the call goes on as it was | `b2bua.move` |
+| `End(id)` | BYE every party (CANCEL one still ringing) | `b2bua.hangup` |
+
+`Create` and `Move` return as soon as the INVITE is sent. Follow the
+outcome on the `Events` stream (`TOPIC_BRIDGE`):
+- `calling_a`, `calling_b`, `connected`;
+- `connected` with `cause` `moved` or `move_failed: b_busy`;
+- `ended` with `a_hangup`, `b_no_answer`, `b_busy`, `hangup` (`End`), and
+  so on.
+
+`Move` and `End` return `NOT_FOUND` for an unknown id. Bad URIs get
+`INVALID_ARGUMENT`. Without the b2bua module, every method returns
+`FAILED_PRECONDITION`. While ferrosip drains, `Create` returns
+`UNAVAILABLE`.
+
+```bash
+grpcurl -plaintext -H "$H" -d '{"a": "sip:agent7@pbx.example.com", "b": "sip:+15551234567@pbx.example.com"}' \
+  127.0.0.1:50051 ferrosip.v1.Bridges/Create
+grpcurl -plaintext -H "$H" -d '{"id": 1, "party": "PARTY_CALLEE", "target": "sip:supervisor@pbx.example.com"}' \
+  127.0.0.1:50051 ferrosip.v1.Bridges/Move
+grpcurl -plaintext -H "$H" -d '{"id": 1}' 127.0.0.1:50051 ferrosip.v1.Bridges/End
 ```
 
 ## Events
@@ -101,6 +140,7 @@ grpcurl -plaintext -H "$H" -d '{"from": "sip:agent7@pbx.example.com", "to": "sip
 | `TOPIC_DIALOG` | `Dialog` | A dialog goes to `trying`, `early`, `confirmed`, `terminated` (with `end_reason` and `duration_secs`) |
 | `TOPIC_DESTINATION` | `Destination` | A `dispatcher` or `keepalive` destination goes up or down |
 | `TOPIC_SECURITY` | `Security` | `pike` blocks a flooding address |
+| `TOPIC_BRIDGE` | `BridgeEvent` | A bridge changes state, a party is moved, or the bridge ends (with `cause`) |
 | `TOPIC_SIP` | `SipMessage` | Every SIP message received and sent. It is busy, so narrow it with `trace` (Call-ID, method, address) |
 
 ```bash
@@ -178,7 +218,7 @@ server.wait_for_termination()
 
 ## Security
 
-`Control` and `Calls` can end and place calls, change routing tables and
+`Control`, `Calls` and `Bridges` can end and place calls, change routing tables and
 reload the configuration. Listen on 127.0.0.1, or set a `token` and use
 TLS. With `tls_client_ca`, only clients holding a certificate from your CA
 can connect.
@@ -188,7 +228,7 @@ Two tokens give two roles:
 | Role | Token | May call |
 |---|---|---|
 | admin | `token` | everything |
-| read-only | `read_token` | `Events.Subscribe`, `Calls.List`, `Control.ListMethods`, and `Control.Call` of read-only commands |
+| read-only | `read_token` | `Events.Subscribe`, `Calls.List`, `Bridges.List`, `Control.ListMethods`, and `Control.Call` of read-only commands |
 
 Anything else with the read-only token gets `PERMISSION_DENIED`. A command
 counts as read-only when every word of its name after the module is a
@@ -207,7 +247,8 @@ service. On SIGTERM ferrosip drains: calls in progress finish, and new
 ones get 503. Health turns `NOT_SERVING` as soon as draining starts, so
 load balancers and Kubernetes readiness probes move traffic away before
 the process exits. The server keeps answering until then: streams go on
-and commands still work, but `Calls.Originate` returns `UNAVAILABLE`.
+and commands still work, but `Calls.Originate` and `Bridges.Create` return
+`UNAVAILABLE`.
 
 ```yaml
 readinessProbe:

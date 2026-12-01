@@ -395,6 +395,7 @@ dependencies = [
  "mod-ai",
  "mod-async",
  "mod-auth",
+ "mod-b2bua",
  "mod-carrier",
  "mod-dialog",
  "mod-extra",
@@ -1204,6 +1205,15 @@ dependencies = [
  "sip-core",
  "sip-db",
  "sip-parser",
+]
+
+[[package]]
+name = "mod-b2bua"
+version = "0.3.0"
+dependencies = [
+ "sip-core",
+ "sip-parser",
+ "sip-ua",
 ]
 
 [[package]]

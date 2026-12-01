@@ -689,6 +689,17 @@ pub trait Module: Send + Sync + 'static {
     fn on_reply(&self, _ctx: &mut Ctx<'_, '_>) -> bool {
         false
     }
+    /// True if the module takes some requests before the routing script
+    /// (`claim_request`); only those modules are asked.
+    fn claims_requests(&self) -> bool {
+        false
+    }
+    /// A request the module handles itself, before `request_route` and the
+    /// observers: the in-dialog requests of calls it is a party to (a
+    /// B2BUA's legs). True: taken, the script never sees it.
+    fn claim_request(&self, _ctx: &mut Ctx<'_, '_>) -> bool {
+        false
+    }
     /// Start helper threads (timers, DB flushers…) — Kamailio forks extra
     /// processes for this. `net` sends over any transport.
     fn spawn(self: Arc<Self>, _net: Arc<dyn Outbound>) -> Result<(), String> {
