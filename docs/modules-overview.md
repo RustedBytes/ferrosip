@@ -531,6 +531,8 @@ router = "http://127.0.0.1:50052"   # for grpc.decide
   contacts, remove an AoR.
 - **Stats:** every statistic once, or as a stream of snapshots, with each
   value's change since the previous one.
+- **Tables:** fill the routing's shared tables in bulk (merge, or replace
+  the whole table with no moment of it half-loaded), and read them.
 - **Events:** a stream of registrations, dialog states, destinations
   going up or down, `pike` blocks, bridges, and SIP messages filtered by Call-ID,
   method or address. A slow subscriber loses events and is told how many.

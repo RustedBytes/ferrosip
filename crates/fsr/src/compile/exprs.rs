@@ -512,7 +512,10 @@ impl Compiler<'_> {
                     TableVal::Bool => V { e: bin(S::BinOp::Gt, pv, S::Expr::Int(0)), ty: Ty::Bool },
                     // A missing key reads 0 (docs/fsr.md), not $null.
                     TableVal::Int | TableVal::Counter => V { e: S::Expr::Pv(format!("$(sht({table}=>{key}){{s.int}})"), line), ty: Ty::Int },
-                    v @ TableVal::Str => V { e: pv, ty: v.ty() },
+                    // A missing key reads "" (docs/fsr.md), not $null: the
+                    // whole string ({s.substr,0,0}), "" for $null. Still one
+                    // variable, so it can be a call's argument anywhere.
+                    v @ TableVal::Str => V { e: S::Expr::Pv(format!("$(sht({table}=>{key}){{s.substr,0,0}})"), line), ty: v.ty() },
                 }
             }
             "contains" => V { e: bin(S::BinOp::Ne, S::Expr::Pv(slot("sht"), line), S::Expr::Pv("$null".into(), line)), ty: Ty::Bool },

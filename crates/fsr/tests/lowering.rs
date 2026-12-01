@@ -521,3 +521,13 @@ fn formatting_the_examples_is_idempotent() {
         assert_eq!(fsr::fmt::format(&again), once, "{}: format(format(x)) != format(x)", f.display());
     }
 }
+
+#[test]
+fn a_missing_str_table_key_reads_empty() {
+    // `t.get(k)` of a missing key is "" (docs/fsr.md): {s.substr,0,0} is the
+    // whole string, and "" for $null.
+    let cfg = lower(
+        "shared table routes: Map<Str, Str>\nroute main(msg: Request) {\n    let hop = routes.get(msg.ruri.user)\n    guard hop != \"\" else reply(NotFound)\n    drop\n}\n",
+    );
+    assert!(cfg.contains(r"$(avp(l__main__hop)[*]) = $(sht(routes=>$rU){s.substr,0,0});"), "{cfg}");
+}

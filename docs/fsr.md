@@ -587,7 +587,8 @@ rtimer, htable…); the HTTP server needs `[modules.http] listen`.
 | `t.count()` | how many keys it holds (expired ones not counted) |
 
 There is no loop over a table's items; `ferroctl htable.dump <table>` lists
-them.
+them. Your own systems can fill a table, all at once or in batches, with
+the gRPC `Tables.Push` (or `ferroctl htable.load`).
 
 ```rust
 shared table hits: Map<Str, Counter> ttl 10s

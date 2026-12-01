@@ -63,7 +63,7 @@ ferrosip/
 │   ├── mod-b2bua/             b2bua: third-party call control on sip-ua (connect, move, hang up)
 │   ├── sip-ua/                sans-IO SIP UA engine (UAC/UAS dialogs) for B2BUAs (docs/sip-ua.md)
 │   ├── mod-prometheus/        prometheus: exporter with labels, latency histograms
-│   ├── mod-grpc/              grpc: Control, Calls, Bridges, Registrations, Stats, Events, health, grpc.decide
+│   ├── mod-grpc/              grpc: Control, Calls, Bridges, Registrations, Stats, Tables, Events, grpc.decide
 │   ├── sip-diameter/          Diameter base (RFC 6733): codec, peers (CER/DWR), Kamailio XML config
 │   ├── mod-ims/               cdp, ims_auth, ims_usrloc/registrar_scscf (+ reg event), ims_isc,
 │   │                          ims_icscf, ims_usrloc/registrar_pcscf, ims_ipsec_pcscf,

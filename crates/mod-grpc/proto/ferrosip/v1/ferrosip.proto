@@ -1,6 +1,6 @@
 // ferrosip's gRPC API, version 1.
 //
-// ferrosip serves Control, Calls, Bridges, Registrations, Stats and Events
+// ferrosip serves Control, Calls, Bridges, Registrations, Stats, Tables and Events
 // (loadmodule "grpc", `listen`). Router is the other way round: you
 // implement it, and the routing script asks it for a decision with
 // `await grpc.decide(…)` (the module's `router` URL).
@@ -301,6 +301,84 @@ message Stat {
 message StatsSnapshot {
   uint64 time_unix_ms = 1;
   repeated Stat stats = 2;
+}
+
+// ---------------------------------------------------------------------------
+// Tables: the shared tables (the htable module; an .fsr `shared table`):
+// read them, and push many entries at once from your own systems
+// (blocklists, number → route maps, …).
+// ---------------------------------------------------------------------------
+
+service Tables {
+  rpc List(ListTablesRequest) returns (ListTablesResponse);
+  // Entries of a table: every one, or those of the given keys.
+  rpc Get(GetEntriesRequest) returns (GetEntriesResponse);
+  // Entries in batches, one message per batch. The first message names the
+  // table and the mode. MERGE applies each batch as it comes. REPLACE
+  // applies the whole push when the stream ends: the entries are written,
+  // then the keys not pushed are removed (readers never see the table
+  // empty). An entry without a value deletes its key. A bad entry fails
+  // the push with INVALID_ARGUMENT (in MERGE, earlier batches stay).
+  rpc Push(stream PushEntriesRequest) returns (PushEntriesResponse);
+}
+
+message ListTablesRequest {}
+
+message TableInfo {
+  string name = 1;
+  // Entries now (expired ones not yet cleaned up included).
+  uint64 items = 2;
+  // Seconds an entry lives after its last update (0: forever).
+  uint64 autoexpire_secs = 3;
+}
+
+message ListTablesResponse {
+  repeated TableInfo tables = 1;
+}
+
+message GetEntriesRequest {
+  string table = 1;
+  // Only these keys (missing ones are left out); empty: every entry.
+  repeated string keys = 2;
+}
+
+message Entry {
+  string key = 1;
+  // A boolean of an .fsr table is an int: 1 or 0. No value: delete (Push).
+  oneof value {
+    string str = 2;
+    int64 int = 3;
+  }
+  // Push: seconds it lives (0: forever; absent: the table's autoexpire).
+  // Get of every entry: seconds left (0: forever); of given keys: absent.
+  optional uint64 ttl_secs = 4;
+}
+
+message GetEntriesResponse {
+  repeated Entry entries = 1;
+}
+
+enum PushMode {
+  // Add and update; other keys stay.
+  PUSH_MODE_MERGE = 0;
+  // The table becomes exactly what was pushed.
+  PUSH_MODE_REPLACE = 1;
+}
+
+message PushEntriesRequest {
+  // First message: the table (later ones: empty or the same).
+  string table = 1;
+  // First message: the mode.
+  PushMode mode = 2;
+  repeated Entry entries = 3;
+}
+
+message PushEntriesResponse {
+  // Entries written, deleted (pushed without a value), and removed
+  // (REPLACE: not in the push).
+  uint64 set = 1;
+  uint64 deleted = 2;
+  uint64 removed = 3;
 }
 
 // ---------------------------------------------------------------------------

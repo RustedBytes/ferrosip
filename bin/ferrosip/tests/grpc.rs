@@ -616,3 +616,98 @@ From: <sip:alice@example.com>;tag=f-fo-2\nTo: <sip:bob@example.com>\nCall-ID: fo
     assert!(got[1].starts_with("SIP/2.0 486 Busy Here\r\n") && got[1].contains("CSeq: 1 INVITE"), "{got:?}");
     router_task.abort();
 }
+
+/// Routing from shared tables that a gRPC client fills: `routes` maps the
+/// called user to a next hop, `bans` refuses callers.
+const TABLE_ROUTING: &str = r#"shared table routes: Map<Str, Str>
+shared table bans: Map<Str, Bool>
+
+route main(msg: Request) {
+    guard msg.method == INVITE else reply(MethodNotAllowed)
+    if bans.contains(msg.from.user) {
+        reply(Forbidden)
+    }
+    let hop = routes.get(msg.ruri.user)
+    guard hop != "" else reply(NotFound)
+    msg.dst_uri = hop
+    relay(msg)
+}
+"#;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn grpc_tables_are_pushed_in_bulk_and_route_calls() {
+    let (sip, grpc, router) = (free_port(), free_port(), free_port());
+    let _proxy = start("tables", sip, grpc, router, TABLE_ROUTING);
+    let ch = channel(grpc).await;
+    let mut tables = pb::tables_client::TablesClient::new(ch);
+    let names: Vec<_> = tables.list(with_token(pb::ListTablesRequest {})).await.unwrap().into_inner().tables.into_iter().map(|t| t.name).collect();
+    assert!(names.contains(&"routes".to_string()) && names.contains(&"bans".to_string()), "{names:?}");
+
+    let (caller, callee) = (udp(), udp());
+    let hop = format!("sip:{}", callee.local_addr().unwrap());
+    let entry = |key: &str, v: &str| pb::Entry { key: key.into(), value: Some(pb::entry::Value::Str(v.into())), ttl_secs: None };
+    // Many entries, in batches: MERGE applies each as it comes.
+    let mut batches: Vec<pb::PushEntriesRequest> = (0..5)
+        .map(|b| pb::PushEntriesRequest { entries: (0..2000).map(|i| entry(&format!("u{b}-{i}"), "sip:192.0.2.1")).collect(), ..Default::default() })
+        .collect();
+    batches[0].table = "routes".into();
+    batches[4].entries.push(entry("bob", &hop));
+    let r = tables.push(with_token(tokio_stream::iter(batches))).await.unwrap().into_inner();
+    assert_eq!((r.set, r.deleted, r.removed), (10_001, 0, 0));
+
+    let proxy: SocketAddr = format!("127.0.0.1:{sip}").parse().unwrap();
+    // Where the INVITE went: to the callee (its text), or answered (the reply).
+    let call = |user: &'static str, call_id: &'static str| {
+        let (c, k) = (caller.try_clone().unwrap(), callee.try_clone().unwrap());
+        tokio::task::spawn_blocking(move || {
+            c.send_to(&invite(&c, user, call_id), proxy).unwrap();
+            k.set_read_timeout(Some(Duration::from_millis(1500))).unwrap();
+            let mut buf = vec![0u8; 65535];
+            // Retransmissions of earlier calls (the callee never answers) are skipped.
+            while let Ok(n) = k.recv(&mut buf) {
+                let m = String::from_utf8_lossy(&buf[..n]).into_owned();
+                if m.contains(&format!("Call-ID: {call_id}\r\n")) {
+                    return Ok(m);
+                }
+            }
+            Err(recv(&c))
+        })
+    };
+    let at_callee = call("bob", "tbl-1").await.unwrap().expect("routed by the pushed table");
+    assert!(at_callee.starts_with("INVITE ") && at_callee.contains("Call-ID: tbl-1"), "{at_callee}");
+
+    let got = tables.get(with_token(pb::GetEntriesRequest { table: "routes".into(), keys: vec!["bob".into(), "nobody".into()] })).await.unwrap().into_inner();
+    assert_eq!(got.entries.len(), 1);
+    assert_eq!(got.entries[0].value, Some(pb::entry::Value::Str(hop.clone())));
+
+    // REPLACE: the table becomes exactly the push; bob is gone.
+    let only = pb::PushEntriesRequest { table: "routes".into(), mode: pb::PushMode::Replace.into(), entries: vec![entry("carol", &hop)] };
+    let r = tables.push(with_token(tokio_stream::iter(vec![only]))).await.unwrap().into_inner();
+    assert_eq!((r.set, r.removed), (1, 10_001));
+    let all = tables.get(with_token(pb::GetEntriesRequest { table: "routes".into(), keys: vec![] })).await.unwrap().into_inner().entries;
+    assert_eq!(all.iter().map(|e| e.key.as_str()).collect::<Vec<_>>(), vec!["carol"]);
+    let reply = call("bob", "tbl-2").await.unwrap().expect_err("not routed");
+    assert!(reply.starts_with("SIP/2.0 404 "), "{reply}");
+
+    // A ban (an .fsr Bool is 1), then lifted by a push without a value.
+    let ban = |v: Option<pb::entry::Value>| pb::PushEntriesRequest {
+        table: "bans".into(),
+        entries: vec![pb::Entry { key: "alice".into(), value: v, ttl_secs: Some(60) }],
+        ..Default::default()
+    };
+    tables.push(with_token(tokio_stream::iter(vec![ban(Some(pb::entry::Value::Int(1)))]))).await.unwrap();
+    let reply = call("carol", "tbl-3").await.unwrap().expect_err("banned");
+    assert!(reply.starts_with("SIP/2.0 403 "), "{reply}");
+    let r = tables.push(with_token(tokio_stream::iter(vec![ban(None)]))).await.unwrap().into_inner();
+    assert_eq!(r.deleted, 1);
+    assert!(call("carol", "tbl-4").await.unwrap().is_ok(), "the ban is lifted");
+
+    // Errors.
+    let code = |r: Result<tonic::Response<pb::PushEntriesResponse>, tonic::Status>| r.unwrap_err().code();
+    let to = |table: &str| pb::PushEntriesRequest { table: table.into(), entries: vec![entry("k", "v")], ..Default::default() };
+    assert_eq!(code(tables.push(with_token(tokio_stream::iter(vec![to("nope")]))).await), tonic::Code::NotFound);
+    assert_eq!(code(tables.push(with_token(tokio_stream::iter(vec![to("")]))).await), tonic::Code::InvalidArgument);
+    assert_eq!(code(tables.push(with_token(tokio_stream::iter(vec![to("routes"), to("bans")]))).await), tonic::Code::InvalidArgument);
+    assert_eq!(code(tables.push(bearer(tokio_stream::iter(vec![to("routes")]), READ_TOKEN)).await), tonic::Code::PermissionDenied);
+    assert!(tables.list(bearer(pb::ListTablesRequest {}, READ_TOKEN)).await.is_ok(), "the read-only token may read");
+}

@@ -102,6 +102,7 @@ The database table has Kamailio's columns `key_name`, `key_type`,
 | `htable.sets <table> <key> <value>` / `htable.seti …` | Set a string / integer. |
 | `htable.delete <table> <key>` | Delete a key. |
 | `htable.dump <table>` | Items with their remaining expiry. |
+| `htable.load <table> <items> [merge\|replace]` | Set many items at once: a JSON array of `{"key", "value", "ttl"}`. A null value deletes the key, and `ttl` (seconds; 0 means never) overrides the table's expiry. `replace` then removes every key not given; the new items are written first, so the table is never empty in between. A bad item changes nothing. Returns `set`, `deleted`, `removed`. The gRPC `Tables.Push` streams into it. |
 | `htable.flush <table>` | Empty the table. |
 | `htable.reload <table>` | Reload from the database. |
 | `htable.store <table>` | Write to the database. |

@@ -186,6 +186,7 @@ mod tests {
             "dlg.terminate_dlg",
             "ul.rm",
             "htable.store",
+            "htable.load",
             "htable.delete",
             "htable.sets",
             "sipdump.enable",

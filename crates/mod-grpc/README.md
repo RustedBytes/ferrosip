@@ -7,6 +7,7 @@ The `grpc` [module](../../docs/glossary.md#module) is ferrosip's
 - set up calls between two parties that ferrosip stays in, and move or end
   them;
 - list and remove registrations, and read statistics once or as a stream;
+- fill the routing's shared tables in bulk from your own systems;
 - follow registrations, calls and destination health as a live stream,
   instead of polling;
 - let a service of your own decide where calls go.
@@ -22,6 +23,7 @@ Ready-to-run Python and Go clients and a Router are in
 | `ferrosip.v1.Bridges` | ferrosip | `Create`, `List`, `Move`, `End`: third-party call control (needs the b2bua module) |
 | `ferrosip.v1.Registrations` | ferrosip | `List`, `Remove`: the location table (needs usrloc) |
 | `ferrosip.v1.Stats` | ferrosip | `Get`, `Watch`: statistics, once or every interval |
+| `ferrosip.v1.Tables` | ferrosip | `List`, `Get`, `Push`: the shared tables (htable, an .fsr `shared table`), pushed in bulk |
 | `ferrosip.v1.Events` | ferrosip | `Subscribe(topics)`: a stream of events |
 | `grpc.health.v1.Health` | ferrosip | Health checks, for load balancers and Kubernetes probes |
 | `grpc.reflection.v1` | ferrosip | Server reflection: `grpcurl` works without the `.proto` |
@@ -174,6 +176,53 @@ counters and gauges.
 grpcurl -plaintext -H "$H" -d '{"spec": "tm:", "interval_ms": 5000}' 127.0.0.1:50051 ferrosip.v1.Stats/Watch
 ```
 
+## Tables
+
+The shared tables the routing reads: htable tables in a `.cfg`, or
+`shared table` declarations in an `.fsr`. Fill them from your own systems,
+for example blocklists, number → route maps, or customer flags, instead of
+a database the proxy polls.
+
+| Method | What it does | RPC command |
+|---|---|---|
+| `List()` | The tables: name, entries, `autoexpire_secs` | `htable.listTables` |
+| `Get(table, keys)` | The entries of `keys` (missing ones are left out), or every entry with its seconds left | `htable.get`, `htable.dump` |
+| `Push(stream)` | Entries in batches (a client stream) | `htable.load` |
+
+`Push` takes one message per batch. The first message names the `table`
+and the `mode`:
+- `PUSH_MODE_MERGE` applies each batch as it arrives and leaves other keys
+  alone.
+- `PUSH_MODE_REPLACE` applies the whole push when the stream ends: the
+  table becomes exactly what was pushed. The new entries are written
+  first, then the keys that weren't pushed are removed, so the routing
+  never sees an empty or half-loaded table. A REPLACE push holds at most 5
+  million entries.
+
+Each entry has a `str` or `int` value. An `.fsr` `Bool` is an int, 1 or 0.
+An entry without a value deletes its key. `ttl_secs` is how long the entry
+lives: 0 means forever, and absent means the table's own `autoexpire`. A
+bad entry fails the push with `INVALID_ARGUMENT`; in MERGE, the batches
+before it stay.
+
+The reply counts the entries `set`, `deleted`, and `removed` (by REPLACE).
+An unknown table gets `NOT_FOUND`. `Push` needs the admin token; `List`
+and `Get` work with the read-only token.
+
+```python
+# Load a number → route map: the routing reads it with routes.get(msg.ruri.user).
+def batches(rows, size=5000):
+    first = True
+    for i in range(0, len(rows), size):
+        yield pb.PushEntriesRequest(
+            table="routes" if first else "", mode=pb.PUSH_MODE_REPLACE,
+            entries=[pb.Entry(key=k, str=v) for k, v in rows[i:i + size]])
+        first = False
+
+r = rpc.TablesStub(channel).Push(batches(rows), metadata=auth)
+print(r.set, "routes,", r.removed, "removed")
+```
+
 ## Events
 
 `Subscribe` streams events until the client cancels. Choose the topics
@@ -306,7 +355,7 @@ Two tokens give two roles:
 | Role | Token | May call |
 |---|---|---|
 | admin | `token` | everything |
-| read-only | `read_token` | `Events.Subscribe`, `Stats`, `Calls.List`, `Bridges.List`, `Registrations.List`, `Control.ListMethods`, and `Control.Call` of read-only commands |
+| read-only | `read_token` | `Events.Subscribe`, `Stats`, `Calls.List`, `Bridges.List`, `Registrations.List`, `Tables.List`, `Tables.Get`, `Control.ListMethods`, and `Control.Call` of read-only commands |
 
 Anything else with the read-only token gets `PERMISSION_DENIED`. A command
 counts as read-only when every word of its name after the module is a

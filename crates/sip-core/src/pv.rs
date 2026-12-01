@@ -717,6 +717,13 @@ mod tr_tests {
     }
 
     #[test]
+    fn whole_substring_reads_null_as_empty() {
+        // FSR reads a Str shared table with it: a missing key is "".
+        assert_eq!(run("$(x{s.substr,0,0})", Val::Null), Val::Str(String::new()));
+        assert_eq!(run("$(x{s.substr,0,0})", Val::Str("sip:héllo@x".into())), Val::Str("sip:héllo@x".into()));
+    }
+
+    #[test]
     fn string_transformations() {
         let cases: &[(&str, &str, Val)] = &[
             ("$(x{s.len})", "héllo", Val::Int(6)),

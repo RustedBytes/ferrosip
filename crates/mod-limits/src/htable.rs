@@ -332,6 +332,47 @@ impl Htable {
         Ok(TKey { t: self.table(t.trim())?, key: parse_fmt(k, table)? })
     }
 
+    /// `htable.load`: many entries at once. Each is `{"key", "value",
+    /// "ttl"}`: a string or integer value (a boolean is 1/0, null deletes the
+    /// key); `ttl` seconds (0: never expires; absent: the table's own
+    /// expiry). `replace`: afterwards, keys not in `items` are removed. The
+    /// new items are written first, so readers never see the table empty.
+    /// Returns (set, deleted, removed).
+    fn load(t: &Table, items: &Value, replace: bool) -> Result<(u64, u64, u64), String> {
+        let items = items.as_array().ok_or("items: a JSON array of {\"key\", \"value\", \"ttl\"}")?;
+        // Check everything first: a bad entry changes nothing.
+        let mut parsed = Vec::with_capacity(items.len());
+        for (i, it) in items.iter().enumerate() {
+            let key = it.get("key").and_then(Value::as_str).ok_or_else(|| format!("items[{i}]: no \"key\" string"))?;
+            let val = match it.get("value") {
+                None | Some(Value::Null) => Val::Null,
+                Some(Value::String(v)) => Val::Str(v.clone()),
+                Some(Value::Bool(b)) => Val::Int(i64::from(*b)),
+                Some(v) => Val::Int(v.as_i64().ok_or_else(|| format!("items[{i}]: \"value\" must be a string, an integer, a boolean or null"))?),
+            };
+            let ttl = match it.get("ttl") {
+                None | Some(Value::Null) => None,
+                Some(v) => Some(v.as_u64().ok_or_else(|| format!("items[{i}]: \"ttl\" must be seconds (>= 0)"))?),
+            };
+            parsed.push((key, val, ttl));
+        }
+        let (mut set, mut deleted) = (0u64, 0u64);
+        let mut keep = std::collections::HashSet::with_capacity(if replace { parsed.len() } else { 0 });
+        for (key, val, ttl) in parsed {
+            if val.is_null() {
+                deleted = deleted.saturating_add(1);
+            } else {
+                set = set.saturating_add(1);
+                if replace {
+                    keep.insert(key);
+                }
+            }
+            t.set(key, val, ttl);
+        }
+        let removed = if replace { t.remove_where(|k, _| !keep.contains(k)) } else { 0 };
+        Ok((set, deleted, u64::try_from(removed).unwrap_or(u64::MAX)))
+    }
+
     fn dump(t: &Table) -> Value {
         let now = unix_secs();
         t.items()
@@ -673,6 +714,21 @@ impl Module for Htable {
         let tp = tparam.clone();
         reg.rpc.add("htable.dump", "htable.dump <table>", move |p| Ok(Htable::dump(&*tp(p, 0)?)));
         let tp = tparam.clone();
+        reg.rpc.add(
+            "htable.load",
+            "htable.load <table> <items> [merge|replace]: set many items ([{\"key\", \"value\", \"ttl\"}], null value: delete); replace removes the others",
+            move |p| {
+                let t = tp(p, 0)?;
+                let replace = match sip_core::rpc::str_param(p, 2).as_deref() {
+                    Err(_) | Ok("merge") => false,
+                    Ok("replace") => true,
+                    Ok(m) => return Err(format!("{m:?} is not merge|replace")),
+                };
+                let (set, deleted, removed) = Htable::load(&t, p.get(1).unwrap_or(&Value::Null), replace)?;
+                Ok(json!({"set": set, "deleted": deleted, "removed": removed}))
+            },
+        );
+        let tp = tparam.clone();
         reg.rpc.add("htable.flush", "htable.flush <table>", move |p| Ok(json!(tp(p, 0)?.remove_where(|_, _| true))));
         let (tp, me) = (tparam.clone(), self.clone());
         reg.rpc.add("htable.reload", "htable.reload <table>: reload from the database", move |p| me.load_db(&*tp(p, 0)?).map(|n| json!(n)));
@@ -935,6 +991,38 @@ mod table_tests {
         }
         assert!(Matcher::pattern("~~(").is_err());
         assert!(Matcher::pattern("(").is_err());
+    }
+
+    #[test]
+    fn load_merges_or_replaces() {
+        let t = table("autoexpire=100");
+        t.set("old", Val::str("x"), None);
+        t.set("gone", Val::Int(1), None);
+        let items = json!([
+            {"key": "a", "value": "sip:10.0.0.5"},
+            {"key": "b", "value": 7, "ttl": 0},
+            {"key": "c", "value": true, "ttl": 30},
+            {"key": "gone", "value": null}
+        ]);
+        assert_eq!(Htable::load(&t, &items, false).unwrap(), (3, 1, 0));
+        assert_eq!((t.get("a").as_str(), t.get("b").as_int(), t.get("c").as_int()), ("sip:10.0.0.5".into(), Some(7), Some(1)));
+        assert!(t.get("gone").is_null() && !t.get("old").is_null(), "merge keeps the others");
+        let now = unix_secs();
+        assert_eq!(item(&t, "b").unwrap().expires, 0, "ttl 0: never");
+        assert!((now + 29..=now + 30).contains(&item(&t, "c").unwrap().expires));
+        assert!((now + 99..=now + 100).contains(&item(&t, "a").unwrap().expires), "no ttl: the table's autoexpire");
+
+        let r = Htable::load(&t, &json!([{"key": "a", "value": "sip:10.0.0.6"}, {"key": "d", "value": 1}]), true).unwrap();
+        assert_eq!(r, (2, 0, 3), "b, c and old removed");
+        let mut keys: Vec<_> = t.items().into_iter().map(|(k, _)| k).collect();
+        keys.sort();
+        assert_eq!(keys, vec!["a", "d"]);
+
+        // A bad entry changes nothing.
+        for bad in [json!({"key": "a"}), json!([{"value": 1}]), json!([{"key": "x", "value": 1.5}]), json!([{"key": "x", "value": 1, "ttl": -1}])] {
+            assert!(Htable::load(&t, &bad, true).is_err(), "{bad}");
+        }
+        assert_eq!(t.items().len(), 2);
     }
 
     #[test]
