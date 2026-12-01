@@ -10,6 +10,9 @@
 //	ferrosipctl bridge sip:agent7@pbx.example.com sip:+15551234567@pbx.example.com
 //	ferrosipctl move 1 b sip:supervisor@pbx.example.com
 //	ferrosipctl end 1
+//	ferrosipctl tables
+//	ferrosipctl get routes 15551234567
+//	ferrosipctl push -replace routes routes.csv
 //	ferrosipctl router -listen 127.0.0.1:50052 -carrier carrier-a=sip:10.0.0.5:5060 -carrier carrier-b=sip:10.0.0.6:5060
 //
 // Run ./gen.sh first (it writes gen/ferrosipv1).
@@ -17,6 +20,7 @@ package main
 
 import (
 	"context"
+	"encoding/csv"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -24,6 +28,7 @@ import (
 	"net"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -46,6 +51,9 @@ func usage() {
   bridge <a> <b> [proxy]        call a, then b, and join them (b2bua module)
   move <id> <a|b> <target>      replace a party of a bridge
   end <id>                      end a bridge
+  tables                        the shared tables
+  get <table> [key...]          entries of a table (every one, or these keys)
+  push [-replace] [-ints] [-batch N] <table> <file.csv>   load a table: key,value[,ttl_secs] (empty value: delete)
   router [-listen ADDR] [-carrier NAME=URI]...   serve the example Router`)
 	os.Exit(2)
 }
@@ -194,12 +202,124 @@ func main() {
 		var id uint64
 		fmt.Sscan(arg(0), &id)
 		_, err = pb.NewBridgesClient(conn).End(c, &pb.EndRequest{Id: id})
+	case "tables":
+		var r *pb.ListTablesResponse
+		r, err = pb.NewTablesClient(conn).List(c, &pb.ListTablesRequest{})
+		if err == nil {
+			for _, t := range r.Tables {
+				expire := ""
+				if t.AutoexpireSecs > 0 {
+					expire = fmt.Sprintf("  autoexpire %ds", t.AutoexpireSecs)
+				}
+				fmt.Printf("%-24s %d entries%s\n", t.Name, t.Items, expire)
+			}
+		}
+	case "get":
+		var keys []string
+		if len(args) > 1 {
+			keys = args[1:]
+		}
+		var r *pb.GetEntriesResponse
+		r, err = pb.NewTablesClient(conn).Get(c, &pb.GetEntriesRequest{Table: arg(0), Keys: keys})
+		if err == nil {
+			for _, e := range r.Entries {
+				var v any = e.GetStr()
+				if _, ok := e.Value.(*pb.Entry_Int); ok {
+					v = e.GetInt()
+				}
+				ttl := ""
+				if e.GetTtlSecs() > 0 {
+					ttl = fmt.Sprintf("  (%ds left)", e.GetTtlSecs())
+				}
+				fmt.Printf("%s\t%v%s\n", e.Key, v, ttl)
+			}
+		}
+	case "push":
+		fs := flag.NewFlagSet("push", flag.ExitOnError)
+		replace := fs.Bool("replace", false, "the table becomes exactly the file")
+		ints := fs.Bool("ints", false, "the values are integers (Int, Counter and Bool tables)")
+		batch := fs.Int("batch", 5000, "entries per message")
+		_ = fs.Parse(args)
+		if fs.NArg() != 2 {
+			usage()
+		}
+		err = push(c, pb.NewTablesClient(conn), fs.Arg(0), fs.Arg(1), *replace, *ints, *batch)
 	default:
 		usage()
 	}
 	if err != nil && c.Err() == nil {
 		fail(err)
 	}
+}
+
+// push loads a CSV file (key,value[,ttl_secs]; an empty value deletes the
+// key) into a table, batch entries per message.
+func push(c context.Context, t pb.TablesClient, table, file string, replace, ints bool, batch int) error {
+	f, err := os.Open(file)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	rd := csv.NewReader(f)
+	rd.FieldsPerRecord = -1
+	rd.Comment = '#'
+	mode := pb.PushMode_PUSH_MODE_MERGE
+	if replace {
+		mode = pb.PushMode_PUSH_MODE_REPLACE
+	}
+	// The whole file is checked before anything is sent: a bad row midway
+	// would leave a MERGE half applied.
+	var entries []*pb.Entry
+	for {
+		row, err := rd.Read()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return err
+		}
+		if len(row) == 0 || row[0] == "" {
+			continue
+		}
+		e := &pb.Entry{Key: row[0]}
+		if len(row) > 1 && row[1] != "" {
+			if ints {
+				n, err := strconv.ParseInt(row[1], 10, 64)
+				if err != nil {
+					return fmt.Errorf("%s: %w", row[0], err)
+				}
+				e.Value = &pb.Entry_Int{Int: n}
+			} else {
+				e.Value = &pb.Entry_Str{Str: row[1]}
+			}
+		}
+		if len(row) > 2 && row[2] != "" {
+			n, err := strconv.ParseUint(row[2], 10, 64)
+			if err != nil {
+				return fmt.Errorf("%s: ttl: %w", row[0], err)
+			}
+			e.TtlSecs = &n
+		}
+		entries = append(entries, e)
+	}
+	stream, err := t.Push(c)
+	if err != nil {
+		return err
+	}
+	// At least one message: it names the table and mode (a REPLACE with
+	// nothing empties the table).
+	for i := 0; i == 0 || i < len(entries); i += batch {
+		end := min(i+batch, len(entries))
+		if err := stream.Send(&pb.PushEntriesRequest{Table: table, Mode: mode, Entries: entries[i:end]}); err != nil {
+			break // CloseAndRecv says why
+		}
+	}
+	r, err := stream.CloseAndRecv()
+	if err != nil {
+		return err
+	}
+	fmt.Printf("set %d, deleted %d, removed %d\n", r.Set, r.Deleted, r.Removed)
+	return nil
 }
 
 func stats(c context.Context, s pb.StatsClient, spec string, watch uint32) error {

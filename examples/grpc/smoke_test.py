@@ -10,7 +10,8 @@ Run gen.sh first (python/ and, for Go, go/). It needs grpcio installed and
 a ferrosip build (default: target/release/ferrosip of this checkout). It
 registers a phone, uses each client command, and sends calls through the
 router: carrier-a busy then carrier-b answers, both failing, a premium
-number refused.
+number refused. Then it pushes blocked.csv into the blocked table: a
+blocked number is refused, and passes again once deleted.
 """
 
 import os
@@ -132,7 +133,14 @@ try:
     mark = re.match(r"\[(\d+:\d+)\] ", line)
     check(mark is not None, "events carry [EPOCH:SEQ]")
     check(register(2).startswith("SIP/2.0 200"), "REGISTER refreshed while away")
-    ev = subprocess.Popen(CLIENT + ["events", "--resume", mark.group(1), "registration"], env=cenv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, cwd=f"{EX}/python")
+    ev = subprocess.Popen(
+        CLIENT + ["events", "--resume", mark.group(1), "registration"],
+        env=cenv,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        cwd=f"{EX}/python",
+    )
     procs.append(ev)
     line = ev.stdout.readline()
     check("REFRESHED" in line and "alice" in line, f"resumed: {line.strip()}")
@@ -233,6 +241,56 @@ try:
         if not r.startswith("SIP/2.0 1"):
             break
     check(r.startswith("SIP/2.0 403 Premium numbers barred"), "premium refused: " + r.split("\r\n")[0])
+
+    # Tables: push blocked.csv, then a blocked number is refused.
+    def call(user, n):
+        caller.sendto(
+            (
+                f"INVITE sip:{user}@example.com SIP/2.0\r\nVia: SIP/2.0/UDP {at};branch=z9hG4bK-t{n}\r\nMax-Forwards: 70\r\n"
+                f"From: <sip:alice@example.com>;tag=t{n}\r\nTo: <sip:{user}@example.com>\r\nCall-ID: tbl-{n}\r\nCSeq: 1 INVITE\r\n"
+                f"Contact: <sip:alice@{at}>\r\nContent-Length: 0\r\n\r\n"
+            ).encode(),
+            proxy,
+        )
+
+    def final():
+        while True:
+            r = caller.recv(65535).decode()
+            if not r.startswith("SIP/2.0 1"):
+                return r.split("\r\n")[0]
+
+    rc, out = ctl("tables")
+    check(rc == 0 and re.search(r"blocked\s+0 entries", out) is not None, "tables: " + out.strip())
+    # Flags first: Go's flag package stops at the first argument.
+    rc, out = ctl("push", "--replace", "blocked", f"{EX}/blocked.csv")
+    check(rc == 0 and "set 2, deleted 0, removed 0" in out, "push --replace: " + out.strip())
+    rc, out = ctl("get", "blocked", "+15550100", "+1nobody")
+    check(rc == 0 and out.strip() == "+15550100\tBlocked by the customer", "get by key: " + out.strip())
+    rc, out = ctl("get", "blocked")
+    check(
+        rc == 0 and "+15550100\tBlocked by the customer" in out and re.search(r"\+15550199\tFraud suspected  \(3[56]\d\ds left\)", out) is not None,
+        "get all:\n" + out,
+    )
+    call("+15550100", 1)
+    r = final()
+    check(r == "SIP/2.0 403 Blocked by the customer", "a blocked number: " + r)
+
+    # An empty value deletes: the number goes to the router again.
+    unblock = os.path.join(WORK, "unblock.csv")
+    open(unblock, "w").write("+15550100,\n")
+    rc, out = ctl("push", "blocked", unblock)
+    check(rc == 0 and "set 0, deleted 1, removed 0" in out, "push a delete: " + out.strip())
+    call("+15550100", 2)
+    m, src = invite_at(ca)
+    check("+15550100" in m.split("\r\n")[0], "unblocked: to carrier-a")
+    ca.sendto(answer(m, "200 OK"), src)
+    r = final()
+    check(r.startswith("SIP/2.0 200"), "unblocked: answered: " + r)
+
+    rc, out = ctl("push", "--ints", "blocked", f"{EX}/blocked.csv")
+    check(rc == 1 and "+15550100" in out, "--ints with text values: " + out.strip())
+    rc, out = ctl("push", "nosuch", unblock)
+    check(rc == 1 and "NOT_FOUND" in out, "push to an unknown table: " + out.strip())
 finally:
     for p in procs:
         p.kill()

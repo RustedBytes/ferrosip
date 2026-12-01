@@ -3,7 +3,7 @@
 Python and Go programs for ferrosip's [gRPC API](../../crates/mod-grpc/README.md).
 Each has two parts:
 - a command-line client (`ferrosipctl`) that uses every service:
-  commands, registrations, statistics, events, calls and bridges;
+  commands, registrations, statistics, events, calls, bridges and tables;
 - a `Router` service for `await grpc.decide(…)`: carrier selection with
   failover.
 
@@ -14,7 +14,8 @@ Generate the code from it as below rather than committing it.
 | File | What it is |
 |---|---|
 | [`ferrosip.toml`](ferrosip.toml) | ferrosip for the examples: SIP on 5060, gRPC on 50051, the router on 50052, the b2bua module |
-| [`routing.fsr`](routing.fsr) | Asks the router for each call, and asks again after each failed carrier |
+| [`routing.fsr`](routing.fsr) | Asks the router for each call, and asks again after each failed carrier; refuses blocked numbers |
+| [`blocked.csv`](blocked.csv) | Numbers to block, for `push blocked blocked.csv` |
 | [`python/ferrosipctl.py`](python/ferrosipctl.py), [`python/router.py`](python/router.py) | The Python client and router |
 | [`go/main.go`](go/main.go) | The Go client, with the router as `ferrosipctl router` |
 | [`smoke_test.py`](smoke_test.py) | Runs all of it against a real ferrosip |
@@ -42,6 +43,7 @@ export FERROSIP_GRPC=127.0.0.1:50051 FERROSIP_TOKEN=s3cret
 ./ferrosipctl.py events registration dialog bridge
 ./ferrosipctl.py call ul.lookup '["alice"]'
 ./ferrosipctl.py bridge sip:agent7@pbx.example.com sip:+15551234567@pbx.example.com
+./ferrosipctl.py push blocked ../blocked.csv --replace
 ```
 
 **Go** (1.24 or newer; `protoc` and its two Go plugins):
@@ -70,6 +72,12 @@ Both clients take the same commands:
 | `events [topic…]` | `Events.Subscribe`: `registration`, `dialog`, `destination`, `security`, `sip`, `bridge`. Each event starts with `[EPOCH:SEQ]`; `--resume EPOCH:SEQ` (Go: `-resume`) first replays what came after it |
 | `calls` | `Calls.List` (needs the dialog module) |
 | `bridge <a> <b>`, `move <id> <a\|b> <target>`, `end <id>` | `Bridges` (the b2bua module) |
+| `tables`, `get <table> [key…]` | `Tables.List`, `Tables.Get` |
+| `push <table> <file.csv>` | `Tables.Push`: rows `key,value[,ttl_secs]` (`#` comments; an empty value deletes the key), 5000 per message. `--replace` (Go: `-replace`, before the table) makes the table exactly the file; `--ints` sends the values as integers (Int, Counter and Bool tables) |
+
+`routing.fsr` refuses calls to the numbers in its `blocked` table with
+their reason: `push blocked ../blocked.csv` fills it from
+[`blocked.csv`](blocked.csv).
 
 On an error they print the gRPC status and exit 1, for example
 `NOT_FOUND: no bridge 99`.

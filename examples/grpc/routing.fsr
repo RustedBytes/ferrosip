@@ -1,8 +1,12 @@
 // Calls routed by your own Router service (python/router.py, go/: router):
 // it picks the first carrier, and the next one each time a carrier fails.
 // The caller sees only the final outcome. Registrations are kept for the
-// Registrations service and the events.
+// Registrations service and the events. Numbers in the blocked table
+// (filled with `ferrosipctl push blocked blocked.csv`) are refused with
+// their reason.
 import grpc, location
+
+shared table blocked: Map<Str, Str>
 
 route main(msg: Request) {
     guard msg.max_forwards > 0 else reply(TooManyHops)
@@ -16,6 +20,10 @@ route main(msg: Request) {
         relay(msg)
     }
     guard msg.method == INVITE else reply(MethodNotAllowed)
+    let why = blocked.get(msg.ruri.user)
+    if why != "" {
+        reply(Forbidden, why)
+    }
     let ask = "inbound"
     let tries = 0
     while tries < 4 {

@@ -11,11 +11,15 @@
     ./ferrosipctl.py bridge sip:agent7@pbx.example.com sip:+15551234567@pbx.example.com
     ./ferrosipctl.py move 1 b sip:supervisor@pbx.example.com
     ./ferrosipctl.py end 1
+    ./ferrosipctl.py tables
+    ./ferrosipctl.py get routes 15551234567
+    ./ferrosipctl.py push routes routes.csv --replace
 
 Run ./gen.sh first (it writes ferrosip/v1/ferrosip_pb2*.py).
 """
 
 import argparse
+import csv
 import json
 import os
 import sys
@@ -127,6 +131,55 @@ def cmd_end(ch, a):
     rpc.BridgesStub(ch).End(pb.EndRequest(id=a.id), metadata=auth())
 
 
+def cmd_tables(ch, a):
+    for t in rpc.TablesStub(ch).List(pb.ListTablesRequest(), metadata=auth()).tables:
+        expire = f"  autoexpire {t.autoexpire_secs}s" if t.autoexpire_secs else ""
+        print(f"{t.name:24} {t.items} entries{expire}")
+
+
+def cmd_get(ch, a):
+    for e in rpc.TablesStub(ch).Get(pb.GetEntriesRequest(table=a.table, keys=a.keys), metadata=auth()).entries:
+        ttl = f"  ({e.ttl_secs}s left)" if e.HasField("ttl_secs") and e.ttl_secs else ""
+        print(f"{e.key}\t{getattr(e, e.WhichOneof('value'))}{ttl}")
+
+
+def entry(row, ints):
+    """A CSV row key,value[,ttl_secs]: an empty value deletes the key."""
+    if not row or not row[0] or row[0].startswith("#"):
+        return None
+    e = pb.Entry(key=row[0])
+    value = row[1] if len(row) > 1 else ""
+    try:
+        if value:
+            if ints:
+                e.int = int(value)
+            else:
+                e.str = value
+        if len(row) > 2 and row[2]:
+            e.ttl_secs = int(row[2])
+    except ValueError as err:
+        raise ValueError(f"{row[0]}: {err}") from None
+    return e
+
+
+def cmd_push(ch, a):
+    mode = pb.PUSH_MODE_REPLACE if a.replace else pb.PUSH_MODE_MERGE
+
+    # The whole file is checked before anything is sent: a bad row midway
+    # would leave a MERGE half applied.
+    with open(a.file, newline="") as f:
+        entries = [e for e in (entry(row, a.ints) for row in csv.reader(f)) if e is not None]
+
+    def batches():
+        # At least one message: it names the table and mode (a REPLACE
+        # with nothing empties the table).
+        for i in range(0, max(len(entries), 1), a.batch):
+            yield pb.PushEntriesRequest(table=a.table, mode=mode, entries=entries[i : i + a.batch])
+
+    r = rpc.TablesStub(ch).Push(batches(), metadata=auth())
+    print(f"set {r.set}, deleted {r.deleted}, removed {r.removed}")
+
+
 def main():
     p = argparse.ArgumentParser(description="ferrosip gRPC client")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -162,6 +215,18 @@ def main():
     s = sub.add_parser("end", help="end a bridge")
     s.add_argument("id", type=int)
     s.set_defaults(f=cmd_end)
+    sub.add_parser("tables", help="the shared tables").set_defaults(f=cmd_tables)
+    s = sub.add_parser("get", help="entries of a table (every one, or these keys)")
+    s.add_argument("table")
+    s.add_argument("keys", nargs="*")
+    s.set_defaults(f=cmd_get)
+    s = sub.add_parser("push", help="load a table from a CSV file: key,value[,ttl_secs] (empty value: delete)")
+    s.add_argument("table")
+    s.add_argument("file")
+    s.add_argument("--replace", action="store_true", help="the table becomes exactly the file")
+    s.add_argument("--ints", action="store_true", help="the values are integers (Int, Counter and Bool tables)")
+    s.add_argument("--batch", type=int, default=5000, help="entries per message")
+    s.set_defaults(f=cmd_push)
     a = p.parse_args()
     # Streams (events, stats --watch) print each line as it comes, piped too.
     sys.stdout.reconfigure(line_buffering=True)
@@ -170,6 +235,9 @@ def main():
             a.f(ch, a)
     except grpc.RpcError as e:
         print(f"{e.code().name}: {e.details()}", file=sys.stderr)
+        sys.exit(1)
+    except (OSError, ValueError) as e:
+        print(e, file=sys.stderr)
         sys.exit(1)
     except KeyboardInterrupt:
         pass

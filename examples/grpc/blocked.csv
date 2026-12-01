@@ -1,0 +1,3 @@
+# number,reason[,ttl_secs]: ferrosipctl push blocked blocked.csv [--replace]
++15550100,Blocked by the customer
++15550199,Fraud suspected,3600
