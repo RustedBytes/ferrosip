@@ -67,7 +67,7 @@ Both clients take the same commands:
 | `call <method> [params_json]`, `methods` | `Control`: any management command, as `ferroctl` |
 | `regs [aor]` | `Registrations.List` |
 | `stats [spec] [--watch MS]` | `Stats.Get`, `Stats.Watch` (each value with its change) |
-| `events [topic…]` | `Events.Subscribe`: `registration`, `dialog`, `destination`, `security`, `sip`, `bridge` |
+| `events [topic…]` | `Events.Subscribe`: `registration`, `dialog`, `destination`, `security`, `sip`, `bridge`. Each event starts with `[EPOCH:SEQ]`; `--resume EPOCH:SEQ` (Go: `-resume`) first replays what came after it |
 | `calls` | `Calls.List` (needs the dialog module) |
 | `bridge <a> <b>`, `move <id> <a\|b> <target>`, `end <id>` | `Bridges` (the b2bua module) |
 

@@ -6,6 +6,7 @@
 //	ferrosipctl regs [aor]
 //	ferrosipctl stats tm: [-watch 5000]
 //	ferrosipctl events registration dialog bridge
+//	ferrosipctl events -resume 1796136775332:1042 registration
 //	ferrosipctl bridge sip:agent7@pbx.example.com sip:+15551234567@pbx.example.com
 //	ferrosipctl move 1 b sip:supervisor@pbx.example.com
 //	ferrosipctl end 1
@@ -40,7 +41,7 @@ func usage() {
   methods                       every command
   regs [aor]                    registrations
   stats [spec] [-watch MS]      statistics (spec: tm:, tm:rpl_received, empty: all)
-  events [topic...]             follow events (registration dialog destination security sip bridge)
+  events [-resume EPOCH:SEQ] [topic...]   follow events (registration dialog destination security sip bridge)
   calls                         calls in progress (dialog module)
   bridge <a> <b> [proxy]        call a, then b, and join them (b2bua module)
   move <id> <a|b> <target>      replace a party of a bridge
@@ -163,7 +164,10 @@ func main() {
 		_ = fs.Parse(args)
 		err = stats(c, pb.NewStatsClient(conn), spec, uint32(*watch))
 	case "events":
-		err = events(c, pb.NewEventsClient(conn), args)
+		fs := flag.NewFlagSet("events", flag.ExitOnError)
+		resume := fs.String("resume", "", "first the events after this one (EPOCH:SEQ, as printed)")
+		_ = fs.Parse(args)
+		err = events(c, pb.NewEventsClient(conn), fs.Args(), *resume)
 	case "calls":
 		var r *pb.ListCallsResponse
 		r, err = pb.NewCallsClient(conn).List(c, &pb.ListCallsRequest{})
@@ -229,8 +233,13 @@ func stats(c context.Context, s pb.StatsClient, spec string, watch uint32) error
 	}
 }
 
-func events(c context.Context, e pb.EventsClient, names []string) error {
+func events(c context.Context, e pb.EventsClient, names []string, resume string) error {
 	req := &pb.SubscribeRequest{}
+	if resume != "" {
+		if _, err := fmt.Sscanf(resume, "%d:%d", &req.Epoch, &req.ResumeAfter); err != nil {
+			return fmt.Errorf("-resume EPOCH:SEQ: %w", err)
+		}
+	}
 	for _, n := range names {
 		t, ok := topics[n]
 		if !ok {
@@ -252,6 +261,13 @@ func events(c context.Context, e pb.EventsClient, names []string) error {
 		}
 		if ev.Dropped > 0 {
 			fmt.Printf("(lost %d events: reading too slowly)\n", ev.Dropped)
+		}
+		if ev.Gap {
+			fmt.Println("(events may be missing before this one: resync with regs / calls)")
+		}
+		// EPOCH:SEQ is what -resume takes to carry on after this event.
+		if ev.Seq > 0 {
+			fmt.Printf("[%d:%d] ", ev.Epoch, ev.Seq)
 		}
 		switch k := ev.Kind.(type) {
 		case *pb.Event_Registration:

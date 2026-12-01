@@ -7,6 +7,7 @@
     ./ferrosipctl.py stats tm: --watch 5000
     ./ferrosipctl.py events registration dialog bridge
     ./ferrosipctl.py events sip --call-id a84b4c76e66710
+    ./ferrosipctl.py events registration --resume 1796136775332:1042
     ./ferrosipctl.py bridge sip:agent7@pbx.example.com sip:+15551234567@pbx.example.com
     ./ferrosipctl.py move 1 b sip:supervisor@pbx.example.com
     ./ferrosipctl.py end 1
@@ -82,9 +83,17 @@ TOPICS = {
 
 def cmd_events(ch, a):
     req = pb.SubscribeRequest(topics=[TOPICS[t] for t in a.topics], trace=pb.TraceFilter(call_id=a.call_id or ""))
+    if a.resume:
+        epoch, seq = a.resume.split(":")
+        req.epoch, req.resume_after = int(epoch), int(seq)
     for ev in rpc.EventsStub(ch).Subscribe(req, metadata=auth()):
         if ev.dropped:
             print(f"(lost {ev.dropped} events: reading too slowly)")
+        if ev.gap:
+            print("(events may be missing before this one: resync with regs / calls)")
+        # epoch:seq is what --resume takes to carry on after this event.
+        if ev.seq:
+            print(f"[{ev.epoch}:{ev.seq}] ", end="")
         kind = ev.WhichOneof("kind")
         e = getattr(ev, kind)
         if kind == "sip":
@@ -136,6 +145,7 @@ def main():
     s = sub.add_parser("events", help="follow events")
     s.add_argument("topics", nargs="*", choices=sorted(TOPICS), help="none: all but sip")
     s.add_argument("--call-id", help="sip only: this Call-ID")
+    s.add_argument("--resume", metavar="EPOCH:SEQ", help="first the events after this one (as printed in [EPOCH:SEQ])")
     s.set_defaults(f=cmd_events)
     sub.add_parser("calls", help="calls in progress (dialog module)").set_defaults(f=cmd_calls)
     s = sub.add_parser("bridge", help="call a, then b, and join them (b2bua module)")

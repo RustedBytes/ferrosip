@@ -48,6 +48,7 @@ router_timeout = "500ms"
 | `tls_cert`, `tls_key` | empty | Server certificate and key (PEM): serve over TLS |
 | `tls_client_ca` | empty | Client certificates must chain to this CA (mutual TLS) |
 | `stream_buffer` | 1024 | Events queued per subscriber before new ones are dropped |
+| `replay_events` | 10000 | Last events kept for clients that resume a stream (see [Resuming](#resuming)); 0: none |
 | `router` | empty | URL of your `Router` service (`http://` or `https://`) |
 | `router_ca` | empty | The CA that signed an `https://` router's certificate (required for https) |
 | `router_timeout` | 1s | How long `grpc.decide` waits for the router |
@@ -194,10 +195,37 @@ grpcurl -plaintext -H "$H" -d '{"topics": ["TOPIC_SIP"], "trace": {"call_id": "a
   127.0.0.1:50051 ferrosip.v1.Events/Subscribe
 ```
 
-Events never slow SIP down. A topic nobody subscribes to costs one atomic
-load where it would be published. A subscriber that reads too slowly loses
+Events never slow SIP down. A subscriber that reads too slowly loses
 events once its `stream_buffer` is full, and the next event it gets says
-how many it lost (`dropped`).
+how many it lost (`dropped`). SIP messages (`TOPIC_SIP`) are only built
+while someone subscribes to them. The other topics are built and kept
+whenever the server listens, for resuming. They are a few events per
+registration or call, not per message.
+
+### Resuming
+
+A client that loses its connection, or restarts, can carry on where it
+left off, without missing events:
+
+- Every event except `TOPIC_SIP` messages has a `seq`: its position in
+  this run of ferrosip, from 1, in the order events happened. Its `epoch`
+  identifies the run.
+- ferrosip keeps the last `replay_events` of them.
+- To resume, subscribe with `resume_after` set to the last `seq` you
+  handled, and `epoch` set to its epoch. The events you missed come first
+  (with the times they happened), then the live ones.
+- If some of the missed events are no longer kept, or ferrosip restarted
+  (another epoch), you get every event still kept, and the first one has
+  `gap` set. Reconcile with `Registrations.List`, `Calls.List` or
+  `Bridges.List` then.
+
+```bash
+grpcurl -plaintext -H "$H" -d '{"topics": ["TOPIC_REGISTRATION"], "resume_after": 1042, "epoch": 1796136775332}' \
+  127.0.0.1:50051 ferrosip.v1.Events/Subscribe
+```
+
+Store the `seq` once an event is handled, not when it arrives. A client
+that crashes halfway then gets that event again.
 
 ## Routing decisions: `grpc.decide`
 

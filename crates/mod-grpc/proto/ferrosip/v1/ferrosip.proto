@@ -311,6 +311,14 @@ service Events {
   // Events of the chosen topics until the client cancels. A subscriber that
   // reads too slowly loses events rather than slowing SIP down: the next
   // event it gets says how many were dropped.
+  //
+  // Resuming: every event but TOPIC_SIP messages has a seq, numbered within
+  // one run of ferrosip (epoch), and ferrosip keeps the last ones (the
+  // module's replay_events). A client that reconnects with resume_after
+  // (the last seq it handled) and that epoch first gets the events it
+  // missed, then the live ones. If some are no longer kept, or ferrosip
+  // restarted (another epoch), it gets every event still kept, and the
+  // first one has gap set.
   rpc Subscribe(SubscribeRequest) returns (stream Event);
 }
 
@@ -331,6 +339,10 @@ message SubscribeRequest {
   repeated Topic topics = 1;
   // TOPIC_SIP only: keep the messages that match every non-empty field.
   TraceFilter trace = 2;
+  // Resume after this seq (0: live events only).
+  uint64 resume_after = 3;
+  // The epoch of resume_after (from the events received before).
+  uint64 epoch = 4;
 }
 
 message TraceFilter {
@@ -346,6 +358,14 @@ message Event {
   uint64 time_unix_ms = 1;
   // Events this subscriber lost (it read too slowly) just before this one.
   uint64 dropped = 2;
+  // Position of the event in this run of ferrosip, from 1, in the order
+  // events happened (0 for TOPIC_SIP messages, which are not kept).
+  uint64 seq = 3;
+  // This run of ferrosip: seq starts again when it changes.
+  uint64 epoch = 4;
+  // Resuming: events between resume_after and this one may be missing
+  // (no longer kept, or ferrosip restarted).
+  bool gap = 5;
   oneof kind {
     Registration registration = 10;
     Dialog dialog = 11;

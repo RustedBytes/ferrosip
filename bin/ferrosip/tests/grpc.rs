@@ -216,6 +216,7 @@ async fn grpc_control_events_health_and_decide() {
     let req = pb::SubscribeRequest {
         topics: vec![pb::Topic::Registration.into(), pb::Topic::Sip.into()],
         trace: Some(pb::TraceFilter { call_id: "grpc-reg-1".into(), ..Default::default() }),
+        ..Default::default()
     };
     let mut stream = events.subscribe(with_token(req)).await.unwrap().into_inner();
     let caller = udp();
@@ -282,6 +283,29 @@ async fn grpc_control_events_health_and_decide() {
     }
     assert_eq!(gone.stats[0].delta, -1, "the change since the previous snapshot");
     drop(watch);
+
+    // Events resume: a client that reconnects gets what it missed.
+    let regs_only = || pb::SubscribeRequest { topics: vec![pb::Topic::Registration.into()], ..Default::default() };
+    let mut s1 = events.subscribe(with_token(regs_only())).await.unwrap().into_inner();
+    let reg_again = |call_id: &'static str| {
+        let c = std::sync::Arc::new(caller.try_clone().unwrap());
+        tokio::task::spawn_blocking(move || {
+            c.send_to(&register(&c, call_id), proxy).unwrap();
+            recv(&c)
+        })
+    };
+    assert!(reg_again("grpc-reg-2").await.unwrap().starts_with("SIP/2.0 200 "));
+    let last = s1.message().await.unwrap().unwrap();
+    assert!(last.seq > 0 && last.epoch > 0 && !last.gap, "{last:?}");
+    drop(s1);
+    assert!(reg_again("grpc-reg-3").await.unwrap().starts_with("SIP/2.0 200 "), "while the client is away");
+    let req = pb::SubscribeRequest { resume_after: last.seq, epoch: last.epoch, ..regs_only() };
+    let mut s2 = events.subscribe(with_token(req)).await.unwrap().into_inner();
+    let missed = tokio::time::timeout(Duration::from_secs(5), s2.message()).await.expect("the missed event").unwrap().unwrap();
+    let Some(pb::event::Kind::Registration(r)) = &missed.kind else { panic!("{missed:?}") };
+    assert_eq!((r.call_id.as_str(), missed.gap, missed.epoch), ("grpc-reg-3", false, last.epoch));
+    assert!(missed.seq > last.seq);
+    drop(s2);
 
     // grpc.decide: relayed where the router says, rewritten as it says.
     let c = std::sync::Arc::new(caller.try_clone().unwrap());

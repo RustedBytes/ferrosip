@@ -126,6 +126,17 @@ try:
     check(register(1).startswith("SIP/2.0 200"), "REGISTER answered")
     line = ev.stdout.readline()
     check("registration" in line and "alice" in line and "ADDED" in line, f"events: {line.strip()}")
+    ev.kill()
+
+    # Resume: a refresh while the client is away comes first on reconnect.
+    mark = re.match(r"\[(\d+:\d+)\] ", line)
+    check(mark is not None, "events carry [EPOCH:SEQ]")
+    check(register(2).startswith("SIP/2.0 200"), "REGISTER refreshed while away")
+    ev = subprocess.Popen(CLIENT + ["events", "--resume", mark.group(1), "registration"], env=cenv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, cwd=f"{EX}/python")
+    procs.append(ev)
+    line = ev.stdout.readline()
+    check("REFRESHED" in line and "alice" in line, f"resumed: {line.strip()}")
+    ev.kill()
 
     rc, out = ctl("regs")
     check(rc == 0 and "alice" in out and f"sip:alice@{at}" in out and "example-phone" in out, "regs:\n" + out)

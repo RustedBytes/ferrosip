@@ -534,7 +534,8 @@ router = "http://127.0.0.1:50052"   # for grpc.decide
 - **Events:** a stream of registrations, dialog states, destinations
   going up or down, `pike` blocks, bridges, and SIP messages filtered by Call-ID,
   method or address. A slow subscriber loses events and is told how many.
-  It never slows SIP down.
+  It never slows SIP down. A client that reconnects resumes where it left
+  off (`resume_after`): the events it missed come first.
 - **Health and reflection:** `grpc.health.v1` and `grpcurl` without the
   `.proto`.
 - **`await grpc.decide(context)`:** your own `Router` service picks the

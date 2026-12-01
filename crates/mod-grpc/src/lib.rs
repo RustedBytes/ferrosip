@@ -81,6 +81,7 @@ pub struct Grpc {
     params: Mutex<Params>,
     router_timeout_ms: AtomicU64,
     stream_buffer: AtomicUsize,
+    replay_events: AtomicUsize,
     rt: OnceLock<Runtime>,
     router: OnceLock<pb::router_client::RouterClient<Channel>>,
     rpc: OnceLock<Arc<sip_core::rpc::RpcTable>>,
@@ -94,6 +95,7 @@ impl Default for Grpc {
             params: Mutex::default(),
             router_timeout_ms: AtomicU64::new(1000),
             stream_buffer: AtomicUsize::new(1024),
+            replay_events: AtomicUsize::new(10_000),
             rt: OnceLock::new(),
             router: OnceLock::new(),
             rpc: OnceLock::new(),
@@ -180,7 +182,10 @@ impl Grpc {
         let stats = pb::stats_server::StatsServer::with_interceptor(stats::StatsSvc, auth.clone());
         let bridges = pb::bridges_server::BridgesServer::with_interceptor(bridges::BridgesSvc { rpc: rpc.clone() }, auth.clone());
         let control = pb::control_server::ControlServer::with_interceptor(control::ControlSvc { rpc }, auth.clone());
-        let events = pb::events_server::EventsServer::with_interceptor(events::EventsSvc { buffer: self.stream_buffer.load(Ordering::Relaxed) }, auth);
+        let events = pb::events_server::EventsServer::with_interceptor(
+            events::EventsSvc { buffer: self.stream_buffer.load(Ordering::Relaxed), hub: events::Hub::start(self.replay_events.load(Ordering::Relaxed)) },
+            auth,
+        );
         let router = builder
             .add_service(health_svc)
             .add_service(reflection)
@@ -255,6 +260,7 @@ impl Module for Grpc {
             p("tls_key", Ty::Str, "", "Server private key (PEM)"),
             p("tls_client_ca", Ty::Str, "", "CA (PEM) client certificates must chain to: mutual TLS"),
             p("stream_buffer", Ty::Int { min: 1, max: 1_000_000 }, "1024", "Events queued per subscriber before new ones are dropped"),
+            p("replay_events", Ty::Int { min: 0, max: 1_000_000 }, "10000", "Last events kept for clients that resume a stream (resume_after); 0: none"),
             p("router", Ty::Str, "", "URL of your ferrosip.v1.Router service for grpc.decide (http:// or https://)"),
             p("router_ca", Ty::Str, "", "CA (PEM) that signed an https:// router's certificate"),
             p("router_timeout", Ty::Duration(Unit::Ms), "1s", "How long grpc.decide waits for the router"),
@@ -274,6 +280,7 @@ impl Module for Grpc {
             "router" => p.router = v.str()?.to_string(),
             "router_ca" => p.router_ca = v.str()?.to_string(),
             "stream_buffer" => self.stream_buffer.store(usize::try_from(n(v)?.max(1)).unwrap_or(usize::MAX), Ordering::Relaxed),
+            "replay_events" => self.replay_events.store(usize::try_from(n(v)?).unwrap_or(usize::MAX), Ordering::Relaxed),
             "router_timeout" => self.router_timeout_ms.store(n(v)?.max(1), Ordering::Relaxed),
             _ => return Err(format!("grpc: unknown parameter {name:?}")),
         }

@@ -315,7 +315,7 @@ async fn bridges_connect_move_and_end_calls() {
     let ch = tonic::transport::Endpoint::from_shared(format!("http://127.0.0.1:{grpc}")).unwrap().connect().await.unwrap();
     let mut bridges = pb::bridges_client::BridgesClient::new(ch.clone());
     let mut events = pb::events_client::EventsClient::new(ch)
-        .subscribe(pb::SubscribeRequest { topics: vec![pb::Topic::Bridge.into()], trace: None })
+        .subscribe(pb::SubscribeRequest { topics: vec![pb::Topic::Bridge.into()], ..Default::default() })
         .await
         .unwrap()
         .into_inner();
@@ -443,7 +443,7 @@ async fn bridges_reach_phones_registered_here() {
     let ch = tonic::transport::Endpoint::from_shared(format!("http://127.0.0.1:{grpc}")).unwrap().connect().await.unwrap();
     let mut bridges = pb::bridges_client::BridgesClient::new(ch.clone());
     let mut events = pb::events_client::EventsClient::new(ch)
-        .subscribe(pb::SubscribeRequest { topics: vec![pb::Topic::Bridge.into()], trace: None })
+        .subscribe(pb::SubscribeRequest { topics: vec![pb::Topic::Bridge.into()], ..Default::default() })
         .await
         .unwrap()
         .into_inner();
