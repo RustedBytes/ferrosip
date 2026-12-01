@@ -527,6 +527,10 @@ router = "http://127.0.0.1:50052"   # for grpc.decide
   through the dialog module.
 - **Bridges:** calls ferrosip sets up between two parties and stays in:
   connect, move either party, end (the `b2bua` module).
+- **Registrations:** the location table, typed: list AoRs and their
+  contacts, remove an AoR.
+- **Stats:** every statistic once, or as a stream of snapshots, with each
+  value's change since the previous one.
 - **Events:** a stream of registrations, dialog states, destinations
   going up or down, `pike` blocks, bridges, and SIP messages filtered by Call-ID,
   method or address. A slow subscriber loses events and is told how many.

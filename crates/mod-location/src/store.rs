@@ -561,6 +561,8 @@ impl Module for Usrloc {
                 "path": c.path.as_ref().map(|p| String::from_utf8_lossy(p).into_owned()),
                 "cflags": c.cflags,
                 "ruid": c.ruid,
+                "instance": c.instance.as_ref().map(|i| String::from_utf8_lossy(i).into_owned()),
+                "reg_id": c.reg_id,
             })
         };
         let me = self.clone();

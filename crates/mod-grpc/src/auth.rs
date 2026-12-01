@@ -1,5 +1,5 @@
 //! Who may do what: the admin `token` may call everything; the
-//! `read_token` may only watch (`Events`, `Calls.List`, `Bridges.List`,
+//! `read_token` may only watch (`Events`, `Stats`, the `List` methods,
 //! `Control.ListMethods`) and run commands that only read.
 //!
 //! A command counts as read-only when every word of its name after the

@@ -353,7 +353,7 @@ config error.
 
 | Command | Description |
 |---|---|
-| `ul.dump` | All AoRs with their unexpired contacts: `contact`, `expires` (remaining seconds), `q`, `callid`, `cseq`, `received`, `user_agent`, `path`, `cflags`, `ruid`. |
+| `ul.dump` | All AoRs with their unexpired contacts: `contact`, `expires` (remaining seconds), `q`, `callid`, `cseq`, `received`, `user_agent`, `path`, `cflags`, `ruid`, `instance` (RFC 5626 +sip.instance), `reg_id`. |
 | `ul.lookup location <aor>` | Contacts of one AoR. The table name may be omitted. Error `AoR not found` if it has none. |
 | `ul.rm location <aor>` | Removes all contacts of an AoR and returns how many were removed. |
 

@@ -6,6 +6,7 @@ The `grpc` [module](../../docs/glossary.md#module) is ferrosip's
 - list, hang up, transfer and originate calls;
 - set up calls between two parties that ferrosip stays in, and move or end
   them;
+- list and remove registrations, and read statistics once or as a stream;
 - follow registrations, calls and destination health as a live stream,
   instead of polling;
 - let a service of your own decide where calls go.
@@ -17,6 +18,8 @@ The API is [`proto/ferrosip/v1/ferrosip.proto`](proto/ferrosip/v1/ferrosip.proto
 | `ferrosip.v1.Control` | ferrosip | `Call(method, params_json)`: every [RPC](../../docs/glossary.md#rpc) command `ferroctl` can send; `ListMethods` |
 | `ferrosip.v1.Calls` | ferrosip | `List`, `Hangup`, `Transfer`, `Originate`: call control (needs the dialog module) |
 | `ferrosip.v1.Bridges` | ferrosip | `Create`, `List`, `Move`, `End`: third-party call control (needs the b2bua module) |
+| `ferrosip.v1.Registrations` | ferrosip | `List`, `Remove`: the location table (needs usrloc) |
+| `ferrosip.v1.Stats` | ferrosip | `Get`, `Watch`: statistics, once or every interval |
 | `ferrosip.v1.Events` | ferrosip | `Subscribe(topics)`: a stream of events |
 | `grpc.health.v1.Health` | ferrosip | Health checks, for load balancers and Kubernetes probes |
 | `grpc.reflection.v1` | ferrosip | Server reflection: `grpcurl` works without the `.proto` |
@@ -38,7 +41,7 @@ router_timeout = "500ms"
 | Parameter | Default | Meaning |
 |---|---|---|
 | `listen` | empty | `ip:port` of the gRPC server. Empty: no server (only the `router` client) |
-| `token` | empty | Admin bearer token: every `Control`, `Calls`, `Bridges` and `Events` call must send it (or `read_token`). Empty: no check |
+| `token` | empty | Admin bearer token: every call (except health and reflection) must send it, or `read_token`. Empty: no check |
 | `read_token` | empty | Read-only bearer token (needs `token`, and must differ from it): see [Security](#security) |
 | `tls_cert`, `tls_key` | empty | Server certificate and key (PEM): serve over TLS |
 | `tls_client_ca` | empty | Client certificates must chain to this CA (mutual TLS) |
@@ -127,6 +130,45 @@ grpcurl -plaintext -H "$H" -d '{"a": "sip:agent7@pbx.example.com", "b": "sip:+15
 grpcurl -plaintext -H "$H" -d '{"id": 1, "party": "PARTY_CALLEE", "target": "sip:supervisor@pbx.example.com"}' \
   127.0.0.1:50051 ferrosip.v1.Bridges/Move
 grpcurl -plaintext -H "$H" -d '{"id": 1}' 127.0.0.1:50051 ferrosip.v1.Bridges/End
+```
+
+## Registrations
+
+The location table, typed: each AoR with its contacts (URI, seconds left,
+q, Call-ID, CSeq, where the REGISTER came from, User-Agent, Path,
+`+sip.instance`, reg-id, ruid).
+
+| Method | What it does | RPC command |
+|---|---|---|
+| `List(aor)` | Every AoR, or only `aor` (an unknown one gives an empty list) | `ul.dump`, `ul.lookup` |
+| `Remove(aor)` | Remove every contact of `aor`; returns how many. `NOT_FOUND`: it had none | `ul.rm` |
+
+AoRs are written as the location table keys them: `alice`, or
+`alice@example.com` with `use_domain`. Without usrloc, both methods return
+`FAILED_PRECONDITION`. Changes as they happen are `TOPIC_REGISTRATION`
+events.
+
+```bash
+grpcurl -plaintext -H "$H" -d '{"aor": "alice@example.com"}' 127.0.0.1:50051 ferrosip.v1.Registrations/List
+```
+
+## Stats
+
+The statistics `ferroctl stats.get_statistics` shows: every module's
+counters and gauges.
+
+- `Get(spec)` returns them now.
+- `Watch(spec, interval_ms)` streams a snapshot every interval (default
+  1000 ms, at least 100). Each value comes with `delta`, its change since
+  the previous snapshot, so a counter's rate needs no bookkeeping in the
+  client.
+- `spec` is `tm:` (a group), `tm:rpl_received` (one), a bare name (in any
+  group), or empty (every statistic).
+- `counter` tells a counter, which only goes up until reset, from a gauge,
+  which is a current value.
+
+```bash
+grpcurl -plaintext -H "$H" -d '{"spec": "tm:", "interval_ms": 5000}' 127.0.0.1:50051 ferrosip.v1.Stats/Watch
 ```
 
 ## Events
@@ -228,7 +270,7 @@ Two tokens give two roles:
 | Role | Token | May call |
 |---|---|---|
 | admin | `token` | everything |
-| read-only | `read_token` | `Events.Subscribe`, `Calls.List`, `Bridges.List`, `Control.ListMethods`, and `Control.Call` of read-only commands |
+| read-only | `read_token` | `Events.Subscribe`, `Stats`, `Calls.List`, `Bridges.List`, `Registrations.List`, `Control.ListMethods`, and `Control.Call` of read-only commands |
 
 Anything else with the read-only token gets `PERMISSION_DENIED`. A command
 counts as read-only when every word of its name after the module is a

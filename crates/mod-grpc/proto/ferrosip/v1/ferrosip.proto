@@ -1,9 +1,9 @@
 // ferrosip's gRPC API, version 1.
 //
-// ferrosip serves Control, Calls, Bridges and Events (loadmodule "grpc",
-// `listen`). Router is the other way round: you implement it, and the
-// routing script asks it for a decision with `await grpc.decide(…)` (the
-// module's `router` URL).
+// ferrosip serves Control, Calls, Bridges, Registrations, Stats and Events
+// (loadmodule "grpc", `listen`). Router is the other way round: you
+// implement it, and the routing script asks it for a decision with
+// `await grpc.decide(…)` (the module's `router` URL).
 //
 // Compatibility: fields and RPCs are only ever added to ferrosip.v1;
 // anything that has to change incompatibly goes into ferrosip.v2.
@@ -204,6 +204,104 @@ message EndRequest {
 }
 
 message EndResponse {}
+
+// ---------------------------------------------------------------------------
+// Registrations: the location table (needs usrloc). Changes as they happen
+// are TOPIC_REGISTRATION events.
+// ---------------------------------------------------------------------------
+
+service Registrations {
+  // Registered AoRs and their contacts (all, or one AoR).
+  rpc List(ListRegistrationsRequest) returns (ListRegistrationsResponse);
+  // Remove every contact of an AoR. NOT_FOUND: it has none.
+  rpc Remove(RemoveRegistrationRequest) returns (RemoveRegistrationResponse);
+}
+
+message ListRegistrationsRequest {
+  // Only this AoR (e.g. "alice@example.com", as the location table keys
+  // it); empty: every AoR.
+  string aor = 1;
+}
+
+message Contact {
+  string uri = 1;
+  // Seconds left.
+  uint32 expires_secs = 2;
+  // q-value 0..1; absent when the contact gave none.
+  optional double q = 3;
+  string call_id = 4;
+  uint32 cseq = 5;
+  // Where the REGISTER came from, e.g. "udp:192.0.2.1:5060".
+  string received = 6;
+  string user_agent = 7;
+  // Path header (RFC 3327); empty: none.
+  string path = 8;
+  // RFC 5626 +sip.instance and reg-id (empty / 0 when absent).
+  string instance = 9;
+  uint32 reg_id = 10;
+  // Unique id of the binding, kept across refreshes.
+  string ruid = 11;
+}
+
+message AorContacts {
+  string aor = 1;
+  repeated Contact contacts = 2;
+}
+
+message ListRegistrationsResponse {
+  repeated AorContacts aors = 1;
+}
+
+message RemoveRegistrationRequest {
+  string aor = 1;
+}
+
+message RemoveRegistrationResponse {
+  // Contacts removed.
+  uint32 removed = 1;
+}
+
+// ---------------------------------------------------------------------------
+// Stats: the statistics (what `ferroctl stats.get_statistics` shows), once
+// or as a stream.
+// ---------------------------------------------------------------------------
+
+service Stats {
+  // The statistics matching spec, now.
+  rpc Get(GetStatsRequest) returns (StatsSnapshot);
+  // A snapshot every interval until the client cancels; each value comes
+  // with its change since the previous snapshot.
+  rpc Watch(WatchStatsRequest) returns (stream StatsSnapshot);
+}
+
+message GetStatsRequest {
+  // "group:" (e.g. "tm:"), "group:name", a bare name (any group), or empty
+  // (every statistic).
+  string spec = 1;
+}
+
+message WatchStatsRequest {
+  // As in GetStatsRequest.
+  string spec = 1;
+  // Milliseconds between snapshots; 0: 1000. At least 100.
+  uint32 interval_ms = 2;
+}
+
+message Stat {
+  string group = 1;
+  string name = 2;
+  int64 value = 3;
+  // A counter only goes up (until reset); otherwise a gauge (a current value).
+  bool counter = 4;
+  // Change since the previous snapshot of the stream (0 in the first one
+  // and from Get).
+  int64 delta = 5;
+}
+
+message StatsSnapshot {
+  uint64 time_unix_ms = 1;
+  repeated Stat stats = 2;
+}
 
 // ---------------------------------------------------------------------------
 // Events: what happens, as it happens.

@@ -252,6 +252,37 @@ async fn grpc_control_events_health_and_decide() {
     assert_eq!(r.contact, format!("sip:alice@{}", caller.local_addr().unwrap()));
     drop(stream);
 
+    // Registrations: the same contact, typed; the read-only token may list,
+    // not remove.
+    let mut regs = pb::registrations_client::RegistrationsClient::new(ch.clone());
+    let all = regs.list(bearer(pb::ListRegistrationsRequest::default(), READ_TOKEN)).await.unwrap().into_inner().aors;
+    let alice = all.iter().find(|a| a.aor == "alice").expect("alice is registered");
+    let c0 = &alice.contacts[0];
+    assert_eq!((c0.uri.clone(), c0.call_id.as_str(), c0.cseq), (format!("sip:alice@{}", caller.local_addr().unwrap()), "grpc-reg-1", 1));
+    assert!(c0.expires_secs > 290 && c0.expires_secs <= 300 && !c0.ruid.is_empty(), "{c0:?}");
+    let one = regs.list(with_token(pb::ListRegistrationsRequest { aor: "alice".into() })).await.unwrap().into_inner().aors;
+    assert_eq!((one.len(), one[0].contacts.len()), (1, 1));
+    assert!(regs.list(with_token(pb::ListRegistrationsRequest { aor: "nobody".into() })).await.unwrap().into_inner().aors.is_empty());
+    let rm = |aor: &str| pb::RemoveRegistrationRequest { aor: aor.into() };
+    assert_eq!(regs.remove(bearer(rm("alice"), READ_TOKEN)).await.unwrap_err().code(), tonic::Code::PermissionDenied);
+
+    // Stats: the registration counted, once and as a stream.
+    let mut stats = pb::stats_client::StatsClient::new(ch.clone());
+    let snap = stats.get(bearer(pb::GetStatsRequest { spec: "usrloc:".into() }, READ_TOKEN)).await.unwrap().into_inner();
+    let users = snap.stats.iter().find(|x| x.name == "registered_users").expect("usrloc:registered_users");
+    assert_eq!((users.value, users.counter), (1, false));
+    let mut watch = stats.watch(with_token(pb::WatchStatsRequest { spec: "usrloc:registered_users".into(), interval_ms: 100 })).await.unwrap().into_inner();
+    let first = watch.message().await.unwrap().unwrap();
+    assert_eq!((first.stats.len(), first.stats[0].value), (1, 1));
+    assert_eq!(regs.remove(with_token(rm("alice"))).await.unwrap().into_inner().removed, 1);
+    assert_eq!(regs.remove(with_token(rm("alice"))).await.unwrap_err().code(), tonic::Code::NotFound);
+    let mut gone = watch.message().await.unwrap().unwrap();
+    while gone.stats[0].value != 0 {
+        gone = watch.message().await.unwrap().unwrap();
+    }
+    assert_eq!(gone.stats[0].delta, -1, "the change since the previous snapshot");
+    drop(watch);
+
     // grpc.decide: relayed where the router says, rewritten as it says.
     let c = std::sync::Arc::new(caller.try_clone().unwrap());
     let callee = std::sync::Arc::new(callee);
