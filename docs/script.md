@@ -35,7 +35,8 @@ event_route[dispatcher:dst-down] { log("gateway $ru down"); }
   `(str)` casts. `+` is typed by its left operand
   (integer add, string concatenation), and so is `==` (`5 == "05"` is
   numeric, `"05" == 5` compares strings; `5 == "abc"` fails, taking the
-  else branch), as in Kamailio. An unset value
+  else branch), as in Kamailio. `< > <= >=` always compare numbers
+  (`"10" < "9"` is false). An unset value
   (`$null`: a missing header, AVP or table key) compares as `""` or `0`,
   whichever the other side is (Kamailio's rule), so `$avp(x) == $null` is
   also true when it holds `""`; `defined $avp(x)` is only false when it is

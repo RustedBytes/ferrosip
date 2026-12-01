@@ -189,12 +189,13 @@ writes stdout.
     strings (`"05" == 5` is false). `$null` (unset) takes the other side's
     type: it equals `""`, `0` and `$null`. `defined x` is false only when x
     is unset.
-  - An integer compared with a non-number (`5 == "abc"`) fails, and an
+  - An integer compared with a non-number (`5 == "abc"`, `"abc" < 5`) fails, and an
     error is logged: an `if` takes its else branch (for `!=` too), a
     `while` stops, a `switch` goes to `default`, an assignment changes
     nothing. The route goes on.
-  - `< > <= >=` are numeric when one side is an integer, and a string
-    comparison otherwise.
+  - `< > <= >=` always compare numbers, as in Kamailio: `"10" < "9"` is
+    false; `$null` and `""` are 0, `0x` hex is read; a non-number
+    (`"abc" < 5`) fails like `5 == "abc"`.
   - `+` is typed by its left operand: integer add or string concatenation.
     `$null + x` gives `x`.
   - Division or modulo by zero yields 0.

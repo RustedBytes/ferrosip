@@ -114,9 +114,9 @@ fn string_and_number_coercions() {
         ("defined \"\"", "1"),
         ("defined 0", "1"),
         ("!defined $null", "1"),
-        ("\"10\" < \"9\"", "1"),
+        ("\"10\" < \"9\"", "0"),
         ("\"10\" < 9", "0"),
-        ("\"b\" > \"a\"", "1"),
+        ("\"-3\" < \"2\"", "1"),
         ("\"7\" - 2", "5"),
         ("\"x\" * 3", "0"),
         ("5 / 0", "0"),
@@ -192,8 +192,10 @@ fn a_failed_comparison_is_neither_true_nor_false() {
         $var(r) = $var(n) == $var(s);
         note("r $var(r)");
         if ("5" == $var(n) && $var(n) == "05" && "05" != $var(n)) { note("left decides"); }
+        if ($var(s) < 9) { note("lt"); } else { note("lt: else"); }
+        if ($var(s) >= 9) { note("ge"); } else { note("ge: else"); }
     }"#);
-    assert_eq!(got, ["eq: else", "ne: else", "not: else", "default", "r 7", "left decides"]);
+    assert_eq!(got, ["eq: else", "ne: else", "not: else", "default", "r 7", "left decides", "lt: else", "ge: else"]);
 }
 
 /// An empty AVP equals `$null` (Kamailio); `defined` tells them apart.

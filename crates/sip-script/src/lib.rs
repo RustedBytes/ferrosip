@@ -751,7 +751,7 @@ impl Engine {
             }
             CExpr::Bin(op, a, b) => {
                 let (x, y) = (self.eval(a, ctx)?, self.eval(b, ctx)?);
-                if matches!(op, BinOp::Eq | BinOp::Ne) && equal(&x, &y).is_none() {
+                if fails(*op, &x, &y) {
                     sip_core::elog!("script: comparing {x} with {y:?}: not a number, the expression fails");
                     return Err(Flow::Eval);
                 }
@@ -771,11 +771,38 @@ fn equal(x: &Val, y: &Val) -> Option<bool> {
     Some(match (x, y) {
         (Val::Null, Val::Int(b)) => *b == 0,
         (Val::Null, v) => v.as_str().is_empty(),
-        (Val::Int(a), Val::Null) => *a == 0,
-        (Val::Int(a), Val::Str(b)) if b.is_empty() => *a == 0,
-        (Val::Int(a), b) => *a == b.as_int()?,
+        (Val::Int(a), b) => *a == int_of(b)?,
         _ => x.as_str() == y.as_str(),
     })
+}
+
+/// A value as Kamailio's `rval_get_long` sees it: `$null` and "" are 0, a
+/// string must be a (decimal or 0x hex) number, else `None` (the
+/// expression fails).
+fn int_of(v: &Val) -> Option<i64> {
+    match v {
+        Val::Null => Some(0),
+        Val::Int(i) => Some(*i),
+        Val::Str(s) => {
+            let t = s.trim();
+            let (neg, d) = t.strip_prefix('-').map_or((false, t.strip_prefix('+').unwrap_or(t)), |d| (true, d));
+            let n = match d.strip_prefix("0x").or_else(|| d.strip_prefix("0X")) {
+                Some(h) => i64::from_str_radix(h, 16).ok()?,
+                None if t.is_empty() => 0,
+                None => d.parse::<i64>().ok()?,
+            };
+            Some(if neg { n.wrapping_neg() } else { n })
+        }
+    }
+}
+
+/// Whether `op` on these values fails (Kamailio: `5 == "abc"`, `"abc" < 5`).
+fn fails(op: BinOp, x: &Val, y: &Val) -> bool {
+    match op {
+        BinOp::Eq | BinOp::Ne => equal(x, y).is_none(),
+        BinOp::Lt | BinOp::Gt | BinOp::Le | BinOp::Ge => int_of(x).is_none() || int_of(y).is_none(),
+        _ => false,
+    }
 }
 
 /// A route's `return(n)` code. Kamailio's are C `int`s: an out-of-range value
@@ -786,14 +813,8 @@ fn return_code(v: i64) -> i32 {
 }
 
 fn binop(op: BinOp, x: Val, y: Val) -> Val {
-    let ints = || match (&x, &y) {
-        (Val::Int(_), _) | (_, Val::Int(_)) => x.as_int().zip(y.as_int()),
-        _ => None,
-    };
-    let cmp = || match ints() {
-        Some((a, b)) => a.cmp(&b),
-        None => x.as_str().cmp(&y.as_str()),
-    };
+    // < > <= >= are always numeric (Kamailio); a non-number fails before.
+    let cmp = || int_of(&x).unwrap_or(0).cmp(&int_of(&y).unwrap_or(0));
     let b = |v: bool| Val::Int(i64::from(v));
     let (a, c) = (x.as_int().unwrap_or(0), y.as_int().unwrap_or(0));
     match op {
@@ -1220,7 +1241,11 @@ mod tests {
         assert_eq!(binop(BinOp::Add, Val::Null, Val::Int(1)), Val::Int(1), "$null + 1 counts");
         assert_eq!(binop(BinOp::Add, Val::Int(1), s("2")), Val::Int(3), "left int adds");
         assert_eq!(binop(BinOp::Lt, s("10"), Val::Int(9)), Val::Int(0), "numeric when an int is involved");
-        assert_eq!(binop(BinOp::Lt, s("10"), s("9")), Val::Int(1), "string order otherwise");
+        assert_eq!(binop(BinOp::Lt, s("10"), s("9")), Val::Int(0), "numeric, strings too (Kamailio)");
+        assert_eq!(binop(BinOp::Lt, Val::Null, Val::Int(5)), Val::Int(1), "unset is 0");
+        assert_eq!(binop(BinOp::Gt, s("0x10"), s("15")), Val::Int(1), "hex");
+        assert!(fails(BinOp::Lt, &s("abc"), &Val::Int(5)) && fails(BinOp::Ge, &Val::Int(5), &s("b")));
+        assert!(!fails(BinOp::Lt, &s(""), &s(" 7")));
         assert_eq!(binop(BinOp::Div, Val::Int(1), Val::Int(0)), Val::Int(0));
         // i64::MIN / -1 overflows: it wraps (like + - *) instead of panicking.
         assert_eq!(binop(BinOp::Div, Val::Int(i64::MIN), Val::Int(-1)), Val::Int(i64::MIN));
