@@ -336,6 +336,7 @@ fn open(url: &str) -> Result<Arc<dyn DbConn>, DbError> {
 
 /// Split ferrosip's own query parameters off a URL (they are not the
 /// driver's): returns the URL without `keys`, and their values.
+#[cfg(any(feature = "sqlite", feature = "mysql", feature = "postgres"))]
 pub(crate) fn take_params(url: &str, keys: &[&str]) -> (String, std::collections::HashMap<String, String>) {
     let Some((base, q)) = url.split_once('?') else { return (url.to_string(), std::collections::HashMap::default()) };
     let mut taken = std::collections::HashMap::new();
@@ -356,6 +357,7 @@ pub(crate) fn take_params(url: &str, keys: &[&str]) -> (String, std::collections
 
 /// A URL query value with `%XX` escapes decoded (a malformed escape stays
 /// as written).
+#[cfg(any(feature = "sqlite", feature = "mysql", feature = "postgres"))]
 fn percent_decode(v: &str) -> String {
     let mut out = Vec::with_capacity(v.len());
     let mut b = v.as_bytes().iter();

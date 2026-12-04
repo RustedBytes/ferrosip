@@ -111,6 +111,7 @@ impl<C> Pool<C> {
     }
 
     /// Seeded with the connection opened to validate the URL.
+    #[cfg(feature = "mysql")]
     fn with(max: usize, first: C) -> Self {
         let p = Self::new(max);
         p.lock().open = 1;
