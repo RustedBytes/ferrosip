@@ -546,7 +546,7 @@ fn ifexp(e: &str, defines: &HashMap<String, String>) -> Result<bool, String> {
 }
 
 /// `name = value` at the top level (not `==`, not a route or keyword line).
-fn core_param(t: &str, at: &str) -> Option<CoreParam> {
+pub(crate) fn core_param(t: &str, at: &str) -> Option<CoreParam> {
     let n_end = t.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '.'))?;
     let (name, rest) = t.split_at_checked(n_end)?;
     if !name.starts_with(|c: char| c.is_ascii_alphabetic()) {

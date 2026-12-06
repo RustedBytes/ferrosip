@@ -77,6 +77,13 @@ struct State {
 fn reindent(src: &str) -> String {
     let mut out = String::with_capacity(src.len().saturating_add(src.len() / 8));
     let mut st = State::default();
+    // Two views of the text must keep their tokens (see `same_tokens`). The
+    // script view (`st`) is what the preprocessor hands the parser: it lifts
+    // top-level core parameters out whole, their values free text that opens
+    // no block, string or variable; it drives the indentation. The raw view
+    // lexes every line as written, core parameters included, so a token it
+    // sees run past a line (`c=$sht(a` … `)`) pins the lines it covers too.
+    let mut raw_view = State::default();
     let mut blank = false;
     let mut start: usize = 0;
     for line in src.split_inclusive('\n') {
@@ -84,11 +91,20 @@ fn reindent(src: &str) -> String {
         let end = start.saturating_add(raw.len());
         let line_start = start;
         start = start.saturating_add(line.len());
-        if st.pos > line_start {
+        raw_view.pos = raw_view.pos.max(line_start);
+        let raw_pinned = raw_view.pos > line_start;
+        scan(src, &mut raw_view, end);
+        let raw_runs_on = raw_view.pos > end;
+        let script_pinned = st.pos > line_start;
+        let core = !script_pinned && st.stack.is_empty() && crate::preprocess::core_param(raw.trim_start(), "").is_some();
+        if script_pinned || raw_pinned {
             // This line starts inside a token from an earlier line: keep it
             // exactly as written (trailing blanks too if the token goes on).
-            scan(src, &mut st, end);
-            out.push_str(if st.pos > end { raw } else { raw.trim_end() });
+            if !core {
+                st.pos = st.pos.max(line_start);
+                scan(src, &mut st, end);
+            }
+            out.push_str(if st.pos > end || raw_runs_on { raw } else { raw.trim_end() });
             out.push('\n');
             blank = false;
             continue;
@@ -103,6 +119,12 @@ fn reindent(src: &str) -> String {
             out.push('\n');
         }
         blank = false;
+        if core {
+            // Lifted out by the preprocessor: at the top level, as written.
+            out.push_str(if raw_runs_on { raw.trim_start() } else { code });
+            out.push('\n');
+            continue;
+        }
         // Blocks closed by the `}`s this line starts with ("} else {").
         let closing = code.chars().take_while(|&c| c == '}' || c == ' ' || c == '\t').filter(|&c| c == '}').count();
         let open = st.stack.len().saturating_sub(closing);
@@ -122,7 +144,7 @@ fn reindent(src: &str) -> String {
             out.push_str(INDENT);
         }
         // Trailing blanks belong to a token that continues on the next line.
-        out.push_str(if st.pos > end { code_from } else { code });
+        out.push_str(if st.pos > end || raw_runs_on { code_from } else { code });
         out.push('\n');
         if label && let Some(b) = st.stack.iter_mut().rev().find(|b| b.switch) {
             b.in_case = true;
@@ -235,6 +257,16 @@ mod tests {
         assert_eq!(format("lo =$va[\n").unwrap(), "lo =$va[\n");
         let src = "listen=udp:127.0.0.1:5060 advertise 1.2.3.4:5060\n  debug=2\nrequest_route {\nexit;\n}\n";
         assert_eq!(format(src).unwrap(), "listen=udp:127.0.0.1:5060 advertise 1.2.3.4:5060\ndebug=2\nrequest_route {\n    exit;\n}\n");
+        // The `{` and `$s[` in a value open no block or variable, so the
+        // string that the next line opens is still seen to span lines.
+        let src = "c={$s[t\nmodparam(\"]\", \"\",\"l\n\")\n";
+        assert_eq!(format(src).unwrap(), src);
+        // ... while lexed as written, a variable in a value can run on to
+        // the next line: that line, and the blank before it, are kept.
+        let src = "dc=r1d$sht(c=r1d$sht(p=>l) \np=>l) \n";
+        assert_eq!(format(src).unwrap(), "dc=r1d$sht(c=r1d$sht(p=>l) \np=>l)\n");
+        let src = "c=$sht(a \n   x=1)\nrequest_route {\nexit;\n}\n";
+        assert_eq!(format(src).unwrap(), "c=$sht(a \n   x=1)\nrequest_route {\n    exit;\n}\n");
     }
 
     /// Found by fuzzing: the continuation lines of a string spanning lines
