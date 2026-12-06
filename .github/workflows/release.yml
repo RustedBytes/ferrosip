@@ -1,0 +1,76 @@
+# Release: push a tag `vX.Y.Z` (matching the workspace version in
+# Cargo.toml) and this builds ferrosip + ferroctl for Linux x86-64 and
+# attaches them to the GitHub release of that tag (created if missing).
+#
+#   git tag v0.4.0 && git push origin v0.4.0
+#
+# The binaries are static (musl), so they run on any x86-64 Linux whatever
+# its glibc. Built like the Docker image: every feature, mimalloc as the
+# allocator (musl's own malloc is slow under multithreaded load).
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  TARGET: x86_64-unknown-linux-musl
+  FEATURES: db-sqlite db-mysql db-postgres lua http webui ai prometheus grpc mimalloc
+
+jobs:
+  linux-x86_64:
+    name: linux x86-64 (static, musl)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - name: Tag matches the workspace version
+        run: |
+          version=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)
+          if [ "${GITHUB_REF_NAME}" != "v${version}" ]; then
+            echo "::error::tag ${GITHUB_REF_NAME} does not match Cargo.toml version ${version}"
+            exit 1
+          fi
+          echo "VERSION=${version}" >> "$GITHUB_ENV"
+      - uses: dtolnay/rust-toolchain@1.100
+        with:
+          targets: ${{ env.TARGET }}
+      # musl-gcc for the bundled C code (SQLite, Lua, mimalloc, ring).
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends musl-tools
+      - name: Build
+        env:
+          # No debug info; symbols stay for panic backtraces (as the image).
+          CARGO_PROFILE_RELEASE_DEBUG: "0"
+          CARGO_PROFILE_RELEASE_STRIP: debuginfo
+        run: |
+          cargo build --release --locked --target "$TARGET" -p ferrosip -p ferroctl \
+            --no-default-features --features "$FEATURES"
+      - name: Smoke test
+        run: |
+          file "target/$TARGET/release/ferrosip" | grep -qE 'static(ally|-pie) linked'
+          "target/$TARGET/release/ferrosip" --version
+          "target/$TARGET/release/ferroctl" fmt --check etc/ferrosip.cfg
+      - name: Package
+        run: |
+          name="ferrosip-v${VERSION}-x86_64-linux"
+          mkdir -p "dist/$name"
+          install -m 0755 "target/$TARGET/release/ferrosip" "target/$TARGET/release/ferroctl" "dist/$name/"
+          install -m 0644 LICENSE README.md "dist/$name/"
+          tar -C dist -czf "dist/$name.tar.gz" "$name"
+          (cd dist && sha256sum "$name.tar.gz" > "$name.tar.gz.sha256")
+          echo "ASSET=dist/$name.tar.gz" >> "$GITHUB_ENV"
+      - name: Upload to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 ||
+            gh release create "$GITHUB_REF_NAME" --verify-tag --title "ferrosip ${GITHUB_REF_NAME}" --generate-notes
+          gh release upload "$GITHUB_REF_NAME" "$ASSET" "$ASSET.sha256" --clobber
