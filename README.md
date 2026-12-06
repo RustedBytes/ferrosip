@@ -1,5 +1,7 @@
 # ferrosip
 
+[![CI](https://github.com/RustedBytes/ferrosip/actions/workflows/ci.yml/badge.svg)](https://github.com/RustedBytes/ferrosip/actions/workflows/ci.yml)
+
 ferrosip routes voice and video calls. It is a [SIP](docs/glossary.md#sip)
 [proxy](docs/glossary.md#proxy) and [registrar](docs/glossary.md#registrar) in Rust, in the style of
 [Kamailio](docs/glossary.md#kamailio). Phones register with it, and it forwards their
