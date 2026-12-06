@@ -41,8 +41,9 @@ jobs:
           fi
           echo "VERSION=${version}" >> "$GITHUB_ENV"
       - uses: dtolnay/rust-toolchain@1.100
-        with:
-          targets: ${{ env.TARGET }}
+      # Added from the checkout, so it goes to the toolchain that
+      # rust-toolchain.toml selects (the action's `targets` input may not).
+      - run: rustup target add "$TARGET"
       # musl-gcc for the bundled C code (SQLite, Lua, mimalloc, ring).
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends musl-tools
       - name: Build
