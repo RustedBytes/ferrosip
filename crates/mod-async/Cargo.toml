@@ -11,14 +11,16 @@ version.workspace = true
 sip-parser.workspace = true
 sip-core.workspace = true
 mod-txn.workspace = true
-ureq = { version = "3", default-features = false, features = ["rustls"], optional = true }
+ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"], optional = true }
+rustls = { workspace = true, optional = true }
 serde_json.workspace = true
 rustix = { version = "1", default-features = false, features = ["std", "fs"] }
 
 [features]
 default = ["http"]
-# http_client and http_async_client (ureq with rustls).
-http = ["dep:ureq"]
+# http_client and http_async_client (ureq with rustls on the ring provider;
+# ureq's own "rustls" feature would pull in aws-lc-rs).
+http = ["dep:ureq", "dep:rustls"]
 
 [lints]
 workspace = true

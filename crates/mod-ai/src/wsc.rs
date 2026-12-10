@@ -75,7 +75,7 @@ pub fn tls_config(ca_file: Option<&str>) -> Result<Arc<ClientConfig>, String> {
             r
         }
     };
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = sip_transport::tls::ring_provider();
     Ok(Arc::new(
         ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()

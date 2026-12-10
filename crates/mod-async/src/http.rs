@@ -65,7 +65,14 @@ pub fn perform(url: &str, r: &HttpReq, default_timeout: Duration) -> HttpReply {
     let failed = |err: String| HttpReply { ok: false, err, ms: elapsed(), ..Default::default() };
     let timeout = r.timeout_ms.map_or(default_timeout, Duration::from_millis);
     // 4xx/5xx are replies like any other: the script reads $http_rs.
-    let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(timeout)).max_redirects(3).http_status_as_error(false).build().into();
+    // ureq is built without a bundled provider; name ring explicitly (rustls
+    // deprecates the constructor in favour of aws-lc-rs, which ferrosip
+    // does not ship).
+    #[allow(deprecated, reason = "ferrosip stays on the ring provider; rustls deprecates it only to promote aws-lc-rs")]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let tls = ureq::tls::TlsConfig::builder().unversioned_rustls_crypto_provider(provider).build();
+    let agent: ureq::Agent =
+        ureq::Agent::config_builder().timeout_global(Some(timeout)).max_redirects(3).http_status_as_error(false).tls_config(tls).build().into();
     let method = r.method.clone().unwrap_or_else(|| if r.body.is_empty() { "GET".into() } else { "POST".into() }).to_ascii_uppercase();
     let mut req = ureq::http::Request::builder().method(method.as_str()).uri(url);
     for h in &r.hdrs {

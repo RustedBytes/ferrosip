@@ -215,8 +215,19 @@ impl ResolvesServerCert for SniResolver {
     }
 }
 
+/// The *ring* crypto provider, named explicitly so no TLS config depends on
+/// which provider features the dependency graph happens to enable.
+// rustls 0.23.48 deprecates this constructor to steer users to aws-lc-rs
+// (post-quantum key exchange); ferrosip stays on ring, which needs no C
+// toolchain beyond what the static musl build already has.
+#[must_use]
+#[allow(deprecated, reason = "ferrosip stays on the ring provider; rustls deprecates it only to promote aws-lc-rs")]
+pub fn ring_provider() -> Arc<CryptoProvider> {
+    Arc::new(rustls::crypto::ring::default_provider())
+}
+
 pub fn load(f: &TlsFiles, need_server: bool) -> Result<TlsConfig, String> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = ring_provider();
     let mut sections = match &f.profile {
         Some(p) => {
             let text = std::fs::read_to_string(p).map_err(|e| format!("{}: {e}", p.display()))?;
@@ -400,13 +411,13 @@ verify_certificate = 0\n\
     }
 
     fn dummy_server() -> Arc<ServerConfig> {
-        let p = Arc::new(rustls::crypto::ring::default_provider());
+        let p = ring_provider();
         let b = ServerConfig::builder_with_provider(p).with_safe_default_protocol_versions().unwrap().with_no_client_auth();
         Arc::new(b.with_cert_resolver(Arc::new(SniResolver { by_name: HashMap::new(), default: None })))
     }
 
     fn dummy_client() -> Arc<ClientConfig> {
-        let p = Arc::new(rustls::crypto::ring::default_provider());
+        let p = ring_provider();
         let b = ClientConfig::builder_with_provider(p).with_safe_default_protocol_versions().unwrap();
         Arc::new(b.with_root_certificates(RootCertStore::empty()).with_no_client_auth())
     }
@@ -466,7 +477,7 @@ verify_certificate = 0\n\
 
     /// A client that verifies the server against the test CA but has no certificate.
     fn anonymous_client() -> Arc<ClientConfig> {
-        let p = Arc::new(rustls::crypto::ring::default_provider());
+        let p = ring_provider();
         let b = ClientConfig::builder_with_provider(p).with_safe_default_protocol_versions().unwrap();
         Arc::new(b.with_root_certificates(roots_of(&etc("ca.pem")).unwrap()).with_no_client_auth())
     }
@@ -486,7 +497,7 @@ verify_certificate = 0\n\
         assert!(connects(cfg.client.clone().unwrap(), "wrong.example", server.clone()).is_err(), "and refuses a name the certificate lacks");
         assert!(connects(unverified.clone(), "wrong.example", server).is_ok(), "TLS 1.3");
         // TLS 1.2 checks its signatures through the other verifier method.
-        let p = Arc::new(rustls::crypto::ring::default_provider());
+        let p = ring_provider();
         let (c, k) = own();
         let tls12 = ServerConfig::builder_with_provider(p)
             .with_protocol_versions(&[&rustls::version::TLS12])

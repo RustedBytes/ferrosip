@@ -12,6 +12,13 @@ fn roots(ca: &str) -> Result<rustls::RootCertStore, String> {
     Ok(r)
 }
 
+/// The *ring* crypto provider (rustls deprecates the constructor in favour
+/// of aws-lc-rs; ferrosip stays on ring).
+#[allow(deprecated, reason = "ferrosip stays on the ring provider; rustls deprecates it only to promote aws-lc-rs")]
+fn ring_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    Arc::new(rustls::crypto::ring::default_provider())
+}
+
 /// `sslmode=require`: encrypt, don't verify the server (libpq semantics).
 #[derive(Debug)]
 struct NoVerify(Arc<rustls::crypto::CryptoProvider>);
@@ -192,7 +199,7 @@ impl PgDb {
         let tls = match mode {
             "disable" | "allow" | "prefer" => None,
             "require" | "verify-ca" | "verify-full" => {
-                let provider = Arc::new(rustls::crypto::ring::default_provider());
+                let provider = ring_provider();
                 let b = rustls::ClientConfig::builder_with_provider(provider.clone())
                     .with_safe_default_protocol_versions()
                     .map_err(|e| DbError::Config(e.to_string()))?;
@@ -388,7 +395,7 @@ mod tests {
         use rustls::client::danger::ServerCertVerifier;
         use rustls::internal::msgs::codec::Codec;
         use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = ring_provider();
         let v = NoVerify(provider);
         let cert = CertificateDer::from(vec![0u8; 4]);
         let name = ServerName::try_from("db.example").unwrap();
