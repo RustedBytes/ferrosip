@@ -32,7 +32,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 
 # -------------------------------------------------------------- runtime ---
 # The Alpine release the Rust image is built on.
-FROM alpine:3.24
+FROM alpine:3.25
 # The base image already carries the CA bundle; nothing else is needed:
 # the binaries are static. Run with an init (compose: `init: true`) when
 # the script spawns processes (exec module).
