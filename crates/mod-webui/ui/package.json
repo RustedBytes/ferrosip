@@ -10,7 +10,7 @@
     "check": "npm run typecheck && npm run build"
   },
   "dependencies": {
-    "preact": "11.2.0"
+    "preact": "11.3.0"
   },
   "devDependencies": {
     "esbuild": "0.28.2",
