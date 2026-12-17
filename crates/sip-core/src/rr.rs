@@ -79,8 +79,11 @@ fn uri(e: &RrEntry, addr: SocketAddr, proto: Proto, r2: bool, lr: &str) -> Strin
 pub fn branch_lines(ctx: &Ctx<'_, '_>, dst: &Dest) -> Vec<u8> {
     let Some(rr) = ctx.ext::<RecordRoute>() else { return Vec::new() };
     let mut out = String::new();
-    let inb = ctx.advertise(ctx.src.proto);
-    let outb = ctx.advertise(dst.proto);
+    // The address the request came in on (the one we'd answer its sender
+    // from) and the one it leaves on: different listeners of one transport
+    // (multihomed) get a double Record-Route too.
+    let inb = ctx.advertise_to(&ctx.src);
+    let outb = ctx.advertise_to(dst);
     for e in &rr.0 {
         let lr = if e.full_lr { "lr=on" } else { "lr" };
         match &e.kind {

@@ -160,6 +160,12 @@ ferrosip schema [--markdown] [module]             # parameter reference from the
    - TCP limits and timeouts, and WebSocket origins and deflate.
 
    `[[listen]]` takes `proto`, `addr`, optional `advertise` and `tls`.
+   Several listeners of one transport (say `127.0.0.1:5060` for local
+   services and a VPN or LAN address for phones) work as Kamailio's
+   `mhomed`: a message to a peer leaves from the listener on the address
+   the kernel routes that peer from, with that listener's address in Via
+   and Record-Route (a double Record-Route when the request crosses from
+   one listener to another). Every listener's address counts as `myself`.
    `[tls.<name>]` takes `cert`, `key`, `ca`, `verify_client` and `sni`:
    - `default` is the global certificate;
    - other names are per-listener profiles.

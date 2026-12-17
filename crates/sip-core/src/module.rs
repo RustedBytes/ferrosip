@@ -457,6 +457,11 @@ impl<'a, 'm> Ctx<'a, 'm> {
         self.net.advertise(proto).unwrap_or_else(|| SocketAddr::from(([127, 0, 0, 1], 5060)))
     }
 
+    /// Our address for a message leaving to `dst` (`Outbound::advertise_to`).
+    pub fn advertise_to(&self, dst: &Dest) -> SocketAddr {
+        self.net.advertise_to(dst.proto, dst.addr).unwrap_or_else(|| self.advertise(dst.proto))
+    }
+
     /// Where replies to this request go: its source, except over UDP when
     /// `force_rport` is off and the Via has no `;rport` (and the script
     /// didn't call `force_rport()`): the source IP and the Via's sent-by

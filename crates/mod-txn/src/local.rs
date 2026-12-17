@@ -18,7 +18,7 @@ impl Tm {
         let out = match Msg::parse(&m, &arena) {
             Ok(mut msg) => {
                 let (mut lumps, mut out) = (Lumps::default(), Vec::new());
-                let src = Dest::new(dst.proto, net.advertise(dst.proto).unwrap_or_else(|| SocketAddr::from(([127, 0, 0, 1], 0))));
+                let src = Dest::new(dst.proto, net.advertise_to(dst.proto, dst.addr).unwrap_or_else(|| SocketAddr::from(([127, 0, 0, 1], 0))));
                 let mut ctx = Ctx::new(&mut msg, &mut lumps, &mut out, net, None, src, 0);
                 ctx.dst = Some(*dst);
                 ctx.ext.push(Box::new(sip_core::module::FakedMsg));
@@ -90,7 +90,7 @@ impl Tm {
     pub fn send_stateless(&self, r: UacRequest) -> Result<(), String> {
         let net = self.net().ok_or("tm not started")?.clone();
         let dst = r.dst.or_else(|| self.ruri_dest(r.ruri.as_bytes())).ok_or_else(|| format!("can't route {}", r.ruri))?;
-        let adv = net.advertise(dst.proto).unwrap_or_else(|| SocketAddr::from(([127, 0, 0, 1], 5060)));
+        let adv = net.advertise_to(dst.proto, dst.addr).unwrap_or_else(|| SocketAddr::from(([127, 0, 0, 1], 5060)));
         let id = self.new_branch_id(0);
         let m = self.build_uac(&r, &dst, adv, &id);
         let m = self.local_request(m, &*net, &dst).ok_or("dropped by event_route[tm:local-request]")?;
@@ -108,7 +108,7 @@ impl Tm {
         }
         let net = self.net().ok_or("tm not started")?.clone();
         let dst = r.dst.or_else(|| self.ruri_dest(r.ruri.as_bytes())).ok_or_else(|| format!("t_uac: can't route {}", r.ruri))?;
-        let adv = net.advertise(dst.proto).unwrap_or_else(|| SocketAddr::from(([127, 0, 0, 1], 5060)));
+        let adv = net.advertise_to(dst.proto, dst.addr).unwrap_or_else(|| SocketAddr::from(([127, 0, 0, 1], 5060)));
         let id = self.new_branch_id(0);
         let m = self.build_uac(&r, &dst, adv, &id);
         let m = self.local_request(m, &*net, &dst).ok_or("t_uac: dropped by event_route[tm:local-request]")?;

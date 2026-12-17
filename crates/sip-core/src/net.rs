@@ -150,6 +150,17 @@ pub trait Outbound: Send + Sync {
     fn send(&self, dst: &Dest, data: &[u8]) -> io::Result<()>;
     /// Address to put in our Via for `proto`.
     fn advertise(&self, proto: Proto) -> Option<SocketAddr>;
+    /// Address to put in our Via / Record-Route for a message to `dst`
+    /// over `proto`. With several listeners of one transport it is the one
+    /// the message leaves from: the listener on the address the kernel
+    /// routes `dst` from (Kamailio `mhomed`). Default: `advertise(proto)`.
+    fn advertise_to(&self, proto: Proto, _dst: SocketAddr) -> Option<SocketAddr> {
+        self.advertise(proto)
+    }
+    /// Every address we listen on (as advertised), for `myself` checks.
+    fn local_addrs(&self) -> Vec<SocketAddr> {
+        Proto::ALL.iter().filter_map(|p| self.advertise(*p)).collect()
+    }
     /// RFC 5923 connection reuse is enabled (`--tcp-accept-aliases`).
     fn accepts_aliases(&self) -> bool {
         false
@@ -282,7 +293,7 @@ pub fn is_myself(net: &dyn Outbound, host: &str) -> bool {
         return true;
     }
     match h.parse::<IpAddr>() {
-        Ok(ip) => Proto::ALL.iter().filter_map(|p| net.advertise(*p)).any(|a| a.ip() == ip),
+        Ok(ip) => net.local_addrs().iter().any(|a| a.ip() == ip),
         Err(_) => false,
     }
 }

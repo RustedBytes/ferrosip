@@ -195,11 +195,61 @@ fn core_stats() -> &'static CoreStats {
     })
 }
 
+/// One listening address: its transport, bound and advertised address, and
+/// (UDP) a socket to send from it.
+struct Bound {
+    proto: Proto,
+    addr: SocketAddr,
+    advertise: SocketAddr,
+    udp: Option<UdpSocket>,
+}
+
 /// Sends over any transport; implements `Outbound` for modules and timers.
 pub struct Net {
     udp: Option<UdpSocket>,
     tcp: Arc<TcpService>,
     advertise: [Option<SocketAddr>; 5],
+    /// Every listener, in configuration order. With more than one of a
+    /// transport, a message to `dst` leaves from (and advertises) the one
+    /// on the address the kernel routes `dst` from (Kamailio `mhomed`).
+    bound: Vec<Bound>,
+    /// Destination IP → our source IP for it (kernel route lookups, cached).
+    routes: std::sync::RwLock<std::collections::HashMap<IpAddr, Option<IpAddr>>>,
+}
+
+/// Most cached route lookups kept (cleared when full: rebuilt on demand).
+const ROUTE_CACHE: usize = 4096;
+
+impl Net {
+    /// The source address the kernel picks for `dst` (a connected UDP socket
+    /// sends nothing); `None` if there is no route.
+    fn source_ip(&self, dst: IpAddr) -> Option<IpAddr> {
+        if let Some(ip) = sip_core::sync::read(&self.routes).get(&dst) {
+            return *ip;
+        }
+        let any: SocketAddr = if dst.is_ipv4() { ([0, 0, 0, 0], 0).into() } else { (std::net::Ipv6Addr::UNSPECIFIED, 0).into() };
+        let ip = UdpSocket::bind(any).and_then(|s| s.connect((dst, 9)).and_then(|()| s.local_addr())).ok().map(|a| a.ip());
+        let mut routes = sip_core::sync::write(&self.routes);
+        if routes.len() >= ROUTE_CACHE {
+            routes.clear();
+        }
+        routes.insert(dst, ip);
+        ip
+    }
+
+    /// The listener a message to `dst` over `proto` leaves from: the only
+    /// one of that transport, else the one bound to our source address for
+    /// `dst`, else a wildcard one, else the first.
+    fn pick(&self, proto: Proto, dst: SocketAddr) -> Option<&Bound> {
+        let mut of = self.bound.iter().filter(|b| b.proto == proto && b.addr.is_ipv4() == dst.is_ipv4());
+        let first = of.next()?;
+        if !of.any(|_| true) {
+            return Some(first);
+        }
+        let of = || self.bound.iter().filter(|b| b.proto == proto && b.addr.is_ipv4() == dst.is_ipv4());
+        let src = self.source_ip(dst.ip());
+        of().find(|b| Some(b.addr.ip()) == src).or_else(|| of().find(|b| b.addr.ip().is_unspecified())).or(Some(first))
+    }
 }
 
 impl Net {
@@ -212,7 +262,7 @@ impl Outbound for Net {
     fn send(&self, dst: &Dest, data: &[u8]) -> io::Result<()> {
         let data = &*sip_core::net::filtered(dst, data);
         let r = match dst.proto {
-            Proto::Udp => match self.udp.as_ref() {
+            Proto::Udp => match self.pick(Proto::Udp, dst.addr).and_then(|b| b.udp.as_ref()).or(self.udp.as_ref()) {
                 Some(s) => s.send_to(data, dst.addr).map(|_| ()),
                 None => Err(io::Error::other("no UDP listener")),
             },
@@ -241,6 +291,17 @@ impl Outbound for Net {
         // No listener for this transport (e.g. outbound-only TLS): replies
         // come back on the same connection, any of our addresses will do.
         self.advertise.get(proto.index()).copied().flatten().or_else(|| self.advertise.iter().flatten().next().copied())
+    }
+
+    fn advertise_to(&self, proto: Proto, dst: SocketAddr) -> Option<SocketAddr> {
+        self.pick(proto, dst).map(|b| b.advertise).or_else(|| self.advertise(proto))
+    }
+
+    fn local_addrs(&self) -> Vec<SocketAddr> {
+        let mut v: Vec<SocketAddr> = self.bound.iter().map(|b| b.advertise).collect();
+        v.extend(self.advertise.iter().flatten());
+        v.dedup();
+        v
     }
 }
 
@@ -277,14 +338,21 @@ pub fn start(cfg: &Config, handler: Arc<dyn Handler>) -> Result<(Arc<Net>, Vec<J
 
     let mut udp_socks = Vec::new();
     let mut tcp_listeners = Vec::new();
+    let mut bound = Vec::new();
     for l in &cfg.listen {
+        let advertised = l.advertise.unwrap_or_else(|| adv(l.addr));
         if let Some(slot) = advertise.get_mut(l.proto.index()) {
-            slot.get_or_insert(l.advertise.unwrap_or_else(|| adv(l.addr)));
+            slot.get_or_insert(advertised);
         }
+        let mut send_sock = None;
         match l.proto {
             Proto::Udp => {
                 for _ in 0..cfg.udp_workers.max(1) {
-                    udp_socks.push(udp::bind_reuseport(l.addr, 8 << 20).map_err(|e| format!("bind udp:{}: {e}", l.addr))?);
+                    let s = udp::bind_reuseport(l.addr, 8 << 20).map_err(|e| format!("bind udp:{}: {e}", l.addr))?;
+                    if send_sock.is_none() {
+                        send_sock = Some(s.try_clone().map_err(|e| e.to_string())?);
+                    }
+                    udp_socks.push(s);
                 }
             }
             p => {
@@ -292,6 +360,7 @@ pub fn start(cfg: &Config, handler: Arc<dyn Handler>) -> Result<(Arc<Net>, Vec<J
                 tcp_listeners.push((tl, p));
             }
         }
+        bound.push(Bound { proto: l.proto, addr: l.addr, advertise: advertised, udp: send_sock });
     }
 
     let tls = load_tls(cfg)?;
@@ -303,7 +372,7 @@ pub fn start(cfg: &Config, handler: Arc<dyn Handler>) -> Result<(Arc<Net>, Vec<J
         Some(s) => Some(s.try_clone().map_err(|e| e.to_string())?),
         None => None,
     };
-    let net = Arc::new(Net { udp: udp_send, tcp: tcp.clone(), advertise });
+    let net = Arc::new(Net { udp: udp_send, tcp: tcp.clone(), advertise, bound, routes: std::sync::RwLock::default() });
     let n_udp = udp_socks.len();
     let mut handles = udp::run_workers(udp_socks, net.clone(), handler.clone())?;
     handles.extend(tcp.start(tcp_listeners, net.clone(), handler, n_udp)?);
@@ -524,7 +593,7 @@ mod send_error_tests {
     fn failed_sends_are_counted_once() {
         let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
         let tcp = TcpService::new(TcpOpts::default(), None).unwrap();
-        let net = Net { udp: Some(udp), tcp, advertise: [None; 5] };
+        let net = Net { udp: Some(udp), tcp, advertise: [None; 5], bound: Vec::new(), routes: std::sync::RwLock::default() };
         let c = sip_core::net::send_errors();
         let before = c.load(std::sync::atomic::Ordering::Relaxed);
         // An IPv4 socket cannot send to an IPv6 address.
@@ -618,6 +687,8 @@ mod dispatch_error_tests {
             udp: None,
             tcp: TcpService::new(TcpOpts::default(), None).unwrap(),
             advertise: [None, Some("192.0.2.9:5060".parse().unwrap()), None, None, None],
+            bound: Vec::new(),
+            routes: std::sync::RwLock::default(),
         };
         let udp = Dest::new(Proto::Udp, "127.0.0.1:9".parse().unwrap());
         assert_eq!(net.send(&udp, b"x").unwrap_err().to_string(), "no UDP listener");
@@ -625,5 +696,52 @@ mod dispatch_error_tests {
         assert_eq!(net.conn_to(&Dest::new(Proto::Tcp, "127.0.0.1:9".parse().unwrap())), None);
         assert_eq!(net.advertise(Proto::Udp), Some("192.0.2.9:5060".parse().unwrap()), "any listener's address will do");
         assert!(!net.accepts_aliases());
+    }
+
+    /// Two UDP listeners (loopback and an interface): each destination gets
+    /// the one the kernel routes it from — its Via/Record-Route address and
+    /// its socket.
+    #[test]
+    fn several_listeners_of_one_transport_pick_by_route() {
+        let lo = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let lo_addr = lo.local_addr().unwrap();
+        let wan_addr: SocketAddr = "100.64.0.1:5060".parse().unwrap();
+        let tcp_addr: SocketAddr = "127.0.0.1:5060".parse().unwrap();
+        let net = Net {
+            udp: Some(lo.try_clone().unwrap()),
+            tcp: TcpService::new(TcpOpts::default(), None).unwrap(),
+            advertise: [Some(lo_addr), Some(tcp_addr), None, None, None],
+            bound: vec![
+                Bound { proto: Proto::Udp, addr: lo_addr, advertise: lo_addr, udp: Some(lo) },
+                Bound { proto: Proto::Udp, addr: wan_addr, advertise: wan_addr, udp: None },
+                Bound { proto: Proto::Tcp, addr: tcp_addr, advertise: tcp_addr, udp: None },
+            ],
+            routes: std::sync::RwLock::default(),
+        };
+        let phone: SocketAddr = "100.64.0.9:5060".parse().unwrap();
+        let other: SocketAddr = "198.51.100.7:5060".parse().unwrap();
+        sip_core::sync::write(&net.routes).insert(phone.ip(), Some(wan_addr.ip()));
+        sip_core::sync::write(&net.routes).insert(other.ip(), Some("192.0.2.200".parse().unwrap()));
+        assert_eq!(net.advertise_to(Proto::Udp, phone), Some(wan_addr), "the interface facing the phone");
+        assert_eq!(net.advertise_to(Proto::Udp, "127.0.0.1:5070".parse().unwrap()), Some(lo_addr), "loopback for a local peer");
+        assert_eq!(net.advertise_to(Proto::Udp, other), Some(lo_addr), "no listener on the source address: the first");
+        assert_eq!(net.advertise_to(Proto::Tcp, phone), Some(tcp_addr), "one listener of a transport: always it");
+        assert_eq!(net.advertise(Proto::Udp), Some(lo_addr), "advertise() keeps the first listener");
+        let mine = net.local_addrs();
+        assert!(mine.contains(&wan_addr) && mine.contains(&lo_addr), "{mine:?}");
+        assert!(sip_core::net::is_myself(&net, &wan_addr.ip().to_string()), "every listener is myself");
+    }
+
+    #[test]
+    fn the_route_lookup_finds_the_loopback_source() {
+        let net = Net {
+            udp: None,
+            tcp: TcpService::new(TcpOpts::default(), None).unwrap(),
+            advertise: [None; 5],
+            bound: Vec::new(),
+            routes: std::sync::RwLock::default(),
+        };
+        assert_eq!(net.source_ip("127.0.0.1".parse().unwrap()), Some("127.0.0.1".parse().unwrap()));
+        assert!(sip_core::sync::read(&net.routes).contains_key(&"127.0.0.1".parse::<IpAddr>().unwrap()), "cached");
     }
 }
