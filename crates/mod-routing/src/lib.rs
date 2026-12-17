@@ -89,7 +89,7 @@ pub(crate) fn uri_is_myself(net: &dyn Outbound, uri: &[u8]) -> bool {
     }
     match u.port {
         None => true,
-        Some(p) => Proto::ALL.iter().filter_map(|pr| net.advertise(*pr)).any(|a| a.port() == p),
+        Some(p) => net.local_addrs().iter().any(|a| a.port() == p),
     }
 }
 

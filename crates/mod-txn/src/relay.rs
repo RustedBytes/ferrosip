@@ -71,7 +71,7 @@ impl Tm {
                 }
                 // ACK for 2xx is end-to-end: forward statelessly.
                 let b = format!("z9hG4bKfs.{:x}.ack.{:x}", branch_nonce(), self.seq.fetch_add(1, Ordering::Relaxed));
-                ctx.lumps.insert(first_line_end, via_line(dst.proto, ctx.advertise(dst.proto), b.as_bytes()));
+                ctx.lumps.insert(first_line_end, via_line(dst.proto, ctx.advertise_to(&dst), b.as_bytes()));
                 return if ctx.send_rendered(&dst).is_ok() { 1 } else { -1 };
             }
             Method::Cancel => return self.cancel(ctx, &branch),
@@ -261,7 +261,7 @@ impl Tm {
 
     /// Hop-by-hop ACK for a non-2xx final reply to our INVITE.
     pub(crate) fn send_ack(&self, ctx: &mut Ctx<'_, '_>, id: &[u8], ruri: &[u8], dst: Dest) -> Option<Arc<[u8]>> {
-        let adv = ctx.advertise(dst.proto);
+        let adv = ctx.advertise_to(&dst);
         let m = &mut *ctx.msg;
         if m.parse_headers(HdrFlags::EOH).is_err() {
             return None;

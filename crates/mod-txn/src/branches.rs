@@ -129,7 +129,7 @@ impl Tm {
                 uri = new_uri;
             }
             let id = self.new_branch_id(ctx.worker);
-            ctx.lumps.insert(first_line_end, via_line(d.proto, ctx.advertise(d.proto), &id));
+            ctx.lumps.insert(first_line_end, via_line(d.proto, ctx.advertise_to(&d), &id));
             // Record-Route/Path (rendered for this branch's transport) and
             // the contact's Path as Route set.
             let rr = sip_core::rr::branch_lines(ctx, &d);

@@ -271,7 +271,7 @@ impl NatHelper {
         let method = lock(&self.sipping_method).clone();
         for (dst, uri, sipping) in targets {
             if sipping {
-                let adv = net.advertise(dst.proto).unwrap_or(dst.addr);
+                let adv = net.advertise_to(dst.proto, dst.addr).unwrap_or(dst.addr);
                 let uri = String::from_utf8_lossy(&uri);
                 let mut m = Vec::with_capacity(400);
                 let n = rand_u64();

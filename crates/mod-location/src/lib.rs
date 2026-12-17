@@ -712,7 +712,7 @@ impl Registrar {
             UlcAttr::UserAgent => Val::str(&c.user_agent),
             UlcAttr::Socket => {
                 let proto = c.received.proto;
-                let local = ctx.advertise(proto);
+                let local = ctx.advertise_to(&c.received);
                 Val::Str(format!("{}:{}", proto.via_name().to_ascii_lowercase(), local))
             }
             UlcAttr::Modified => Val::Int(ul.unix_secs(c.last_modified)),

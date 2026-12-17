@@ -72,7 +72,7 @@ impl Txn {
     /// retransmitted over UDP until answered, abandoned after 64·T1.
     pub(crate) fn send_cancel(&mut self, i: usize, net: &dyn Outbound, io: &mut Vec<Io>) {
         let Some(b) = self.branches.get(i) else { return };
-        let adv = net.advertise(b.dst.proto).unwrap_or_else(|| SocketAddr::from(([127, 0, 0, 1], 5060)));
+        let adv = net.advertise_to(b.dst.proto, b.dst.addr).unwrap_or_else(|| SocketAddr::from(([127, 0, 0, 1], 5060)));
         let m: Arc<[u8]> = self.cancel_msg(b, adv).into();
         let t1 = self.t1;
         let Some(b) = self.branches.get_mut(i) else { return };
@@ -134,8 +134,8 @@ impl Txn {
         let _ = write!(id, ".{n}");
         let id: Box<[u8]> = id.into();
         // Same request, new Via (transport, address and branch may change).
-        let adv_old = net.advertise(old.dst.proto).unwrap_or_else(|| SocketAddr::from(([127, 0, 0, 1], 5060)));
-        let adv_new = net.advertise(nd.proto).unwrap_or_else(|| SocketAddr::from(([127, 0, 0, 1], 5060)));
+        let adv_old = net.advertise_to(old.dst.proto, old.dst.addr).unwrap_or_else(|| SocketAddr::from(([127, 0, 0, 1], 5060)));
+        let adv_new = net.advertise_to(nd.proto, nd.addr).unwrap_or_else(|| SocketAddr::from(([127, 0, 0, 1], 5060)));
         let (from, to) = (via_line(old.dst.proto, adv_old, &old.id), via_line(nd.proto, adv_new, &id));
         let req: Vec<u8> = memfind(&old.req_out, &from)
             .and_then(|p| old.req_out.split_at_checked(p))
