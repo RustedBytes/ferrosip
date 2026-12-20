@@ -52,10 +52,7 @@ impl<'a> Reader<'a> {
                 return Err("DER: a bad length".into());
             }
             let (digits, rest) = rest.split_at_checked(n).ok_or("DER: truncated")?;
-            let len = digits
-                .iter()
-                .try_fold(0usize, |a, &d| a.checked_mul(256).and_then(|a| a.checked_add(usize::from(d))))
-                .ok_or("DER: a bad length")?;
+            let len = digits.iter().try_fold(0usize, |a, &d| a.checked_mul(256).and_then(|a| a.checked_add(usize::from(d)))).ok_or("DER: a bad length")?;
             (len, rest)
         };
         let (value, after) = rest.split_at_checked(len).ok_or("DER: truncated")?;

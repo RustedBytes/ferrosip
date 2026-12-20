@@ -719,7 +719,7 @@ verify_certificate = 0\n\
         let d = Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/crl");
         let files = TlsFiles { cert: Some(d.join("ok.pem")), key: Some(d.join("ok.key")), ocsp: Some(d.join("ok.ocsp")), ..TlsFiles::default() };
         let Ok(srv) = load(&files, true) else { panic!("load") };
-        let p = Arc::new(rustls::crypto::ring::default_provider());
+        let p = ring_provider();
         let got = Arc::new(std::sync::Mutex::new(Vec::new()));
         let cli = ClientConfig::builder_with_provider(p.clone())
             .with_safe_default_protocol_versions()
