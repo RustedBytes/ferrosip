@@ -13,6 +13,8 @@
 //!   `[client:default]` change the defaults. Keys: `certificate`,
 //!   `private_key`, `ca_list`, `verify_certificate`, `require_certificate`,
 //!   `server_name`, `crl` (relative paths are relative to the profile file).
+//! * OCSP stapling: `ocsp` (a DER OCSP response for the listener's
+//!   certificate, refreshed by the operator) is sent to clients that ask.
 //! * Revocation: `crl` (PEM, one or more CRLs) is checked for the peer's
 //!   certificate, on both sides. A certificate whose issuer has no CRL there
 //!   is accepted; an expired CRL fails the handshake, as with OpenSSL.
@@ -43,6 +45,8 @@ pub struct TlsFiles {
     pub verify_client: bool,
     /// Certificate revocation lists (PEM) for the peers' certificates.
     pub crl: Option<PathBuf>,
+    /// An OCSP response (DER) for `cert`, stapled in handshakes.
+    pub ocsp: Option<PathBuf>,
     /// Extra certificates selected by SNI: (server name, cert, key).
     pub sni: Vec<(String, PathBuf, PathBuf)>,
     /// Per-listener / per-peer profiles (Kamailio tls.cfg syntax).
@@ -65,6 +69,7 @@ struct Profile {
     verify: Option<bool>,
     require: Option<bool>,
     crl: Option<PathBuf>,
+    ocsp: Option<PathBuf>,
     server_name: Option<String>,
 }
 
@@ -106,6 +111,7 @@ fn parse_profiles(text: &str, base: &std::path::Path) -> Result<Vec<Section>, St
             "require_certificate" => p.require = Some(yes()),
             "server_name" => p.server_name = Some(v.to_string()),
             "crl" => p.crl = Some(path()),
+            "ocsp" => p.ocsp = Some(path()),
             "method" | "cipher_list" | "verify_depth" | "server_id" | "server_name_mode" | "tls_method" => {}
             _ => return Err(bad("unknown key")),
         }
@@ -247,9 +253,18 @@ fn key(p: &PathBuf) -> Result<PrivateKeyDer<'static>, String> {
     PrivateKeyDer::from_pem_file(p).map_err(|e| format!("{}: {e}", p.display()))
 }
 
-fn certified(provider: &CryptoProvider, c: &PathBuf, k: &PathBuf) -> Result<Arc<CertifiedKey>, String> {
+fn certified(provider: &CryptoProvider, c: &PathBuf, k: &PathBuf, ocsp: Option<&PathBuf>) -> Result<Arc<CertifiedKey>, String> {
     let signing = provider.key_provider.load_private_key(key(k)?).map_err(|e| format!("{}: {e}", k.display()))?;
-    Ok(Arc::new(CertifiedKey::new(certs(c)?, signing)))
+    let mut ck = CertifiedKey::new(certs(c)?, signing);
+    if let Some(o) = ocsp {
+        let der = std::fs::read(o).map_err(|e| format!("{}: {e}", o.display()))?;
+        // An OCSPResponse is a DER SEQUENCE.
+        if der.first() != Some(&0x30) {
+            return Err(format!("{}: not a DER OCSP response", o.display()));
+        }
+        ck.ocsp = Some(der);
+    }
+    Ok(Arc::new(ck))
 }
 
 /// SNI → certificate, falling back to the default certificate.
@@ -307,6 +322,9 @@ pub fn load(f: &TlsFiles, need_server: bool) -> Result<TlsConfig, String> {
             if p.crl.is_some() {
                 f.crl.clone_from(&p.crl);
             }
+            if p.ocsp.is_some() {
+                f.ocsp.clone_from(&p.ocsp);
+            }
         } else {
             client_default = p.clone();
         }
@@ -339,9 +357,9 @@ pub fn load(f: &TlsFiles, need_server: bool) -> Result<TlsConfig, String> {
         };
         let mut by_name = HashMap::new();
         for (name, c, k) in &f.sni {
-            by_name.insert(name.to_ascii_lowercase(), certified(&provider, c, k)?);
+            by_name.insert(name.to_ascii_lowercase(), certified(&provider, c, k, None)?);
         }
-        let default = own.map(|(c, k)| certified(&provider, c, k)).transpose()?;
+        let default = own.map(|(c, k)| certified(&provider, c, k, f.ocsp.as_ref())).transpose()?;
         let mut cfg = b.with_cert_resolver(Arc::new(SniResolver { by_name, default }));
         resumption(&mut cfg, f)?;
         Some(Arc::new(cfg))
@@ -366,7 +384,7 @@ pub fn load(f: &TlsFiles, need_server: bool) -> Result<TlsConfig, String> {
         } else {
             b.with_no_client_auth()
         };
-        let mut cfg = b.with_cert_resolver(Arc::new(SniResolver { by_name: HashMap::new(), default: Some(certified(&provider, c, k)?) }));
+        let mut cfg = b.with_cert_resolver(Arc::new(SniResolver { by_name: HashMap::new(), default: Some(certified(&provider, c, k, p.ocsp.as_ref())?) }));
         resumption(&mut cfg, f)?;
         server_by_local.insert(addr, Arc::new(cfg));
     }
@@ -499,6 +517,65 @@ verify_certificate = 0\n\
         assert_eq!(parse_profiles(text, &d).unwrap()[0].2.crl.as_deref(), Some(d.join("crl.pem").as_path()));
         let bad = TlsFiles { crl: Some(d.join("ca.pem")), ..files("ok", false) };
         assert!(load(&bad, true).err().is_some_and(|e| e.contains("no CRLs found")));
+    }
+
+    /// Accepts any server, keeping the OCSP response it stapled.
+    #[derive(Debug)]
+    struct Stapled(Arc<CryptoProvider>, Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl rustls::client::danger::ServerCertVerifier for Stapled {
+        fn verify_server_cert(
+            &self,
+            _: &CertificateDer<'_>,
+            _: &[CertificateDer<'_>],
+            _: &rustls::pki_types::ServerName<'_>,
+            ocsp: &[u8],
+            _: rustls::pki_types::UnixTime,
+        ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+            *self.1.lock().unwrap() = ocsp.to_vec();
+            Ok(rustls::client::danger::ServerCertVerified::assertion())
+        }
+        fn verify_tls12_signature(
+            &self,
+            m: &[u8],
+            c: &CertificateDer<'_>,
+            d: &rustls::DigitallySignedStruct,
+        ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+            NoVerify(self.0.clone()).verify_tls12_signature(m, c, d)
+        }
+        fn verify_tls13_signature(
+            &self,
+            m: &[u8],
+            c: &CertificateDer<'_>,
+            d: &rustls::DigitallySignedStruct,
+        ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+            NoVerify(self.0.clone()).verify_tls13_signature(m, c, d)
+        }
+        fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+            NoVerify(self.0.clone()).supported_verify_schemes()
+        }
+    }
+
+    #[test]
+    fn the_ocsp_response_is_stapled() {
+        let d = Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/crl");
+        let files = TlsFiles { cert: Some(d.join("ok.pem")), key: Some(d.join("ok.key")), ocsp: Some(d.join("ok.ocsp")), ..TlsFiles::default() };
+        let Ok(srv) = load(&files, true) else { panic!("load") };
+        let p = Arc::new(rustls::crypto::ring::default_provider());
+        let got = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let cli = ClientConfig::builder_with_provider(p.clone())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(Stapled(p, got.clone())))
+            .with_no_client_auth();
+        assert!(mem_handshake(Arc::new(cli), srv.server.unwrap()));
+        assert_eq!(*got.lock().unwrap(), std::fs::read(d.join("ok.ocsp")).unwrap());
+
+        // In a profile; and a file that isn't DER is refused.
+        assert_eq!(parse_profiles("[server:default]\nocsp = ok.ocsp\n", &d).unwrap()[0].2.ocsp.as_deref(), Some(d.join("ok.ocsp").as_path()));
+        let bad = TlsFiles { ocsp: Some(d.join("ok.pem")), ..files };
+        assert!(load(&bad, true).err().is_some_and(|e| e.contains("not a DER OCSP response")));
     }
 
     #[test]
