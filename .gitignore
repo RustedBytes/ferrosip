@@ -1,5 +1,7 @@
 target/
 *.pem
+# Test fixtures (a throwaway CA, certificates, CRLs), not secrets.
+!crates/sip-transport/testdata/**/*.pem
 __pycache__/
 site/src/
 site/book/
