@@ -4,6 +4,7 @@
 // An ignored Result here is a decision: say why (`#[allow]` + reason).
 #![warn(clippy::let_underscore_must_use)]
 
+pub mod ocsp;
 pub mod tcp;
 pub mod tls;
 pub mod udp;

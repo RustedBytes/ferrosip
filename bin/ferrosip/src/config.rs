@@ -568,6 +568,12 @@ pub const TLS: &[ParamSpec] = &[
     schema::p("verify_client", Ty::Bool, "false", "Require and verify client certificates (mutual TLS)"),
     schema::p("crl", Ty::Str, "", "Certificate revocation lists (PEM) checked for the peers' certificates"),
     schema::p("ocsp", Ty::Str, "", "An OCSP response (DER) for cert, stapled in TLS handshakes"),
+    schema::p(
+        "require_ocsp",
+        Ty::Bool,
+        "false",
+        "Servers we connect to must staple a valid OCSP response saying their certificate is good (default section only; a revoked one always fails)",
+    ),
     schema::p("sni", Ty::List(&Ty::Str), "", "Extra certificates by SNI name: \"name=cert.pem,key.pem\" (default section only)"),
     schema::p("session_cache", schema::UINT, "", "Server session cache entries (0: no resumption; default section only)"),
     schema::p("tickets", Ty::Bool, "false", "Stateless session tickets (default section only)"),

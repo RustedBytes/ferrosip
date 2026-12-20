@@ -232,6 +232,7 @@ pub(super) fn apply_toml(o: &mut Opts) -> Result<Option<(config::Layered, Vec<co
         o.cfg.tls.crl = t.get("crl").and_then(|a| tls_path(a)).or(o.cfg.tls.crl.take());
         o.cfg.tls.ocsp = t.get("ocsp").and_then(|a| tls_path(a)).or(o.cfg.tls.ocsp.take());
         o.cfg.tls.verify_client |= flag("verify_client");
+        o.cfg.tls.require_ocsp |= flag("require_ocsp");
         o.cfg.tls.tickets |= flag("tickets");
         // `session_cache` is a UINT (0 or more).
         if let Some(n) = t.get("session_cache").and_then(|a| a.first()).and_then(|a| a.int().ok()).and_then(|n| usize::try_from(n).ok()) {
