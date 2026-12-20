@@ -210,7 +210,7 @@ pub(super) fn apply_toml(o: &mut Opts) -> Result<Option<(config::Layered, Vec<co
             if let Some(name) = ls.tls.as_deref().filter(|n| *n != "default") {
                 let t = s.tls.get(name).ok_or_else(|| format!("{}: listen {}: no [tls.{name}] section", file.display(), ls.addr))?;
                 let _ = writeln!(profiles, "[server:{}]", li.addr);
-                for (k, line) in [("cert", "certificate"), ("key", "private_key"), ("ca", "ca_list")] {
+                for (k, line) in [("cert", "certificate"), ("key", "private_key"), ("ca", "ca_list"), ("crl", "crl")] {
                     if let Some(p) = t.get(k).and_then(|a| tls_path(a)) {
                         let _ = writeln!(profiles, "{line} = {}", p.display());
                     }
@@ -229,6 +229,7 @@ pub(super) fn apply_toml(o: &mut Opts) -> Result<Option<(config::Layered, Vec<co
         o.cfg.tls.cert = t.get("cert").and_then(|a| tls_path(a)).or(o.cfg.tls.cert.take());
         o.cfg.tls.key = t.get("key").and_then(|a| tls_path(a)).or(o.cfg.tls.key.take());
         o.cfg.tls.ca = t.get("ca").and_then(|a| tls_path(a)).or(o.cfg.tls.ca.take());
+        o.cfg.tls.crl = t.get("crl").and_then(|a| tls_path(a)).or(o.cfg.tls.crl.take());
         o.cfg.tls.verify_client |= flag("verify_client");
         o.cfg.tls.tickets |= flag("tickets");
         // `session_cache` is a UINT (0 or more).

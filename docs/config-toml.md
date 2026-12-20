@@ -166,7 +166,8 @@ ferrosip schema [--markdown] [module]             # parameter reference from the
    the kernel routes that peer from, with that listener's address in Via
    and Record-Route (a double Record-Route when the request crosses from
    one listener to another). Every listener's address counts as `myself`.
-   `[tls.<name>]` takes `cert`, `key`, `ca`, `verify_client` and `sni`:
+   `[tls.<name>]` takes `cert`, `key`, `ca`, `verify_client`, `crl`
+   (revocation lists, PEM, for the peers' certificates) and `sni`:
    - `default` is the global certificate;
    - other names are per-listener profiles.
 

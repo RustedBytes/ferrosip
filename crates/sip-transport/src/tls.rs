@@ -12,14 +12,18 @@
 //!   list, verification and `server_name` for one peer; `[server:default]` /
 //!   `[client:default]` change the defaults. Keys: `certificate`,
 //!   `private_key`, `ca_list`, `verify_certificate`, `require_certificate`,
-//!   `server_name` (relative paths are relative to the profile file).
+//!   `server_name`, `crl` (relative paths are relative to the profile file).
+//! * Revocation: `crl` (PEM, one or more CRLs) is checked for the peer's
+//!   certificate, on both sides. A certificate whose issuer has no CRL there
+//!   is accepted; an expired CRL fails the handshake, as with OpenSSL.
 //! * Session resumption: a session cache (`--tls-session-cache N`, 0 = off)
 //!   and stateless tickets (`--tls-tickets`).
 
+use rustls::client::WebPkiServerVerifier;
 use rustls::crypto::CryptoProvider;
 use rustls::pki_types::pem::PemObject;
-use rustls::pki_types::{CertificateDer, PrivateKeyDer};
-use rustls::server::{ClientHello, ResolvesServerCert, WebPkiClientVerifier};
+use rustls::pki_types::{CertificateDer, CertificateRevocationListDer, PrivateKeyDer};
+use rustls::server::{ClientCertVerifierBuilder, ClientHello, ResolvesServerCert, WebPkiClientVerifier};
 use rustls::sign::CertifiedKey;
 use rustls::{ClientConfig, RootCertStore, ServerConfig};
 use std::collections::HashMap;
@@ -37,6 +41,8 @@ pub struct TlsFiles {
     pub ca: Option<PathBuf>,
     /// Require and verify client certificates on TLS/WSS listeners.
     pub verify_client: bool,
+    /// Certificate revocation lists (PEM) for the peers' certificates.
+    pub crl: Option<PathBuf>,
     /// Extra certificates selected by SNI: (server name, cert, key).
     pub sni: Vec<(String, PathBuf, PathBuf)>,
     /// Per-listener / per-peer profiles (Kamailio tls.cfg syntax).
@@ -58,6 +64,7 @@ struct Profile {
     ca_list: Option<PathBuf>,
     verify: Option<bool>,
     require: Option<bool>,
+    crl: Option<PathBuf>,
     server_name: Option<String>,
 }
 
@@ -98,7 +105,8 @@ fn parse_profiles(text: &str, base: &std::path::Path) -> Result<Vec<Section>, St
             "verify_certificate" => p.verify = Some(yes()),
             "require_certificate" => p.require = Some(yes()),
             "server_name" => p.server_name = Some(v.to_string()),
-            "method" | "cipher_list" | "verify_depth" | "server_id" | "crl" | "server_name_mode" | "tls_method" => {}
+            "crl" => p.crl = Some(path()),
+            "method" | "cipher_list" | "verify_depth" | "server_id" | "server_name_mode" | "tls_method" => {}
             _ => return Err(bad("unknown key")),
         }
     }
@@ -182,6 +190,48 @@ fn resumption(cfg: &mut ServerConfig, f: &TlsFiles) -> Result<(), String> {
     Ok(())
 }
 
+fn crls_of(p: &PathBuf) -> Result<Vec<CertificateRevocationListDer<'static>>, String> {
+    let v = CertificateRevocationListDer::pem_file_iter(p)
+        .map_err(|e| format!("{}: {e}", p.display()))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("{}: {e}", p.display()))?;
+    if v.is_empty() {
+        return Err(format!("{}: no CRLs found", p.display()));
+    }
+    Ok(v)
+}
+
+/// A client-certificate verifier for `roots`, with the CRLs in `crl`.
+fn client_verifier(roots: Arc<RootCertStore>, crl: Option<&PathBuf>, provider: &Arc<CryptoProvider>) -> Result<ClientCertVerifierBuilder, String> {
+    let v = WebPkiClientVerifier::builder_with_provider(roots, provider.clone());
+    Ok(match crl {
+        Some(c) => v.with_crls(crls_of(c)?).only_check_end_entity_revocation().allow_unknown_revocation_status().enforce_revocation_expiration(),
+        None => v,
+    })
+}
+
+/// A client config builder that verifies servers against `roots`, with the CRLs in `crl`.
+fn server_verified(
+    b: rustls::ConfigBuilder<ClientConfig, rustls::WantsVerifier>,
+    roots: Arc<RootCertStore>,
+    crl: Option<&PathBuf>,
+    provider: &Arc<CryptoProvider>,
+) -> Result<rustls::ConfigBuilder<ClientConfig, rustls::client::WantsClientCert>, String> {
+    Ok(match crl {
+        Some(c) => {
+            let v = WebPkiServerVerifier::builder_with_provider(roots, provider.clone())
+                .with_crls(crls_of(c)?)
+                .only_check_end_entity_revocation()
+                .allow_unknown_revocation_status()
+                .enforce_revocation_expiration()
+                .build()
+                .map_err(|e| format!("server verifier: {e}"))?;
+            b.with_webpki_verifier(v)
+        }
+        None => b.with_root_certificates(roots),
+    })
+}
+
 fn certs(p: &PathBuf) -> Result<Vec<CertificateDer<'static>>, String> {
     let v = CertificateDer::pem_file_iter(p)
         .map_err(|e| format!("{}: {e}", p.display()))?
@@ -254,6 +304,9 @@ pub fn load(f: &TlsFiles, need_server: bool) -> Result<TlsConfig, String> {
             if let Some(v) = p.verify.or(p.require) {
                 f.verify_client = v;
             }
+            if p.crl.is_some() {
+                f.crl.clone_from(&p.crl);
+            }
         } else {
             client_default = p.clone();
         }
@@ -279,7 +332,7 @@ pub fn load(f: &TlsFiles, need_server: bool) -> Result<TlsConfig, String> {
         let b = ServerConfig::builder_with_provider(provider.clone()).with_safe_default_protocol_versions().map_err(|e| e.to_string())?;
         let b = if f.verify_client {
             let roots = roots.clone().ok_or("--tls-verify-client needs --tls-ca")?;
-            let v = WebPkiClientVerifier::builder_with_provider(roots, provider.clone()).build().map_err(|e| format!("client verifier: {e}"))?;
+            let v = client_verifier(roots, f.crl.as_ref(), &provider)?.build().map_err(|e| format!("client verifier: {e}"))?;
             b.with_client_cert_verifier(v)
         } else {
             b.with_no_client_auth()
@@ -307,7 +360,7 @@ pub fn load(f: &TlsFiles, need_server: bool) -> Result<TlsConfig, String> {
         let verify = p.verify.unwrap_or(f.verify_client);
         let b = if verify {
             let ca = p.ca_list.as_ref().or(f.ca.as_ref()).ok_or_else(|| format!("tls profile [server:{target}]: verify_certificate needs ca_list"))?;
-            let v = WebPkiClientVerifier::builder_with_provider(roots_of(ca)?, provider.clone());
+            let v = client_verifier(roots_of(ca)?, p.crl.as_ref().or(f.crl.as_ref()), &provider)?;
             let v = if p.require.unwrap_or(true) { v } else { v.allow_unauthenticated() };
             b.with_client_cert_verifier(v.build().map_err(|e| format!("client verifier: {e}"))?)
         } else {
@@ -326,7 +379,7 @@ pub fn load(f: &TlsFiles, need_server: bool) -> Result<TlsConfig, String> {
         let b = if p.verify.or(client_default.verify).unwrap_or(true) {
             let ca = p.ca_list.as_ref().or(client_default.ca_list.as_ref()).or(f.ca.as_ref());
             let roots = ca.map(roots_of).transpose()?.ok_or_else(|| format!("tls profile [client:{target}]: needs ca_list (or verify_certificate = no)"))?;
-            b.with_root_certificates(roots)
+            server_verified(b, roots, p.crl.as_ref().or(client_default.crl.as_ref()).or(f.crl.as_ref()), &provider)?
         } else {
             b.dangerous().with_custom_certificate_verifier(Arc::new(NoVerify(provider.clone())))
         };
@@ -341,8 +394,8 @@ pub fn load(f: &TlsFiles, need_server: bool) -> Result<TlsConfig, String> {
 
     let client = match roots {
         Some(roots) => {
-            let b =
-                ClientConfig::builder_with_provider(provider).with_safe_default_protocol_versions().map_err(|e| e.to_string())?.with_root_certificates(roots);
+            let b = ClientConfig::builder_with_provider(provider.clone()).with_safe_default_protocol_versions().map_err(|e| e.to_string())?;
+            let b = server_verified(b, roots, client_default.crl.as_ref().or(f.crl.as_ref()), &provider)?;
             let own = match (&client_default.certificate, &client_default.private_key) {
                 (Some(c), Some(k)) => Some((c, k)),
                 _ => own,
@@ -392,6 +445,60 @@ verify_certificate = 0\n\
         assert_eq!((p.verify, p.require), (None, Some(false)));
         assert_eq!(p.ca_list.as_deref(), Some(Path::new("/etc/f/ca/x.pem")));
         assert_eq!(s[2].2.verify, Some(false));
+    }
+
+    /// Whether a client with `cfg` and a server with `srv` complete a handshake (in memory).
+    fn mem_handshake(cli: Arc<ClientConfig>, srv: Arc<ServerConfig>) -> bool {
+        let name = rustls::pki_types::ServerName::try_from("127.0.0.1").unwrap();
+        let mut c = rustls::ClientConnection::new(cli, name).unwrap();
+        let mut s = rustls::ServerConnection::new(srv).unwrap();
+        for _ in 0..10 {
+            let mut buf = Vec::new();
+            while c.wants_write() {
+                c.write_tls(&mut buf).unwrap();
+            }
+            if s.read_tls(&mut buf.as_slice()).is_err() || s.process_new_packets().is_err() {
+                return false;
+            }
+            buf.clear();
+            while s.wants_write() {
+                s.write_tls(&mut buf).unwrap();
+            }
+            if c.read_tls(&mut buf.as_slice()).is_err() || c.process_new_packets().is_err() {
+                return false;
+            }
+            if !c.is_handshaking() && !s.is_handshaking() {
+                return true;
+            }
+        }
+        false
+    }
+
+    #[test]
+    fn crls_refuse_revoked_peers_on_both_sides() {
+        let d = Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/crl");
+        let files = |leaf: &str, crl: bool| TlsFiles {
+            cert: Some(d.join(format!("{leaf}.pem"))),
+            key: Some(d.join(format!("{leaf}.key"))),
+            ca: Some(d.join("ca.pem")),
+            verify_client: true,
+            crl: crl.then(|| d.join("crl.pem")),
+            ..TlsFiles::default()
+        };
+        let pair = |client: &str, server: &str, crl: bool| {
+            let (Ok(c), Ok(s)) = (load(&files(client, crl), true), load(&files(server, crl), true)) else { panic!("load") };
+            mem_handshake(c.client.unwrap(), s.server.unwrap())
+        };
+        assert!(pair("ok", "ok", true), "neither revoked");
+        assert!(!pair("revoked", "ok", true), "the server refuses a revoked client");
+        assert!(!pair("ok", "revoked", true), "the client refuses a revoked server");
+        assert!(pair("revoked", "revoked", false), "without the CRL both pass");
+
+        // In a profile, relative to the file.
+        let text = "[server:default]\ncrl = crl.pem\n";
+        assert_eq!(parse_profiles(text, &d).unwrap()[0].2.crl.as_deref(), Some(d.join("crl.pem").as_path()));
+        let bad = TlsFiles { crl: Some(d.join("ca.pem")), ..files("ok", false) };
+        assert!(load(&bad, true).err().is_some_and(|e| e.contains("no CRLs found")));
     }
 
     #[test]

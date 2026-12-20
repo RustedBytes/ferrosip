@@ -108,8 +108,10 @@ The fields are named after the Kamailio core parameters:
 
 ### TLS (`tls.rs`)
 
-`TlsFiles` holds `cert`, `key`, `ca`, `verify_client`, `sni` (name, cert,
-key), `profile`, `session_cache` and `tickets`.
+`TlsFiles` holds `cert`, `key`, `ca`, `verify_client`, `crl`, `sni` (name,
+cert, key), `profile`, `session_cache` and `tickets`. With `crl` (PEM CRLs),
+both sides refuse a peer whose certificate is revoked; an expired CRL fails
+the handshake, and a certificate whose issuer has no CRL there is accepted.
 
 `tls::load(&files, need_server)` returns a `TlsConfig`. It has the default
 `server` / `client` configs. It also has `server_by_local` and

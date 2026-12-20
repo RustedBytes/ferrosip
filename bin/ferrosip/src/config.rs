@@ -566,6 +566,7 @@ pub const TLS: &[ParamSpec] = &[
     schema::p("key", Ty::Str, "", "Private key (PEM)"),
     schema::p("ca", Ty::Str, "", "CA bundle (PEM): verifies servers, and clients with verify_client"),
     schema::p("verify_client", Ty::Bool, "false", "Require and verify client certificates (mutual TLS)"),
+    schema::p("crl", Ty::Str, "", "Certificate revocation lists (PEM) checked for the peers' certificates"),
     schema::p("sni", Ty::List(&Ty::Str), "", "Extra certificates by SNI name: \"name=cert.pem,key.pem\" (default section only)"),
     schema::p("session_cache", schema::UINT, "", "Server session cache entries (0: no resumption; default section only)"),
     schema::p("tickets", Ty::Bool, "false", "Stateless session tickets (default section only)"),
