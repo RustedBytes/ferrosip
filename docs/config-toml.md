@@ -159,13 +159,32 @@ ferrosip schema [--markdown] [module]             # parameter reference from the
    - shutdown timeout and advertise address;
    - TCP limits and timeouts, and WebSocket origins and deflate.
 
-   `[[listen]]` takes `proto`, `addr`, optional `advertise` and `tls`.
-   Several listeners of one transport (say `127.0.0.1:5060` for local
-   services and a VPN or LAN address for phones) work as Kamailio's
+   `[[listen]]` takes `proto`, `addr`, optional `advertise`, `networks`
+   and `tls`. Several listeners of one transport (say `127.0.0.1:5060` for
+   local services and a VPN or LAN address for phones) work as Kamailio's
    `mhomed`: a message to a peer leaves from the listener on the address
    the kernel routes that peer from, with that listener's address in Via
    and Record-Route (a double Record-Route when the request crosses from
    one listener to another). Every listener's address counts as `myself`.
+   `networks` (CIDR) decides before the kernel: a peer in a listener's
+   networks gets that listener, the most specific network winning — the
+   same on every host, as an SBC's access and core sides need. New TCP,
+   TLS and WebSocket connections are dialled from the chosen listener's
+   address. Under `topoh`/`topos` each side of a doubled Record-Route sees
+   only the entry facing it, and `$Ri`/`$Rp` give the listener facing the
+   message's source.
+
+   ```toml
+   [[listen]]
+   proto = "udp"
+   addr = "203.0.113.10:5060"
+   networks = ["0.0.0.0/0"]
+
+   [[listen]]
+   proto = "udp"
+   addr = "10.0.0.5:5060"
+   networks = ["10.0.0.0/8"]
+   ```
    `[tls.<name>]` takes `cert`, `key`, `ca`, `verify_client`, `crl`
    (revocation lists, PEM, for the peers' certificates), `ocsp` (an OCSP
    response, DER, stapled for `cert`) and `sni`:

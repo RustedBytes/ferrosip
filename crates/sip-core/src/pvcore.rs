@@ -643,8 +643,8 @@ pub(crate) fn register(reg: &mut Registry) {
     ro(reg, "proto", |c| Val::Str(c.src.proto.via_name().to_ascii_lowercase()));
     ro(reg, "af", |c| Val::Str(if c.src.addr.is_ipv4() { "INET" } else { "INET6" }.into()));
     ro(reg, "conid", |c| c.src.conn.and_then(|i| i64::try_from(i).ok()).map_or(Val::Null, Val::Int));
-    ro(reg, "Ri", |c| c.net.advertise(c.src.proto).map_or(Val::Null, |a| Val::Str(a.ip().to_string())));
-    ro(reg, "Rp", |c| c.net.advertise(c.src.proto).map_or(Val::Null, |a| Val::Int(i64::from(a.port()))));
+    ro(reg, "Ri", |c| c.net.advertise_to(c.src.proto, c.src.addr).map_or(Val::Null, |a| Val::Str(a.ip().to_string())));
+    ro(reg, "Rp", |c| c.net.advertise_to(c.src.proto, c.src.addr).map_or(Val::Null, |a| Val::Int(i64::from(a.port()))));
     // --- Digest credentials (Kamailio pv_get_authattr, pv_core.c) ----------
     for (name, field) in [
         ("au", AuthField::User),

@@ -157,6 +157,12 @@ pub trait Outbound: Send + Sync {
     fn advertise_to(&self, proto: Proto, _dst: SocketAddr) -> Option<SocketAddr> {
         self.advertise(proto)
     }
+    /// The bound address of the listener a message to `dst` over `proto`
+    /// leaves from, when there is a choice (several listeners of `proto`);
+    /// `None`: any socket of the transport will do.
+    fn local_for(&self, _proto: Proto, _dst: SocketAddr) -> Option<SocketAddr> {
+        None
+    }
     /// Every address we listen on (as advertised), for `myself` checks.
     fn local_addrs(&self) -> Vec<SocketAddr> {
         Proto::ALL.iter().filter_map(|p| self.advertise(*p)).collect()

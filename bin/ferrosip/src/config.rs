@@ -558,6 +558,12 @@ pub const LISTEN: &[ParamSpec] = &[
     schema::p("proto", Ty::Enum(&[("udp", "udp"), ("tcp", "tcp"), ("tls", "tls"), ("ws", "ws"), ("wss", "wss")]), "", "Transport"),
     schema::p("addr", Ty::Str, "", "ip:port to bind"),
     schema::p("advertise", Ty::Str, "", "ip:port for Via/Contact instead of addr"),
+    schema::p(
+        "networks",
+        Ty::List(&Ty::Str),
+        "",
+        "Destinations sent from this listener (CIDR) when several listeners share a transport; the most specific wins, else the kernel's route",
+    ),
     schema::p("tls", Ty::Str, "default", "[tls.<name>] section for tls/wss listeners"),
 ];
 
@@ -631,6 +637,7 @@ pub struct ListenSpec {
     pub proto: String,
     pub addr: String,
     pub advertise: Option<String>,
+    pub networks: Vec<String>,
     pub tls: Option<String>,
 }
 
@@ -699,7 +706,10 @@ pub fn settings(l: &Layered) -> Result<Settings, Vec<String>> {
                 }
                 let get = |k: &str| s.get(k).and_then(|a| a.first()).and_then(|a| a.str().ok()).map(str::to_string);
                 match (get("proto"), get("addr")) {
-                    (Some(proto), Some(addr)) => listen.push(ListenSpec { proto, addr, advertise: get("advertise"), tls: get("tls") }),
+                    (Some(proto), Some(addr)) => {
+                        let networks = s.get("networks").map_or_else(Vec::new, |a| a.iter().filter_map(|a| a.str().ok().map(str::to_string)).collect());
+                        listen.push(ListenSpec { proto, addr, advertise: get("advertise"), networks, tls: get("tls") });
+                    }
                     _ => errors.push(format!("{at}: needs proto and addr")),
                 }
             }

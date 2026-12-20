@@ -207,6 +207,9 @@ pub(super) fn apply_toml(o: &mut Opts) -> Result<Option<(config::Layered, Vec<co
             if let Some(a) = &ls.advertise {
                 li.advertise = Some(a.parse().map_err(|_| format!("{}: listen {}: advertise {a:?} is not ip:port", file.display(), ls.addr))?);
             }
+            for n in &ls.networks {
+                li.networks.push(sip_transport::select::Cidr::parse(n).map_err(|e| format!("{}: listen {}: networks: {e}", file.display(), ls.addr))?);
+            }
             if let Some(name) = ls.tls.as_deref().filter(|n| *n != "default") {
                 let t = s.tls.get(name).ok_or_else(|| format!("{}: listen {}: no [tls.{name}] section", file.display(), ls.addr))?;
                 let _ = writeln!(profiles, "[server:{}]", li.addr);

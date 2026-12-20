@@ -5,6 +5,7 @@
 #![warn(clippy::let_underscore_must_use)]
 
 pub mod ocsp;
+pub mod select;
 pub mod tcp;
 pub mod tls;
 pub mod udp;
@@ -203,6 +204,8 @@ struct Bound {
     addr: SocketAddr,
     advertise: SocketAddr,
     udp: Option<UdpSocket>,
+    /// `[[listen]] networks`: destinations this listener sends to.
+    networks: Vec<select::Cidr>,
 }
 
 /// Sends over any transport; implements `Outbound` for modules and timers.
@@ -248,6 +251,18 @@ impl Net {
             return Some(first);
         }
         let of = || self.bound.iter().filter(|b| b.proto == proto && b.addr.is_ipv4() == dst.is_ipv4());
+        // Explicit networks first: the most specific wins, ties go to the first listener.
+        let mut best: Option<(u8, &Bound)> = None;
+        for b in of() {
+            if let Some(len) = select::best_match(&b.networks, dst.ip())
+                && best.is_none_or(|(l, _)| len > l)
+            {
+                best = Some((len, b));
+            }
+        }
+        if let Some((_, b)) = best {
+            return Some(b);
+        }
         let src = self.source_ip(dst.ip());
         of().find(|b| Some(b.addr.ip()) == src).or_else(|| of().find(|b| b.addr.ip().is_unspecified())).or(Some(first))
     }
@@ -267,7 +282,16 @@ impl Outbound for Net {
                 Some(s) => s.send_to(data, dst.addr).map(|_| ()),
                 None => Err(io::Error::other("no UDP listener")),
             },
-            _ => self.tcp.send(dst, data),
+            // A new connection is dialled from the chosen listener's address (several of this transport); an open
+            // one to the destination is reused whatever its local address.
+            p => {
+                let local = if self.bound.iter().filter(|b| b.proto == p).nth(1).is_some() {
+                    self.pick(p, dst.addr).map(|b| b.addr.ip()).filter(|ip| !ip.is_unspecified())
+                } else {
+                    None
+                };
+                self.tcp.send_from(dst, data, local)
+            }
         };
         // Every send through the transport is counted (and logged) here.
         sip_core::net::note_send(dst, r)
@@ -294,32 +318,44 @@ impl Outbound for Net {
         self.advertise.get(proto.index()).copied().flatten().or_else(|| self.advertise.iter().flatten().next().copied())
     }
 
+    fn local_for(&self, proto: Proto, dst: SocketAddr) -> Option<SocketAddr> {
+        // One listener of the transport: nothing to choose.
+        self.bound.iter().filter(|b| b.proto == proto).nth(1)?;
+        self.pick(proto, dst).map(|b| b.addr)
+    }
+
     fn advertise_to(&self, proto: Proto, dst: SocketAddr) -> Option<SocketAddr> {
         self.pick(proto, dst).map(|b| b.advertise).or_else(|| self.advertise(proto))
     }
 
     fn local_addrs(&self) -> Vec<SocketAddr> {
+        // Each listener's advertised and bound address (a request may name either).
         let mut v: Vec<SocketAddr> = self.bound.iter().map(|b| b.advertise).collect();
+        v.extend(self.bound.iter().map(|b| b.addr).filter(|a| !a.ip().is_unspecified()));
         v.extend(self.advertise.iter().flatten());
+        v.sort();
         v.dedup();
         v
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct Listen {
     pub proto: Proto,
     pub addr: SocketAddr,
     /// Address to put in Via/Contact for this protocol instead of the bind
     /// address (ferrosip.toml `[[listen]] advertise`).
     pub advertise: Option<SocketAddr>,
+    /// Destinations sent from this listener when several share its transport
+    /// (`[[listen]] networks`): the most specific wins over the kernel's route.
+    pub networks: Vec<select::Cidr>,
 }
 
 impl Listen {
     /// `udp:`, `tcp:`, `tls:`, `ws:`, `wss:` + `ip:port` (bare `ip:port` = UDP).
     pub fn parse(s: &str) -> Result<Self, String> {
         let d = Dest::parse(s)?;
-        Ok(Self { proto: d.proto, addr: d.addr, advertise: None })
+        Ok(Self { proto: d.proto, addr: d.addr, advertise: None, networks: Vec::new() })
     }
 }
 
@@ -361,7 +397,7 @@ pub fn start(cfg: &Config, handler: Arc<dyn Handler>) -> Result<(Arc<Net>, Vec<J
                 tcp_listeners.push((tl, p));
             }
         }
-        bound.push(Bound { proto: l.proto, addr: l.addr, advertise: advertised, udp: send_sock });
+        bound.push(Bound { proto: l.proto, addr: l.addr, advertise: advertised, udp: send_sock, networks: l.networks.clone() });
     }
 
     let tls = load_tls(cfg)?;
@@ -719,9 +755,9 @@ mod dispatch_error_tests {
             tcp: TcpService::new(TcpOpts::default(), None).unwrap(),
             advertise: [Some(lo_addr), Some(tcp_addr), None, None, None],
             bound: vec![
-                Bound { proto: Proto::Udp, addr: lo_addr, advertise: lo_addr, udp: Some(lo) },
-                Bound { proto: Proto::Udp, addr: wan_addr, advertise: wan_addr, udp: None },
-                Bound { proto: Proto::Tcp, addr: tcp_addr, advertise: tcp_addr, udp: None },
+                Bound { proto: Proto::Udp, addr: lo_addr, advertise: lo_addr, udp: Some(lo), networks: Vec::new() },
+                Bound { proto: Proto::Udp, addr: wan_addr, advertise: wan_addr, udp: None, networks: Vec::new() },
+                Bound { proto: Proto::Tcp, addr: tcp_addr, advertise: tcp_addr, udp: None, networks: Vec::new() },
             ],
             routes: std::sync::RwLock::default(),
         };
@@ -737,6 +773,35 @@ mod dispatch_error_tests {
         let mine = net.local_addrs();
         assert!(mine.contains(&wan_addr) && mine.contains(&lo_addr), "{mine:?}");
         assert!(sip_core::net::is_myself(&net, &wan_addr.ip().to_string()), "every listener is myself");
+    }
+
+    /// `[[listen]] networks` decide before the kernel's route: the most
+    /// specific network wins.
+    #[test]
+    fn listener_networks_win_over_the_route() {
+        let access: SocketAddr = "203.0.113.1:5060".parse().unwrap();
+        let core: SocketAddr = "10.0.0.1:5060".parse().unwrap();
+        let net = |n: &[&str]| n.iter().map(|c| select::Cidr::parse(c).unwrap()).collect::<Vec<_>>();
+        let net = Net {
+            udp: None,
+            tcp: TcpService::new(TcpOpts::default(), None).unwrap(),
+            advertise: [Some(access), None, None, None, None],
+            bound: vec![
+                Bound { proto: Proto::Udp, addr: access, advertise: access, udp: None, networks: net(&["0.0.0.0/0"]) },
+                Bound { proto: Proto::Udp, addr: core, advertise: core, udp: None, networks: net(&["10.0.0.0/8", "192.0.2.5"]) },
+            ],
+            routes: std::sync::RwLock::default(),
+        };
+        // The kernel would pick the access side for all of them.
+        for ip in ["10.2.3.4", "192.0.2.5", "198.51.100.7"] {
+            sip_core::sync::write(&net.routes).insert(ip.parse().unwrap(), Some(access.ip()));
+        }
+        assert_eq!(net.advertise_to(Proto::Udp, "10.2.3.4:5060".parse().unwrap()), Some(core), "a core network");
+        assert_eq!(net.advertise_to(Proto::Udp, "192.0.2.5:5060".parse().unwrap()), Some(core), "a core trunk's address");
+        assert_eq!(net.advertise_to(Proto::Udp, "198.51.100.7:5060".parse().unwrap()), Some(access), "the rest of the world");
+        // The bound address a worker's socket is compared with (Ctx::send keeps its own only when it is this one).
+        assert_eq!(net.local_for(Proto::Udp, "10.2.3.4:5060".parse().unwrap()), Some(core));
+        assert_eq!(net.local_for(Proto::Tcp, "10.2.3.4:5060".parse().unwrap()), None, "no TCP listener: nothing to choose");
     }
 
     #[test]

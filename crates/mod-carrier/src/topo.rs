@@ -20,6 +20,10 @@
 //!   Record-Route URIs, before routing (a receive filter), so in-dialog
 //!   requests still go through them.
 //!
+//! * Our own doubled Record-Route (when a call changes interface or
+//!   transport): each side gets only the entry naming the listener facing
+//!   it.
+//!
 //! Not done: Call-ID masking (`mask_callid=1` is refused).
 
 use crate::{b64, rand_u64, unb64};
@@ -32,6 +36,16 @@ use sip_parser::uri::{name_addr, split_list};
 use sip_parser::{HdrFlags, HdrKind, Msg, parse_uri};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+
+fn transport_param(p: Proto) -> &'static str {
+    match p {
+        Proto::Udp => "",
+        Proto::Tcp => ";transport=tcp",
+        Proto::Tls => ";transport=tls",
+        Proto::Ws => ";transport=ws",
+        Proto::Wss => ";transport=wss",
+    }
+}
 
 pub struct Topo {
     stateful: bool,
@@ -94,7 +108,7 @@ impl Topo {
     }
 
     fn host_for(&self, dst: &Dest) -> Option<String> {
-        let adv = self.net.get()?.advertise(dst.proto)?;
+        let adv = self.net.get()?.advertise_to(dst.proto, dst.addr)?;
         let ip = lock(&self.mask_ip).clone().unwrap_or_else(|| adv.ip().to_string());
         let ip = if ip.contains(':') && !ip.starts_with('[') { format!("[{ip}]") } else { ip };
         let t = match dst.proto {
@@ -137,6 +151,58 @@ impl Topo {
                 changed = true;
             }
         }
+        // Our own doubled Record-Route (`r2`: one entry per interface or
+        // transport) names both sides. Each side gets only one entry, the
+        // one naming the listener facing it, rewritten from the other if a
+        // reply came back with only that one; popping our entries needs no
+        // partner. So neither side learns the other's address.
+        if let Some(n) = self.net.get()
+            && let Some(facing) = n.advertise_to(dst.proto, dst.addr)
+        {
+            let tp = transport_param(dst.proto);
+            let locals = n.local_addrs();
+            let mut own = Vec::new();
+            for h in m.headers.iter().filter(|h| h.kind == HdrKind::RecordRoute) {
+                let items = split_list(h.body);
+                let [item] = items.as_slice() else { continue };
+                let uri = name_addr(item).0;
+                let Some(p) = parse_uri(uri) else { continue };
+                if p.param(b"r2").is_none() {
+                    continue;
+                }
+                let host = String::from_utf8_lossy(p.host);
+                let port = p.port.unwrap_or(5060);
+                if !sip_core::net::is_myself(&**n, &host) || !locals.iter().any(|a| a.port() == port) {
+                    continue;
+                }
+                let ip = host.trim_matches(|c| c == '[' || c == ']').parse::<std::net::IpAddr>().ok();
+                let t = p.param(b"transport").map_or_else(|| "udp".to_string(), |t| String::from_utf8_lossy(t).to_ascii_lowercase());
+                let same_tp = t == tp.strip_prefix(";transport=").unwrap_or("udp");
+                let faces = ip == Some(facing.ip()) && port == facing.port() && same_tp;
+                own.push((h.start, h.end, uri, faces, p));
+            }
+            let keep = own.iter().position(|o| o.3);
+            if own.len() > 1 || (own.len() == 1 && keep.is_none()) {
+                for (i, (start, end, uri, _, p)) in own.iter().enumerate() {
+                    if Some(i) == keep {
+                        continue;
+                    }
+                    if keep.is_none() && i == 0 {
+                        let user = p.user.map_or_else(String::new, |u| format!("{}@", String::from_utf8_lossy(u)));
+                        let rest: String = String::from_utf8_lossy(p.params)
+                            .split(';')
+                            .filter(|x| !x.is_empty() && !x.to_ascii_lowercase().starts_with("transport="))
+                            .flat_map(|x| [";", x])
+                            .collect();
+                        let scheme = String::from_utf8_lossy(p.scheme);
+                        lumps.replace(m.offset_of(uri), uri.len(), format!("{scheme}:{user}{facing}{tp}{rest}").into_bytes());
+                    } else {
+                        lumps.delete(*start, end.saturating_sub(*start));
+                    }
+                }
+                changed = true;
+            }
+        }
         // Record-Route of other proxies → us (requests: the next hop is the
         // other side; replies give it back unmasked, see `unmask`).
         if m.is_request()
@@ -149,7 +215,7 @@ impl Topo {
                     let Some(p) = parse_uri(uri) else { continue };
                     let ours = net.is_some_and(|n| {
                         sip_core::net::is_myself(&**n, &String::from_utf8_lossy(p.host))
-                            && p.port.is_none_or(|port| Proto::ALL.iter().filter_map(|pr| n.advertise(*pr)).any(|a| a.port() == port))
+                            && p.port.is_none_or(|port| n.local_addrs().iter().any(|a| a.port() == port))
                     });
                     if p.param(uparam.as_bytes()).is_some() || ours {
                         continue;
@@ -348,6 +414,54 @@ mod tests {
     }
 
     use crate::testutil::{FakeNet, crlf, rendered, udp, with_ctx};
+
+    /// Access 203.0.113.1 (the internet), core 10.0.0.1 (10.0.0.0/8).
+    struct TwoSided;
+
+    impl Outbound for TwoSided {
+        fn send(&self, _: &Dest, _: &[u8]) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn advertise(&self, _: Proto) -> Option<std::net::SocketAddr> {
+            Some("203.0.113.1:5060".parse().unwrap())
+        }
+        fn advertise_to(&self, _: Proto, dst: std::net::SocketAddr) -> Option<std::net::SocketAddr> {
+            let core = matches!(dst.ip(), std::net::IpAddr::V4(a) if a.octets()[0] == 10);
+            Some(if core { "10.0.0.1:5060" } else { "203.0.113.1:5060" }.parse().unwrap())
+        }
+        fn local_addrs(&self) -> Vec<std::net::SocketAddr> {
+            vec!["203.0.113.1:5060".parse().unwrap(), "10.0.0.1:5060".parse().unwrap()]
+        }
+    }
+
+    #[test]
+    fn multi_homed_each_side_sees_only_the_record_route_facing_it() {
+        let t = Topo::new(true);
+        let _ = t.net.set(Arc::new(TwoSided));
+        let msg = |first: &str| {
+            crlf(&format!(
+                "{first}\nVia: SIP/2.0/UDP 10.0.0.1:5060;branch=z9hG4bKus\nRecord-Route: <sip:10.0.0.1:5060;r2=on;lr;did=1>\n\
+Record-Route: <sip:203.0.113.1:5060;r2=on;lr;did=1>\nFrom: <sip:a@x>;tag=1\nTo: <sip:b@x>\nCall-ID: c\nCSeq: 1 INVITE\nContent-Length: 0\n\n"
+            ))
+        };
+        let to_core = String::from_utf8(t.filter(&udp("10.1.1.1:5060"), msg("INVITE sip:b@10.1.1.1 SIP/2.0").as_bytes()).unwrap()).unwrap();
+        assert!(to_core.contains("Record-Route: <sip:10.0.0.1:5060;r2=on;lr;did=1>\r\n"), "{to_core}");
+        assert!(!to_core.contains("203.0.113.1"), "{to_core}");
+        let to_access = String::from_utf8(t.filter(&udp("198.51.100.7:5060"), msg("SIP/2.0 200 OK").as_bytes()).unwrap()).unwrap();
+        assert!(to_access.contains("Record-Route: <sip:203.0.113.1:5060;r2=on;lr;did=1>\r\n"), "{to_access}");
+        assert!(!to_access.contains("Record-Route: <sip:10.0.0.1"), "{to_access}");
+
+        // The callee echoes the one entry it got: the reply to the caller
+        // gets it renamed to the interface (and transport) facing the caller.
+        let echoed = crlf(
+            "SIP/2.0 200 OK\nVia: SIP/2.0/TCP 198.51.100.7:5070;branch=z9hG4bKc\nRecord-Route: <sip:10.0.0.1:5060;r2=on;lr;did=1>\n\
+From: <sip:a@x>;tag=1\nTo: <sip:b@x>;tag=2\nCall-ID: c\nCSeq: 1 INVITE\nContent-Length: 0\n\n",
+        );
+        let tcp = Dest::new(Proto::Tcp, "198.51.100.7:5070".parse().unwrap());
+        let back = String::from_utf8(t.filter(&tcp, echoed.as_bytes()).unwrap()).unwrap();
+        assert!(back.contains("Record-Route: <sip:203.0.113.1:5060;transport=tcp;r2=on;lr;did=1>\r\n"), "{back}");
+        assert!(!back.contains("10.0.0.1"), "{back}");
+    }
 
     /// A topoh/topos instance that advertises 192.0.2.10:5060.
     fn topo(stateful: bool) -> Topo {

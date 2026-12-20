@@ -587,7 +587,14 @@ impl TcpService {
     /// Asynchronous connect (Kamailio `tcp_async`): returns immediately; data
     /// written before the handshake completes is queued and flushed by the
     /// owning reader on EPOLLOUT.
+    #[cfg(test)]
     fn connect(&self, proto: Proto, addr: SocketAddr) -> io::Result<Arc<Conn>> {
+        self.connect_from(proto, addr, None)
+    }
+
+    /// `connect`, with the socket bound to `local` first (port chosen by the
+    /// kernel): the listener picked for the destination on a multi-homed host.
+    fn connect_from(&self, proto: Proto, addr: SocketAddr, local: Option<IpAddr>) -> io::Result<Arc<Conn>> {
         let slot = self.reserve().ok_or_else(|| io::Error::other("tcp_max_connections reached"))?;
         let io = match proto {
             Proto::Tcp | Proto::Ws => ConnIo::Plain(Vec::new()),
@@ -605,7 +612,21 @@ impl TcpService {
             }
             Proto::Udp => return Err(io::Error::other("not a stream protocol")),
         };
-        let stream = TcpStream::connect(addr)?;
+        let stream = match local.filter(|ip| ip.is_ipv4() == addr.is_ipv4()) {
+            None => TcpStream::connect(addr)?,
+            Some(ip) => {
+                let sock = socket2::Socket::new(socket2::Domain::for_address(addr), socket2::Type::STREAM, Some(socket2::Protocol::TCP))?;
+                sock.bind(&SocketAddr::new(ip, 0).into())?;
+                sock.set_nonblocking(true)?;
+                match sock.connect(&addr.into()) {
+                    Ok(()) => {}
+                    // Under way, as mio's own connect: the reader finishes it on EPOLLOUT.
+                    Err(e) if e.raw_os_error() == Some(EINPROGRESS) || e.kind() == ErrorKind::WouldBlock => {}
+                    Err(e) => return Err(e),
+                }
+                TcpStream::from_std(sock.into())
+            }
+        };
         self.tune(&stream);
         let mut conn = self.new_conn(stream, addr, proto, io, true);
         if proto.is_ws() {
@@ -847,3 +868,10 @@ mod tests;
 /// connections (no reader thread) unless a test says otherwise.
 #[cfg(test)]
 mod io_tests;
+
+/// `EINPROGRESS`: a non-blocking `connect` has started (`ErrorKind::InProgress`
+/// is not stable yet; Linux and the BSDs number it differently).
+#[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd", target_os = "dragonfly"))]
+const EINPROGRESS: i32 = 36;
+#[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd", target_os = "dragonfly")))]
+const EINPROGRESS: i32 = 115;

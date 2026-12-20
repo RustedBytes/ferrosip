@@ -268,6 +268,18 @@ fn a_panicking_close_handler_still_releases_the_connection() {
     assert!(t.connections().is_empty());
 }
 
+/// A new connection is dialled from the address it is given (the listener
+/// chosen for the destination on a multi-homed host).
+#[test]
+fn a_connection_is_dialled_from_the_chosen_address() {
+    let peer = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let t = TcpService::new(TcpOpts::default(), None).unwrap();
+    let dst = Dest::new(Proto::Tcp, peer.local_addr().unwrap());
+    t.send_from(&dst, b"OPTIONS sip:x SIP/2.0\r\n\r\n", Some("127.0.0.2".parse().unwrap())).unwrap();
+    let (_, from) = peer.accept().unwrap();
+    assert_eq!(from.ip(), "127.0.0.2".parse::<IpAddr>().unwrap());
+}
+
 #[test]
 fn connect_refusals() {
     let t = TcpService::new(TcpOpts::default(), None).unwrap();
