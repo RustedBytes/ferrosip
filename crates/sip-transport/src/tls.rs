@@ -12,14 +12,24 @@
 //!   list, verification and `server_name` for one peer; `[server:default]` /
 //!   `[client:default]` change the defaults. Keys: `certificate`,
 //!   `private_key`, `ca_list`, `verify_certificate`, `require_certificate`,
-//!   `server_name` (relative paths are relative to the profile file).
+//!   `server_name`, `crl` (relative paths are relative to the profile file).
+//! * OCSP stapling: `ocsp` (a DER OCSP response for the listener's
+//!   certificate, refreshed by the operator) is sent to clients that ask.
+//!   A response a server staples is checked (`ocsp.rs`): revoked fails the
+//!   handshake; one that proves nothing (malformed, out of date, not signed
+//!   by the issuer or its responder) is ignored, or fails the handshake
+//!   with `require_ocsp`, which also fails a server that staples none.
+//! * Revocation: `crl` (PEM, one or more CRLs) is checked for the peer's
+//!   certificate, on both sides. A certificate whose issuer has no CRL there
+//!   is accepted; an expired CRL fails the handshake, as with OpenSSL.
 //! * Session resumption: a session cache (`--tls-session-cache N`, 0 = off)
 //!   and stateless tickets (`--tls-tickets`).
 
+use rustls::client::WebPkiServerVerifier;
 use rustls::crypto::CryptoProvider;
 use rustls::pki_types::pem::PemObject;
-use rustls::pki_types::{CertificateDer, PrivateKeyDer};
-use rustls::server::{ClientHello, ResolvesServerCert, WebPkiClientVerifier};
+use rustls::pki_types::{CertificateDer, CertificateRevocationListDer, PrivateKeyDer};
+use rustls::server::{ClientCertVerifierBuilder, ClientHello, ResolvesServerCert, WebPkiClientVerifier};
 use rustls::sign::CertifiedKey;
 use rustls::{ClientConfig, RootCertStore, ServerConfig};
 use std::collections::HashMap;
@@ -37,6 +47,13 @@ pub struct TlsFiles {
     pub ca: Option<PathBuf>,
     /// Require and verify client certificates on TLS/WSS listeners.
     pub verify_client: bool,
+    /// Certificate revocation lists (PEM) for the peers' certificates.
+    pub crl: Option<PathBuf>,
+    /// An OCSP response (DER) for `cert`, stapled in handshakes.
+    pub ocsp: Option<PathBuf>,
+    /// Servers must staple a valid OCSP response saying their certificate
+    /// is good.
+    pub require_ocsp: bool,
     /// Extra certificates selected by SNI: (server name, cert, key).
     pub sni: Vec<(String, PathBuf, PathBuf)>,
     /// Per-listener / per-peer profiles (Kamailio tls.cfg syntax).
@@ -58,6 +75,9 @@ struct Profile {
     ca_list: Option<PathBuf>,
     verify: Option<bool>,
     require: Option<bool>,
+    crl: Option<PathBuf>,
+    ocsp: Option<PathBuf>,
+    require_ocsp: Option<bool>,
     server_name: Option<String>,
 }
 
@@ -98,7 +118,10 @@ fn parse_profiles(text: &str, base: &std::path::Path) -> Result<Vec<Section>, St
             "verify_certificate" => p.verify = Some(yes()),
             "require_certificate" => p.require = Some(yes()),
             "server_name" => p.server_name = Some(v.to_string()),
-            "method" | "cipher_list" | "verify_depth" | "server_id" | "crl" | "server_name_mode" | "tls_method" => {}
+            "crl" => p.crl = Some(path()),
+            "ocsp" => p.ocsp = Some(path()),
+            "require_ocsp" => p.require_ocsp = Some(yes()),
+            "method" | "cipher_list" | "verify_depth" | "server_id" | "server_name_mode" | "tls_method" => {}
             _ => return Err(bad("unknown key")),
         }
     }
@@ -138,6 +161,71 @@ impl rustls::client::danger::ServerCertVerifier for NoVerify {
     }
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
         self.0.signature_verification_algorithms.supported_schemes()
+    }
+}
+
+/// The certificate checks of webpki, then the OCSP response the server
+/// stapled (see the module's notes).
+#[derive(Debug)]
+struct StapleChecked {
+    inner: Arc<WebPkiServerVerifier>,
+    roots: Arc<RootCertStore>,
+    required: bool,
+}
+
+impl StapleChecked {
+    fn issuer(&self, leaf: &CertificateDer<'_>, intermediates: &[CertificateDer<'_>]) -> Option<crate::ocsp::Issuer> {
+        let name = crate::ocsp::issuer_name(leaf)?;
+        intermediates
+            .iter()
+            .filter_map(|c| crate::ocsp::Issuer::of_cert(c))
+            .find(|i| i.subject == name)
+            .or_else(|| self.roots.roots.iter().map(|a| crate::ocsp::Issuer::of_anchor(&a.subject, &a.subject_public_key_info)).find(|i| i.subject == name))
+    }
+}
+
+impl rustls::client::danger::ServerCertVerifier for StapleChecked {
+    fn verify_server_cert(
+        &self,
+        leaf: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        name: &rustls::pki_types::ServerName<'_>,
+        ocsp: &[u8],
+        now: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        self.inner.verify_server_cert(leaf, intermediates, name, ocsp, now)?;
+        let verified = rustls::client::danger::ServerCertVerified::assertion;
+        let unproven = || {
+            if self.required { Err(rustls::Error::InvalidCertificate(rustls::CertificateError::ApplicationVerificationFailure)) } else { Ok(verified()) }
+        };
+        if ocsp.is_empty() {
+            return unproven();
+        }
+        let Some(issuer) = self.issuer(leaf, intermediates) else { return unproven() };
+        match crate::ocsp::check(ocsp, leaf, &issuer, now.as_secs()) {
+            Ok(crate::ocsp::Status::Good) => Ok(verified()),
+            Ok(crate::ocsp::Status::Revoked) => Err(rustls::Error::InvalidCertificate(rustls::CertificateError::Revoked)),
+            Ok(crate::ocsp::Status::Unknown) | Err(_) => unproven(),
+        }
+    }
+    fn verify_tls12_signature(
+        &self,
+        m: &[u8],
+        c: &CertificateDer<'_>,
+        d: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        self.inner.verify_tls12_signature(m, c, d)
+    }
+    fn verify_tls13_signature(
+        &self,
+        m: &[u8],
+        c: &CertificateDer<'_>,
+        d: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        self.inner.verify_tls13_signature(m, c, d)
+    }
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.inner.supported_verify_schemes()
     }
 }
 
@@ -182,6 +270,44 @@ fn resumption(cfg: &mut ServerConfig, f: &TlsFiles) -> Result<(), String> {
     Ok(())
 }
 
+fn crls_of(p: &PathBuf) -> Result<Vec<CertificateRevocationListDer<'static>>, String> {
+    let v = CertificateRevocationListDer::pem_file_iter(p)
+        .map_err(|e| format!("{}: {e}", p.display()))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("{}: {e}", p.display()))?;
+    if v.is_empty() {
+        return Err(format!("{}: no CRLs found", p.display()));
+    }
+    Ok(v)
+}
+
+/// A client-certificate verifier for `roots`, with the CRLs in `crl`.
+fn client_verifier(roots: Arc<RootCertStore>, crl: Option<&PathBuf>, provider: &Arc<CryptoProvider>) -> Result<ClientCertVerifierBuilder, String> {
+    let v = WebPkiClientVerifier::builder_with_provider(roots, provider.clone());
+    Ok(match crl {
+        Some(c) => v.with_crls(crls_of(c)?).only_check_end_entity_revocation().allow_unknown_revocation_status().enforce_revocation_expiration(),
+        None => v,
+    })
+}
+
+/// A client config builder that verifies servers against `roots`, with the
+/// CRLs in `crl`, and checks the OCSP responses they staple.
+fn server_verified(
+    b: rustls::ConfigBuilder<ClientConfig, rustls::WantsVerifier>,
+    roots: Arc<RootCertStore>,
+    crl: Option<&PathBuf>,
+    require_ocsp: bool,
+    provider: &Arc<CryptoProvider>,
+) -> Result<rustls::ConfigBuilder<ClientConfig, rustls::client::WantsClientCert>, String> {
+    let v = WebPkiServerVerifier::builder_with_provider(roots.clone(), provider.clone());
+    let v = match crl {
+        Some(c) => v.with_crls(crls_of(c)?).only_check_end_entity_revocation().allow_unknown_revocation_status().enforce_revocation_expiration(),
+        None => v,
+    };
+    let inner = v.build().map_err(|e| format!("server verifier: {e}"))?;
+    Ok(b.dangerous().with_custom_certificate_verifier(Arc::new(StapleChecked { inner, roots, required: require_ocsp })))
+}
+
 fn certs(p: &PathBuf) -> Result<Vec<CertificateDer<'static>>, String> {
     let v = CertificateDer::pem_file_iter(p)
         .map_err(|e| format!("{}: {e}", p.display()))?
@@ -197,9 +323,18 @@ fn key(p: &PathBuf) -> Result<PrivateKeyDer<'static>, String> {
     PrivateKeyDer::from_pem_file(p).map_err(|e| format!("{}: {e}", p.display()))
 }
 
-fn certified(provider: &CryptoProvider, c: &PathBuf, k: &PathBuf) -> Result<Arc<CertifiedKey>, String> {
+fn certified(provider: &CryptoProvider, c: &PathBuf, k: &PathBuf, ocsp: Option<&PathBuf>) -> Result<Arc<CertifiedKey>, String> {
     let signing = provider.key_provider.load_private_key(key(k)?).map_err(|e| format!("{}: {e}", k.display()))?;
-    Ok(Arc::new(CertifiedKey::new(certs(c)?, signing)))
+    let mut ck = CertifiedKey::new(certs(c)?, signing);
+    if let Some(o) = ocsp {
+        let der = std::fs::read(o).map_err(|e| format!("{}: {e}", o.display()))?;
+        // An OCSPResponse is a DER SEQUENCE.
+        if der.first() != Some(&0x30) {
+            return Err(format!("{}: not a DER OCSP response", o.display()));
+        }
+        ck.ocsp = Some(der);
+    }
+    Ok(Arc::new(ck))
 }
 
 /// SNI → certificate, falling back to the default certificate.
@@ -224,6 +359,40 @@ impl ResolvesServerCert for SniResolver {
 #[allow(deprecated, reason = "ferrosip stays on the ring provider; rustls deprecates it only to promote aws-lc-rs")]
 pub fn ring_provider() -> Arc<CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
+}
+
+/// Every file the TLS configuration reads (the profiles' too), to watch for
+/// changes: a refreshed CRL or OCSP response, a renewed certificate.
+pub fn files(f: &TlsFiles) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = [&f.cert, &f.key, &f.ca, &f.crl, &f.ocsp, &f.profile].into_iter().flatten().cloned().collect();
+    for (_, c, k) in &f.sni {
+        out.push(c.clone());
+        out.push(k.clone());
+    }
+    let mut sections = Vec::new();
+    if let Some(p) = &f.profile
+        && let Ok(text) = std::fs::read_to_string(p)
+        && let Ok(s) = parse_profiles(&text, p.parent().unwrap_or(std::path::Path::new(".")))
+    {
+        sections.extend(s);
+    }
+    if let Some(t) = &f.profile_text
+        && let Ok(s) = parse_profiles(t, std::path::Path::new("/"))
+    {
+        sections.extend(s);
+    }
+    for (_, _, p) in sections {
+        out.extend([p.certificate, p.private_key, p.ca_list, p.crl, p.ocsp].into_iter().flatten());
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// What the files look like now (modification time and length of each):
+/// a change means a reload.
+pub fn stamp(files: &[PathBuf]) -> Vec<Option<(std::time::SystemTime, u64)>> {
+    files.iter().map(|p| std::fs::metadata(p).ok().and_then(|m| Some((m.modified().ok()?, m.len())))).collect()
 }
 
 pub fn load(f: &TlsFiles, need_server: bool) -> Result<TlsConfig, String> {
@@ -254,6 +423,12 @@ pub fn load(f: &TlsFiles, need_server: bool) -> Result<TlsConfig, String> {
             if let Some(v) = p.verify.or(p.require) {
                 f.verify_client = v;
             }
+            if p.crl.is_some() {
+                f.crl.clone_from(&p.crl);
+            }
+            if p.ocsp.is_some() {
+                f.ocsp.clone_from(&p.ocsp);
+            }
         } else {
             client_default = p.clone();
         }
@@ -279,16 +454,16 @@ pub fn load(f: &TlsFiles, need_server: bool) -> Result<TlsConfig, String> {
         let b = ServerConfig::builder_with_provider(provider.clone()).with_safe_default_protocol_versions().map_err(|e| e.to_string())?;
         let b = if f.verify_client {
             let roots = roots.clone().ok_or("--tls-verify-client needs --tls-ca")?;
-            let v = WebPkiClientVerifier::builder_with_provider(roots, provider.clone()).build().map_err(|e| format!("client verifier: {e}"))?;
+            let v = client_verifier(roots, f.crl.as_ref(), &provider)?.build().map_err(|e| format!("client verifier: {e}"))?;
             b.with_client_cert_verifier(v)
         } else {
             b.with_no_client_auth()
         };
         let mut by_name = HashMap::new();
         for (name, c, k) in &f.sni {
-            by_name.insert(name.to_ascii_lowercase(), certified(&provider, c, k)?);
+            by_name.insert(name.to_ascii_lowercase(), certified(&provider, c, k, None)?);
         }
-        let default = own.map(|(c, k)| certified(&provider, c, k)).transpose()?;
+        let default = own.map(|(c, k)| certified(&provider, c, k, f.ocsp.as_ref())).transpose()?;
         let mut cfg = b.with_cert_resolver(Arc::new(SniResolver { by_name, default }));
         resumption(&mut cfg, f)?;
         Some(Arc::new(cfg))
@@ -307,13 +482,13 @@ pub fn load(f: &TlsFiles, need_server: bool) -> Result<TlsConfig, String> {
         let verify = p.verify.unwrap_or(f.verify_client);
         let b = if verify {
             let ca = p.ca_list.as_ref().or(f.ca.as_ref()).ok_or_else(|| format!("tls profile [server:{target}]: verify_certificate needs ca_list"))?;
-            let v = WebPkiClientVerifier::builder_with_provider(roots_of(ca)?, provider.clone());
+            let v = client_verifier(roots_of(ca)?, p.crl.as_ref().or(f.crl.as_ref()), &provider)?;
             let v = if p.require.unwrap_or(true) { v } else { v.allow_unauthenticated() };
             b.with_client_cert_verifier(v.build().map_err(|e| format!("client verifier: {e}"))?)
         } else {
             b.with_no_client_auth()
         };
-        let mut cfg = b.with_cert_resolver(Arc::new(SniResolver { by_name: HashMap::new(), default: Some(certified(&provider, c, k)?) }));
+        let mut cfg = b.with_cert_resolver(Arc::new(SniResolver { by_name: HashMap::new(), default: Some(certified(&provider, c, k, p.ocsp.as_ref())?) }));
         resumption(&mut cfg, f)?;
         server_by_local.insert(addr, Arc::new(cfg));
     }
@@ -326,7 +501,8 @@ pub fn load(f: &TlsFiles, need_server: bool) -> Result<TlsConfig, String> {
         let b = if p.verify.or(client_default.verify).unwrap_or(true) {
             let ca = p.ca_list.as_ref().or(client_default.ca_list.as_ref()).or(f.ca.as_ref());
             let roots = ca.map(roots_of).transpose()?.ok_or_else(|| format!("tls profile [client:{target}]: needs ca_list (or verify_certificate = no)"))?;
-            b.with_root_certificates(roots)
+            let require = p.require_ocsp.or(client_default.require_ocsp).unwrap_or(f.require_ocsp);
+            server_verified(b, roots, p.crl.as_ref().or(client_default.crl.as_ref()).or(f.crl.as_ref()), require, &provider)?
         } else {
             b.dangerous().with_custom_certificate_verifier(Arc::new(NoVerify(provider.clone())))
         };
@@ -341,8 +517,9 @@ pub fn load(f: &TlsFiles, need_server: bool) -> Result<TlsConfig, String> {
 
     let client = match roots {
         Some(roots) => {
+            let b = ClientConfig::builder_with_provider(provider.clone()).with_safe_default_protocol_versions().map_err(|e| e.to_string())?;
             let b =
-                ClientConfig::builder_with_provider(provider).with_safe_default_protocol_versions().map_err(|e| e.to_string())?.with_root_certificates(roots);
+                server_verified(b, roots, client_default.crl.as_ref().or(f.crl.as_ref()), client_default.require_ocsp.unwrap_or(f.require_ocsp), &provider)?;
             let own = match (&client_default.certificate, &client_default.private_key) {
                 (Some(c), Some(k)) => Some((c, k)),
                 _ => own,
@@ -360,6 +537,27 @@ pub fn load(f: &TlsFiles, need_server: bool) -> Result<TlsConfig, String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_files_to_watch_and_their_changes() {
+        let dir = std::env::temp_dir().join(format!("sip-tls-watch-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let crl = dir.join("peers.crl");
+        std::fs::write(&crl, "one").unwrap();
+        let f = TlsFiles {
+            cert: Some(dir.join("a.pem")),
+            crl: Some(crl.clone()),
+            profile_text: Some(format!("[client:10.0.0.1:5061]\nca_list = {}\ncrl = {}\n", dir.join("p.ca").display(), crl.display())),
+            ..TlsFiles::default()
+        };
+        let files = files(&f);
+        assert_eq!(files, vec![dir.join("a.pem"), dir.join("p.ca"), crl.clone()], "the profiles' files too, once each");
+        let before = stamp(&files);
+        assert_eq!(before, stamp(&files), "nothing changed");
+        std::fs::write(&crl, "a longer one").unwrap();
+        assert_ne!(before, stamp(&files), "a rewritten CRL is a change");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     use super::*;
     use std::net::SocketAddr;
     use std::path::Path;
@@ -392,6 +590,150 @@ verify_certificate = 0\n\
         assert_eq!((p.verify, p.require), (None, Some(false)));
         assert_eq!(p.ca_list.as_deref(), Some(Path::new("/etc/f/ca/x.pem")));
         assert_eq!(s[2].2.verify, Some(false));
+    }
+
+    /// Whether a client with `cfg` and a server with `srv` complete a handshake (in memory).
+    fn mem_handshake(cli: Arc<ClientConfig>, srv: Arc<ServerConfig>) -> bool {
+        let name = rustls::pki_types::ServerName::try_from("127.0.0.1").unwrap();
+        let mut c = rustls::ClientConnection::new(cli, name).unwrap();
+        let mut s = rustls::ServerConnection::new(srv).unwrap();
+        for _ in 0..10 {
+            let mut buf = Vec::new();
+            while c.wants_write() {
+                c.write_tls(&mut buf).unwrap();
+            }
+            if s.read_tls(&mut buf.as_slice()).is_err() || s.process_new_packets().is_err() {
+                return false;
+            }
+            buf.clear();
+            while s.wants_write() {
+                s.write_tls(&mut buf).unwrap();
+            }
+            if c.read_tls(&mut buf.as_slice()).is_err() || c.process_new_packets().is_err() {
+                return false;
+            }
+            if !c.is_handshaking() && !s.is_handshaking() {
+                return true;
+            }
+        }
+        false
+    }
+
+    #[test]
+    fn crls_refuse_revoked_peers_on_both_sides() {
+        let d = Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/crl");
+        let files = |leaf: &str, crl: bool| TlsFiles {
+            cert: Some(d.join(format!("{leaf}.pem"))),
+            key: Some(d.join(format!("{leaf}.key"))),
+            ca: Some(d.join("ca.pem")),
+            verify_client: true,
+            crl: crl.then(|| d.join("crl.pem")),
+            ..TlsFiles::default()
+        };
+        let pair = |client: &str, server: &str, crl: bool| {
+            let (Ok(c), Ok(s)) = (load(&files(client, crl), true), load(&files(server, crl), true)) else { panic!("load") };
+            mem_handshake(c.client.unwrap(), s.server.unwrap())
+        };
+        assert!(pair("ok", "ok", true), "neither revoked");
+        assert!(!pair("revoked", "ok", true), "the server refuses a revoked client");
+        assert!(!pair("ok", "revoked", true), "the client refuses a revoked server");
+        assert!(pair("revoked", "revoked", false), "without the CRL both pass");
+
+        // In a profile, relative to the file.
+        let text = "[server:default]\ncrl = crl.pem\n";
+        assert_eq!(parse_profiles(text, &d).unwrap()[0].2.crl.as_deref(), Some(d.join("crl.pem").as_path()));
+        let bad = TlsFiles { crl: Some(d.join("ca.pem")), ..files("ok", false) };
+        assert!(load(&bad, true).err().is_some_and(|e| e.contains("no CRLs found")));
+    }
+
+    /// Accepts any server, keeping the OCSP response it stapled.
+    #[derive(Debug)]
+    struct Stapled(Arc<CryptoProvider>, Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl rustls::client::danger::ServerCertVerifier for Stapled {
+        fn verify_server_cert(
+            &self,
+            _: &CertificateDer<'_>,
+            _: &[CertificateDer<'_>],
+            _: &rustls::pki_types::ServerName<'_>,
+            ocsp: &[u8],
+            _: rustls::pki_types::UnixTime,
+        ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+            *self.1.lock().unwrap() = ocsp.to_vec();
+            Ok(rustls::client::danger::ServerCertVerified::assertion())
+        }
+        fn verify_tls12_signature(
+            &self,
+            m: &[u8],
+            c: &CertificateDer<'_>,
+            d: &rustls::DigitallySignedStruct,
+        ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+            NoVerify(self.0.clone()).verify_tls12_signature(m, c, d)
+        }
+        fn verify_tls13_signature(
+            &self,
+            m: &[u8],
+            c: &CertificateDer<'_>,
+            d: &rustls::DigitallySignedStruct,
+        ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+            NoVerify(self.0.clone()).verify_tls13_signature(m, c, d)
+        }
+        fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+            NoVerify(self.0.clone()).supported_verify_schemes()
+        }
+    }
+
+    /// A handshake with a server stapling `staple` (None: nothing), our
+    /// side verifying it against the test CA, with `require_ocsp`.
+    fn with_staple(staple: Option<&str>, require: bool) -> bool {
+        let d = Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/ocsp");
+        let server = TlsFiles { cert: Some(d.join("server.pem")), key: Some(d.join("server.key")), ocsp: staple.map(|s| d.join(s)), ..TlsFiles::default() };
+        let Ok(srv) = load(&server, true) else { panic!("load the server") };
+        let client = TlsFiles { ca: Some(d.join("ca.pem")), require_ocsp: require, ..TlsFiles::default() };
+        let Ok(cli) = load(&client, false) else { panic!("load the client") };
+        mem_handshake(cli.client.unwrap(), srv.server.unwrap())
+    }
+
+    #[test]
+    fn a_stapled_ocsp_response_is_checked() {
+        // By default only a revocation the response proves fails.
+        assert!(with_staple(None, false), "nothing stapled");
+        assert!(with_staple(Some("good.ocsp"), false));
+        assert!(with_staple(Some("delegated-good.ocsp"), false));
+        assert!(!with_staple(Some("revoked.ocsp"), false), "revoked by the CA");
+        assert!(!with_staple(Some("delegated-revoked.ocsp"), false), "revoked by the CA's responder");
+        assert!(with_staple(Some("forged-revoked.ocsp"), false), "a forged response proves nothing");
+        // require_ocsp: only a valid "good" will do.
+        assert!(!with_staple(None, true), "nothing stapled");
+        assert!(with_staple(Some("good.ocsp"), true));
+        assert!(with_staple(Some("delegated-good.ocsp"), true));
+        assert!(!with_staple(Some("forged-good.ocsp"), true), "signed by another CA");
+        assert!(!with_staple(Some("revoked.ocsp"), true));
+        // In a profile, and from the default section's flag.
+        let d = Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/ocsp");
+        assert_eq!(parse_profiles("[client:default]\nrequire_ocsp = yes\n", &d).unwrap()[0].2.require_ocsp, Some(true));
+    }
+
+    #[test]
+    fn the_ocsp_response_is_stapled() {
+        let d = Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/crl");
+        let files = TlsFiles { cert: Some(d.join("ok.pem")), key: Some(d.join("ok.key")), ocsp: Some(d.join("ok.ocsp")), ..TlsFiles::default() };
+        let Ok(srv) = load(&files, true) else { panic!("load") };
+        let p = ring_provider();
+        let got = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let cli = ClientConfig::builder_with_provider(p.clone())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(Stapled(p, got.clone())))
+            .with_no_client_auth();
+        assert!(mem_handshake(Arc::new(cli), srv.server.unwrap()));
+        assert_eq!(*got.lock().unwrap(), std::fs::read(d.join("ok.ocsp")).unwrap());
+
+        // In a profile; and a file that isn't DER is refused.
+        assert_eq!(parse_profiles("[server:default]\nocsp = ok.ocsp\n", &d).unwrap()[0].2.ocsp.as_deref(), Some(d.join("ok.ocsp").as_path()));
+        let bad = TlsFiles { ocsp: Some(d.join("ok.pem")), ..files };
+        assert!(load(&bad, true).err().is_some_and(|e| e.contains("not a DER OCSP response")));
     }
 
     #[test]

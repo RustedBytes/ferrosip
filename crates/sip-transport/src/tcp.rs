@@ -171,7 +171,10 @@ struct ReaderHandle {
 
 pub struct TcpService {
     opts: TcpOpts,
-    tls: Option<TlsConfig>,
+    /// Swapped whole when the TLS files change ([`TcpService::watch_tls`]):
+    /// new handshakes take the new configuration, open connections keep
+    /// theirs.
+    tls: std::sync::RwLock<Option<Arc<TlsConfig>>>,
     by_id: ShardedMap<ConnId, Arc<Conn>>,
     by_addr: ShardedMap<(Proto, SocketAddr), ConnId>,
     readers: Vec<ReaderHandle>,
@@ -342,6 +345,49 @@ struct WsLocal {
 }
 
 impl TcpService {
+    /// The TLS configuration new connections take.
+    fn tls_now(&self) -> Option<Arc<TlsConfig>> {
+        self.tls.read().ok().and_then(|t| t.clone())
+    }
+
+    /// Swaps in a new TLS configuration (for new connections).
+    pub fn set_tls(&self, tls: TlsConfig) {
+        if let Ok(mut t) = self.tls.write() {
+            *t = Some(Arc::new(tls));
+        }
+    }
+
+    /// Reloads the TLS configuration whenever one of its files changes
+    /// (checked every `every`): a refreshed CRL or OCSP staple, a renewed
+    /// certificate, without a restart. A reload that fails keeps the
+    /// configuration in use and is logged; the next change is tried again.
+    pub fn watch_tls(self: &Arc<Self>, files: crate::tls::TlsFiles, need_server: bool, every: std::time::Duration) {
+        let me = Arc::downgrade(self);
+        let paths = crate::tls::files(&files);
+        let mut last = crate::tls::stamp(&paths);
+        let spawned = std::thread::Builder::new().name("tls-watch".into()).spawn(move || {
+            loop {
+                std::thread::sleep(every);
+                let Some(svc) = me.upgrade() else { return };
+                let now = crate::tls::stamp(&paths);
+                if now == last {
+                    continue;
+                }
+                last = now;
+                match crate::tls::load(&files, need_server) {
+                    Ok(t) => {
+                        svc.set_tls(t);
+                        sip_core::log::log(sip_core::log::L_INFO, "tls: files changed, reloaded");
+                    }
+                    Err(e) => sip_core::elog!("tls: files changed, but the reload failed (the old ones stay): {e}"),
+                }
+            }
+        });
+        if let Err(e) = spawned {
+            sip_core::elog!("tls: no watcher thread: {e}");
+        }
+    }
+
     pub fn new(opts: TcpOpts, tls: Option<TlsConfig>) -> io::Result<Arc<Self>> {
         let mut readers = Vec::new();
         let mut pending = Vec::new();
@@ -355,7 +401,7 @@ impl TcpService {
         let (slots, per_ip) = (Limiter::new(opts.max_connections), KeyedLimiter::new(opts.accept_iplimit));
         Ok(Arc::new(Self {
             opts,
-            tls,
+            tls: std::sync::RwLock::new(tls.map(Arc::new)),
             by_id: ShardedMap::new(256),
             by_addr: ShardedMap::new(256),
             readers,
@@ -520,7 +566,7 @@ impl TcpService {
         self.tune(&stream);
         let io = match proto {
             p if p.is_tls() => {
-                let Some(cfg) = self.tls.as_ref().and_then(|t| t.server_for(stream.local_addr().ok())) else { return };
+                let Some(cfg) = self.tls_now().and_then(|t| t.server_for(stream.local_addr().ok())) else { return };
                 match ServerConnection::new(cfg) {
                     Ok(mut c) => {
                         c.set_buffer_limit(Some(self.opts.conn_wq_max));
@@ -541,12 +587,19 @@ impl TcpService {
     /// Asynchronous connect (Kamailio `tcp_async`): returns immediately; data
     /// written before the handshake completes is queued and flushed by the
     /// owning reader on EPOLLOUT.
+    #[cfg(test)]
     fn connect(&self, proto: Proto, addr: SocketAddr) -> io::Result<Arc<Conn>> {
+        self.connect_from(proto, addr, None)
+    }
+
+    /// `connect`, with the socket bound to `local` first (port chosen by the
+    /// kernel): the listener picked for the destination on a multi-homed host.
+    fn connect_from(&self, proto: Proto, addr: SocketAddr, local: Option<IpAddr>) -> io::Result<Arc<Conn>> {
         let slot = self.reserve().ok_or_else(|| io::Error::other("tcp_max_connections reached"))?;
         let io = match proto {
             Proto::Tcp | Proto::Ws => ConnIo::Plain(Vec::new()),
             Proto::Tls | Proto::Wss => {
-                let (cfg, profile_name) = self.tls.as_ref().and_then(|t| t.client_for(&addr)).ok_or_else(|| io::Error::other("outbound TLS needs --tls-ca"))?;
+                let (cfg, profile_name) = self.tls_now().and_then(|t| t.client_for(&addr)).ok_or_else(|| io::Error::other("outbound TLS needs --tls-ca"))?;
                 // Verify by the profile's server_name, else by host name if the
                 // destination was configured by name, else by IP.
                 let name = match profile_name.or_else(|| sip_core::net::tls_name_for(&addr)) {
@@ -559,7 +612,21 @@ impl TcpService {
             }
             Proto::Udp => return Err(io::Error::other("not a stream protocol")),
         };
-        let stream = TcpStream::connect(addr)?;
+        let stream = match local.filter(|ip| ip.is_ipv4() == addr.is_ipv4()) {
+            None => TcpStream::connect(addr)?,
+            Some(ip) => {
+                let sock = socket2::Socket::new(socket2::Domain::for_address(addr), socket2::Type::STREAM, Some(socket2::Protocol::TCP))?;
+                sock.bind(&SocketAddr::new(ip, 0).into())?;
+                sock.set_nonblocking(true)?;
+                match sock.connect(&addr.into()) {
+                    Ok(()) => {}
+                    // Under way, as mio's own connect: the reader finishes it on EPOLLOUT.
+                    Err(e) if e.raw_os_error() == Some(EINPROGRESS) || e.kind() == ErrorKind::WouldBlock => {}
+                    Err(e) => return Err(e),
+                }
+                TcpStream::from_std(sock.into())
+            }
+        };
         self.tune(&stream);
         let mut conn = self.new_conn(stream, addr, proto, io, true);
         if proto.is_ws() {
@@ -801,3 +868,10 @@ mod tests;
 /// connections (no reader thread) unless a test says otherwise.
 #[cfg(test)]
 mod io_tests;
+
+/// `EINPROGRESS`: a non-blocking `connect` has started (`ErrorKind::InProgress`
+/// is not stable yet; Linux and the BSDs number it differently).
+#[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd", target_os = "dragonfly"))]
+const EINPROGRESS: i32 = 36;
+#[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd", target_os = "dragonfly")))]
+const EINPROGRESS: i32 = 115;

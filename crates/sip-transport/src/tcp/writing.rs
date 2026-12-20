@@ -5,10 +5,17 @@ use super::*;
 impl TcpService {
     /// Send a complete message from any thread.
     pub fn send(&self, dst: &Dest, data: &[u8]) -> io::Result<()> {
+        self.send_from(dst, data, None)
+    }
+
+    /// `send`, dialling a new connection from `local` (the listener chosen
+    /// for the destination on a multi-homed host). An open connection to the
+    /// destination is reused whatever its local address.
+    pub fn send_from(&self, dst: &Dest, data: &[u8], local: Option<IpAddr>) -> io::Result<()> {
         let conn = match self.lookup(dst) {
             Some(c) => c,
             None if dst.no_connect => return Err(io::Error::new(ErrorKind::NotConnected, "connection closed and set_reply_no_connect() is on")),
-            None => self.connect(dst.proto, dst.addr)?,
+            None => self.connect_from(dst.proto, dst.addr, local)?,
         };
         self.write(&conn, data)
     }

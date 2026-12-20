@@ -438,10 +438,16 @@ impl<'a, 'm> Ctx<'a, 'm> {
                 h(self);
             }
         }
-        match (dst.proto, self.udp) {
+        // The worker's own socket (the one the message came in on): always
+        // back to the source (symmetric signalling), else unless the
+        // destination belongs to another listener (multi-homing).
+        let own = self.udp.filter(|s| {
+            dst.proto == Proto::Udp && (dst.addr == self.src.addr || self.net.local_for(dst.proto, dst.addr).is_none_or(|l| s.local_addr().ok() == Some(l)))
+        });
+        match own {
             // Counted here (the transport's `Outbound::send` counts its own).
-            (Proto::Udp, Some(s)) => crate::net::note_send(dst, s.send_to(&crate::net::filtered(dst, data), dst.addr).map(|_| ())),
-            _ => self.net.send(dst, data),
+            Some(s) => crate::net::note_send(dst, s.send_to(&crate::net::filtered(dst, data), dst.addr).map(|_| ())),
+            None => self.net.send(dst, data),
         }
     }
 

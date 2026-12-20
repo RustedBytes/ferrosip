@@ -558,6 +558,12 @@ pub const LISTEN: &[ParamSpec] = &[
     schema::p("proto", Ty::Enum(&[("udp", "udp"), ("tcp", "tcp"), ("tls", "tls"), ("ws", "ws"), ("wss", "wss")]), "", "Transport"),
     schema::p("addr", Ty::Str, "", "ip:port to bind"),
     schema::p("advertise", Ty::Str, "", "ip:port for Via/Contact instead of addr"),
+    schema::p(
+        "networks",
+        Ty::List(&Ty::Str),
+        "",
+        "Destinations sent from this listener (CIDR) when several listeners share a transport; the most specific wins, else the kernel's route",
+    ),
     schema::p("tls", Ty::Str, "default", "[tls.<name>] section for tls/wss listeners"),
 ];
 
@@ -566,6 +572,14 @@ pub const TLS: &[ParamSpec] = &[
     schema::p("key", Ty::Str, "", "Private key (PEM)"),
     schema::p("ca", Ty::Str, "", "CA bundle (PEM): verifies servers, and clients with verify_client"),
     schema::p("verify_client", Ty::Bool, "false", "Require and verify client certificates (mutual TLS)"),
+    schema::p("crl", Ty::Str, "", "Certificate revocation lists (PEM) checked for the peers' certificates"),
+    schema::p("ocsp", Ty::Str, "", "An OCSP response (DER) for cert, stapled in TLS handshakes"),
+    schema::p(
+        "require_ocsp",
+        Ty::Bool,
+        "false",
+        "Servers we connect to must staple a valid OCSP response saying their certificate is good (default section only; a revoked one always fails)",
+    ),
     schema::p("sni", Ty::List(&Ty::Str), "", "Extra certificates by SNI name: \"name=cert.pem,key.pem\" (default section only)"),
     schema::p("session_cache", schema::UINT, "", "Server session cache entries (0: no resumption; default section only)"),
     schema::p("tickets", Ty::Bool, "false", "Stateless session tickets (default section only)"),
@@ -623,6 +637,7 @@ pub struct ListenSpec {
     pub proto: String,
     pub addr: String,
     pub advertise: Option<String>,
+    pub networks: Vec<String>,
     pub tls: Option<String>,
 }
 
@@ -691,7 +706,10 @@ pub fn settings(l: &Layered) -> Result<Settings, Vec<String>> {
                 }
                 let get = |k: &str| s.get(k).and_then(|a| a.first()).and_then(|a| a.str().ok()).map(str::to_string);
                 match (get("proto"), get("addr")) {
-                    (Some(proto), Some(addr)) => listen.push(ListenSpec { proto, addr, advertise: get("advertise"), tls: get("tls") }),
+                    (Some(proto), Some(addr)) => {
+                        let networks = s.get("networks").map_or_else(Vec::new, |a| a.iter().filter_map(|a| a.str().ok().map(str::to_string)).collect());
+                        listen.push(ListenSpec { proto, addr, advertise: get("advertise"), networks, tls: get("tls") });
+                    }
                     _ => errors.push(format!("{at}: needs proto and addr")),
                 }
             }
