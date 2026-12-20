@@ -291,6 +291,40 @@ pub fn ring_provider() -> Arc<CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
 }
 
+/// Every file the TLS configuration reads (the profiles' too), to watch for
+/// changes: a refreshed CRL or OCSP response, a renewed certificate.
+pub fn files(f: &TlsFiles) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = [&f.cert, &f.key, &f.ca, &f.crl, &f.ocsp, &f.profile].into_iter().flatten().cloned().collect();
+    for (_, c, k) in &f.sni {
+        out.push(c.clone());
+        out.push(k.clone());
+    }
+    let mut sections = Vec::new();
+    if let Some(p) = &f.profile
+        && let Ok(text) = std::fs::read_to_string(p)
+        && let Ok(s) = parse_profiles(&text, p.parent().unwrap_or(std::path::Path::new(".")))
+    {
+        sections.extend(s);
+    }
+    if let Some(t) = &f.profile_text
+        && let Ok(s) = parse_profiles(t, std::path::Path::new("/"))
+    {
+        sections.extend(s);
+    }
+    for (_, _, p) in sections {
+        out.extend([p.certificate, p.private_key, p.ca_list, p.crl, p.ocsp].into_iter().flatten());
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// What the files look like now (modification time and length of each):
+/// a change means a reload.
+pub fn stamp(files: &[PathBuf]) -> Vec<Option<(std::time::SystemTime, u64)>> {
+    files.iter().map(|p| std::fs::metadata(p).ok().and_then(|m| Some((m.modified().ok()?, m.len())))).collect()
+}
+
 pub fn load(f: &TlsFiles, need_server: bool) -> Result<TlsConfig, String> {
     let provider = ring_provider();
     let mut sections = match &f.profile {
@@ -431,6 +465,27 @@ pub fn load(f: &TlsFiles, need_server: bool) -> Result<TlsConfig, String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_files_to_watch_and_their_changes() {
+        let dir = std::env::temp_dir().join(format!("sip-tls-watch-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let crl = dir.join("peers.crl");
+        std::fs::write(&crl, "one").unwrap();
+        let f = TlsFiles {
+            cert: Some(dir.join("a.pem")),
+            crl: Some(crl.clone()),
+            profile_text: Some(format!("[client:10.0.0.1:5061]\nca_list = {}\ncrl = {}\n", dir.join("p.ca").display(), crl.display())),
+            ..TlsFiles::default()
+        };
+        let files = files(&f);
+        assert_eq!(files, vec![dir.join("a.pem"), dir.join("p.ca"), crl.clone()], "the profiles' files too, once each");
+        let before = stamp(&files);
+        assert_eq!(before, stamp(&files), "nothing changed");
+        std::fs::write(&crl, "a longer one").unwrap();
+        assert_ne!(before, stamp(&files), "a rewritten CRL is a change");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     use super::*;
     use std::net::SocketAddr;
     use std::path::Path;

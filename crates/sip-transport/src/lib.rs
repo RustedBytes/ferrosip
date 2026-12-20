@@ -364,7 +364,13 @@ pub fn start(cfg: &Config, handler: Arc<dyn Handler>) -> Result<(Arc<Net>, Vec<J
     }
 
     let tls = load_tls(cfg)?;
+    let watch = tls.is_some();
     let tcp = TcpService::new(cfg.tcp.clone(), tls).map_err(|e| format!("tcp init: {e}"))?;
+    if watch {
+        // A CRL or OCSP response refreshed by cron, a renewed certificate:
+        // taken without a restart.
+        tcp.watch_tls(cfg.tls.clone(), cfg.listen.iter().any(|l| l.proto.is_tls()), std::time::Duration::from_secs(10));
+    }
     let t = tcp.clone();
     sip_core::stats::gauge("tcp", "active_connections", move || i64::try_from(t.active_connections()).unwrap_or(i64::MAX));
 

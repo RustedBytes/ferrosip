@@ -113,7 +113,13 @@ cert, key), `profile`, `session_cache` and `tickets`. With `crl` (PEM CRLs),
 both sides refuse a peer whose certificate is revoked; an expired CRL fails
 the handshake, and a certificate whose issuer has no CRL there is accepted. With
 `ocsp` (a DER OCSP response for `cert`), the response is stapled in
-handshakes; refreshing the file is the operator's job (then a restart).
+handshakes; refreshing the file is the operator's job.
+
+The TCP service watches every file the TLS configuration reads (the
+profiles' too) and reloads it when one changes (checked every 10 s): a
+refreshed CRL or OCSP response, a renewed certificate, without a restart.
+New handshakes take the new configuration and open connections keep
+theirs. A reload that fails keeps the configuration in use and is logged.
 
 `tls::load(&files, need_server)` returns a `TlsConfig`. It has the default
 `server` / `client` configs. It also has `server_by_local` and
