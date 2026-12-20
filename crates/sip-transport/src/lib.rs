@@ -250,6 +250,18 @@ impl Net {
         if !of.any(|_| true) {
             return Some(first);
         }
+        self.chosen(proto, dst)
+            .or_else(|| self.bound.iter().find(|b| b.proto == proto && b.addr.is_ipv4() == dst.is_ipv4() && b.addr.ip().is_unspecified()))
+            .or(Some(first))
+    }
+
+    /// The listener `dst` is meant for: by its `networks`, else the one on the
+    /// address the kernel routes `dst` from. `None` when neither says (the
+    /// route's source is no listener's address): `pick` then falls back to
+    /// the first, but a connection is not bound to it — the kernel picks the
+    /// source, as it would with one listener (binding a loopback listener to
+    /// reach the internet fails with EINVAL).
+    fn chosen(&self, proto: Proto, dst: SocketAddr) -> Option<&Bound> {
         let of = || self.bound.iter().filter(|b| b.proto == proto && b.addr.is_ipv4() == dst.is_ipv4());
         // Explicit networks first: the most specific wins, ties go to the first listener.
         let mut best: Option<(u8, &Bound)> = None;
@@ -264,7 +276,7 @@ impl Net {
             return Some(b);
         }
         let src = self.source_ip(dst.ip());
-        of().find(|b| Some(b.addr.ip()) == src).or_else(|| of().find(|b| b.addr.ip().is_unspecified())).or(Some(first))
+        of().find(|b| Some(b.addr.ip()) == src)
     }
 }
 
@@ -286,7 +298,7 @@ impl Outbound for Net {
             // one to the destination is reused whatever its local address.
             p => {
                 let local = if self.bound.iter().filter(|b| b.proto == p).nth(1).is_some() {
-                    self.pick(p, dst.addr).map(|b| b.addr.ip()).filter(|ip| !ip.is_unspecified())
+                    self.chosen(p, dst.addr).map(|b| b.addr.ip()).filter(|ip| !ip.is_unspecified())
                 } else {
                     None
                 };
@@ -321,7 +333,7 @@ impl Outbound for Net {
     fn local_for(&self, proto: Proto, dst: SocketAddr) -> Option<SocketAddr> {
         // One listener of the transport: nothing to choose.
         self.bound.iter().filter(|b| b.proto == proto).nth(1)?;
-        self.pick(proto, dst).map(|b| b.addr)
+        self.chosen(proto, dst).map(|b| b.addr)
     }
 
     fn advertise_to(&self, proto: Proto, dst: SocketAddr) -> Option<SocketAddr> {
@@ -802,6 +814,31 @@ mod dispatch_error_tests {
         // The bound address a worker's socket is compared with (Ctx::send keeps its own only when it is this one).
         assert_eq!(net.local_for(Proto::Udp, "10.2.3.4:5060".parse().unwrap()), Some(core));
         assert_eq!(net.local_for(Proto::Tcp, "10.2.3.4:5060".parse().unwrap()), None, "no TCP listener: nothing to choose");
+    }
+
+    /// Listeners on loopback and a VPN address, the internet reached from a
+    /// third (LAN) address: Via names the first listener as before, but
+    /// nothing is bound to it — a TCP dial from 127.0.0.1 to the internet
+    /// fails with EINVAL.
+    #[test]
+    fn a_destination_no_listener_routes_to_is_not_bound() {
+        let lo: SocketAddr = "127.0.0.1:5060".parse().unwrap();
+        let vpn: SocketAddr = "100.64.0.5:5060".parse().unwrap();
+        let bound = |proto, addr| Bound { proto, addr, advertise: addr, udp: None, networks: Vec::new() };
+        let net = Net {
+            udp: None,
+            tcp: TcpService::new(TcpOpts::default(), None).unwrap(),
+            advertise: [Some(lo), Some(lo), None, None, None],
+            bound: vec![bound(Proto::Tcp, lo), bound(Proto::Tcp, vpn)],
+            routes: std::sync::RwLock::default(),
+        };
+        let carrier: SocketAddr = "198.51.100.7:5060".parse().unwrap();
+        sip_core::sync::write(&net.routes).insert(carrier.ip(), Some("192.168.1.20".parse().unwrap()));
+        assert_eq!(net.advertise_to(Proto::Tcp, carrier), Some(lo), "Via as before: the first listener");
+        assert_eq!(net.local_for(Proto::Tcp, carrier), None, "no listener chosen: the kernel picks the source");
+        let phone: SocketAddr = "100.64.0.9:5060".parse().unwrap();
+        sip_core::sync::write(&net.routes).insert(phone.ip(), Some(vpn.ip()));
+        assert_eq!(net.local_for(Proto::Tcp, phone), Some(vpn));
     }
 
     #[test]
