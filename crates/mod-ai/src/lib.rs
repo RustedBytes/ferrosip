@@ -1,10 +1,10 @@
-//! `ai` — answer SIP calls with a realtime voice AI: `OpenAI` Realtime or
-//! Gemini Live, with the system prompt taken from the call (a header).
+//! `ai` — answer SIP calls with a realtime voice AI: `OpenAI` Realtime,
+//! Gemini Live or an `ElevenLabs` agent, with the system prompt taken from the call (a header).
 //!
 //! ```text
 //! loadmodule "ai"
 //! modparam("ai", "media_ip", "203.0.113.10")      # address for RTP in SDP
-//! # keys: OPENAI_API_KEY / GEMINI_API_KEY from the environment, or:
+//! # keys: OPENAI_API_KEY / GEMINI_API_KEY / ELEVENLABS_API_KEY from the environment, or:
 //! # modparam("ai", "openai_key_file", "/run/secrets/openai")
 //!
 //! request_route {
@@ -50,6 +50,8 @@ use std::time::{Duration, Instant, SystemTime};
 pub struct Config {
     pub openai: provider::Cfg,
     pub gemini: provider::Cfg,
+    /// `url`: the API base; `model`: the agent id.
+    pub elevenlabs: provider::Cfg,
     pub media_ip: Option<IpAddr>,
     pub port_min: u16,
     pub port_max: u16,
@@ -65,6 +67,23 @@ pub struct Config {
     pub tls: Arc<rustls::ClientConfig>,
     /// Where calls to the company's tools go (None: `tools_url` unset).
     pub tools: Option<Arc<tools::Callback>>,
+}
+
+impl Config {
+    pub fn provider(&self, kind: Kind) -> &provider::Cfg {
+        match kind {
+            Kind::OpenAi => &self.openai,
+            Kind::Gemini => &self.gemini,
+            Kind::ElevenLabs => &self.elevenlabs,
+        }
+    }
+
+    /// The provider has what it needs to open a session (a key; for
+    /// `ElevenLabs` an agent too).
+    pub fn configured(&self, kind: Kind) -> bool {
+        let p = self.provider(kind);
+        !p.key.is_empty() && (kind != Kind::ElevenLabs || !p.model.is_empty())
+    }
 }
 
 pub struct Inner {
@@ -142,6 +161,10 @@ const PARAMS: &[&str] = &[
     "gemini_voice",
     "gemini_key",
     "gemini_key_file",
+    "elevenlabs_url",
+    "elevenlabs_agent",
+    "elevenlabs_key",
+    "elevenlabs_key_file",
     "media_ip",
     "rtp_port_min",
     "rtp_port_max",
@@ -167,14 +190,21 @@ impl Module for Ai {
             ArgTy::{Enum, Str},
             Ret, arg, ctx, opt, sig,
         };
-        const ANSWER: &[Param] = &[arg("provider", Enum(&["openai", "gemini"])), arg("prompt", Str), opt("voice", Str), opt("tools", Str), opt("context", Str)];
+        const ANSWER: &[Param] = &[
+            arg("provider", Enum(&["openai", "gemini", "elevenlabs"])),
+            arg("prompt", Str),
+            opt("voice", Str),
+            opt("tools", Str),
+            opt("context", Str),
+            opt("language", Str),
+        ];
         Some(vec![
             sig(
                 "ai_answer",
                 "answer",
                 ANSWER,
                 Ret::Action,
-                "Answer the INVITE with a voice AI agent (prompt: instructions; \"b64:…\" for base64; tools: JSON functions answered by tools_url)",
+                "Answer the INVITE with a voice AI agent (prompt: instructions; \"b64:…\" for base64; tools: JSON functions answered by tools_url; language: e.g. \"uk\", ElevenLabs only)",
             )
             .allowed(ctx::REQUEST),
             sig("ai_dialog", "dialog", &[], Ret::Bool, "Handle a request within a call the AI answered (true: handled, it's replied)").allowed(ctx::REQUEST),
@@ -193,6 +223,10 @@ impl Module for Ai {
             p("gemini_model", Ty::Str, "gemini-2.5-flash-native-audio-preview-09-2025", "Live model"),
             p("gemini_voice", Ty::Str, "Puck", "Default voice"),
             p("gemini_url", Ty::Str, "wss://generativelanguage.googleapis.com/…/BidiGenerateContent", "Endpoint"),
+            p("elevenlabs_key", Ty::Str, "$ELEVENLABS_API_KEY", "ElevenLabs API key (prefer elevenlabs_key_file)"),
+            p("elevenlabs_key_file", Ty::Str, "", "File with the ElevenLabs API key"),
+            p("elevenlabs_agent", Ty::Str, "$ELEVENLABS_AGENT_ID", "ElevenLabs agent id"),
+            p("elevenlabs_url", Ty::Str, "https://api.elevenlabs.io", "ElevenLabs API base (signed URLs come from here)"),
             p("media_ip", Ty::Str, "", "IP in the SDP answer (default: the SIP address)"),
             p("rtp_port_min", Ty::Int { min: 1024, max: 65534 }, "30000", "Lowest RTP port"),
             p("rtp_port_max", Ty::Int { min: 1024, max: 65535 }, "30999", "Highest RTP port"),
@@ -251,8 +285,8 @@ impl Module for Ai {
             "ai_answer",
             |a: &[Arg]| {
                 let (provider, prompt, rest) = match a {
-                    [p, q, rest @ ..] if rest.len() <= 3 => (p, q, rest),
-                    _ => return Err("ai_answer(provider, prompt [, voice [, tools [, context]]])".into()),
+                    [p, q, rest @ ..] if rest.len() <= 4 => (p, q, rest),
+                    _ => return Err("ai_answer(provider, prompt [, voice [, tools [, context [, language]]]])".into()),
                 };
                 let rest = rest.iter().map(Arg::dyn_str).collect::<Result<Vec<_>, _>>()?;
                 Ok((provider.dyn_str()?, prompt.dyn_str()?, rest))
@@ -261,8 +295,9 @@ impl Module for Ai {
                 let p = p.eval(ctx).into_owned();
                 let prompt = prompt.eval(ctx).into_owned();
                 let mut opt = rest.iter().map(|v| v.eval(ctx).into_owned());
-                let (voice, tools, context) = (opt.next().unwrap_or_default(), opt.next().unwrap_or_default(), opt.next().unwrap_or_default());
-                answer(&i, ctx, &p, &prompt, &voice, &tools, &context)
+                let (voice, tools, context, language) =
+                    (opt.next().unwrap_or_default(), opt.next().unwrap_or_default(), opt.next().unwrap_or_default(), opt.next().unwrap_or_default());
+                answer(&i, ctx, &p, &prompt, &Extra { voice: &voice, tools: &tools, context: &context, language: &language })
             },
         );
         let i = inner.clone();
@@ -279,7 +314,7 @@ impl Module for Ai {
         let i = inner.clone();
         sip_core::stats::gauge("ai", "calls", move || i64::try_from(i.total.load(Ordering::Relaxed)).unwrap_or(i64::MAX));
         // Every series from the start (at 0), so dashboards show zeros, not gaps.
-        for kind in [Kind::OpenAi, Kind::Gemini] {
+        for kind in [Kind::OpenAi, Kind::Gemini, Kind::ElevenLabs] {
             call::connect_hist(kind);
             for o in call::OUTCOMES {
                 call::call_hist(kind, o);
@@ -358,9 +393,16 @@ fn config(p: &HashMap<String, String>) -> Result<Config, String> {
         voice: get("gemini_voice").unwrap_or_else(|| "Puck".into()),
         key: key("gemini", "GEMINI_API_KEY")?,
     };
+    let elevenlabs = provider::Cfg {
+        url: get("elevenlabs_url").map(|u| u.trim().to_string()).filter(|u| !u.is_empty()).unwrap_or_else(|| "https://api.elevenlabs.io".into()),
+        model: get("elevenlabs_agent").or_else(|| std::env::var("ELEVENLABS_AGENT_ID").ok()).unwrap_or_default().trim().to_string(),
+        voice: String::new(),
+        key: key("elevenlabs", "ELEVENLABS_API_KEY")?,
+    };
     for c in [&openai, &gemini] {
         wsc::parse_url(&c.url).map_err(|e| format!("ai: {e}"))?;
     }
+    wsc::parse_http_url(&elevenlabs.url).map_err(|e| format!("ai: elevenlabs_url {e}"))?;
     let media_ip = get("media_ip").map(|s| s.trim().parse::<IpAddr>().map_err(|_| format!("ai: media_ip {s:?} is not an IP address"))).transpose()?;
     let (port_min, port_max) = (num("rtp_port_min", 30000)?, num("rtp_port_max", 30999)?);
     let (port_min, port_max) = match (u16::try_from(port_min), u16::try_from(port_max)) {
@@ -392,6 +434,7 @@ fn config(p: &HashMap<String, String>) -> Result<Config, String> {
     Ok(Config {
         openai,
         gemini,
+        elevenlabs,
         media_ip,
         port_min,
         port_max,
@@ -490,7 +533,22 @@ fn call_tools(enabled: bool, callid: &str, tools: &str, context: &str) -> Vec<to
     Vec::new()
 }
 
-fn answer(inner: &Arc<Inner>, ctx: &mut Ctx<'_, '_>, provider: &str, prompt: &str, voice: &str, tools: &str, context: &str) -> i32 {
+/// A language code as `ElevenLabs` takes it (`uk`, `en`, `pt-br`, `zh`):
+/// letters, digits and `-`, at most 16 bytes.
+fn valid_language(l: &str) -> bool {
+    (1..=16).contains(&l.len()) && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
+/// `ai_answer`'s optional arguments.
+struct Extra<'a> {
+    voice: &'a str,
+    tools: &'a str,
+    context: &'a str,
+    language: &'a str,
+}
+
+fn answer(inner: &Arc<Inner>, ctx: &mut Ctx<'_, '_>, provider: &str, prompt: &str, extra: &Extra<'_>) -> i32 {
+    let Extra { voice, tools, context, language } = *extra;
     if ctx.msg.method() != Some(Method::Invite) || ctx.msg.parse_headers(HdrFlags::EOH).is_err() {
         return -1;
     }
@@ -510,16 +568,16 @@ fn answer(inner: &Arc<Inner>, ctx: &mut Ctx<'_, '_>, provider: &str, prompt: &st
         return 1;
     }
     let Some(kind) = Kind::parse(provider) else {
-        sip_core::elog!("ai: unknown provider {provider:?} (openai or gemini)");
+        sip_core::elog!("ai: unknown provider {provider:?} (openai, gemini or elevenlabs)");
         let _ = ctx.reply_with(500, "Server Internal Error", &warn("unknown AI provider"));
         return -1;
     };
-    let pcfg = match kind {
-        Kind::OpenAi => &inner.cfg.openai,
-        Kind::Gemini => &inner.cfg.gemini,
-    };
-    if pcfg.key.is_empty() {
-        sip_core::elog!("ai: no API key for {} (set {}_key, {}_key_file or the environment)", kind.name(), kind.name(), kind.name());
+    if !inner.cfg.configured(kind) {
+        if kind == Kind::ElevenLabs {
+            sip_core::elog!("ai: elevenlabs is not configured (set elevenlabs_key or elevenlabs_key_file, and elevenlabs_agent, or the environment)");
+        } else {
+            sip_core::elog!("ai: no API key for {} (set {}_key, {}_key_file or the environment)", kind.name(), kind.name(), kind.name());
+        }
         let _ = ctx.reply_with(503, "Service Unavailable", &warn("AI provider not configured"));
         return -1;
     }
@@ -546,6 +604,15 @@ fn answer(inner: &Arc<Inner>, ctx: &mut Ctx<'_, '_>, provider: &str, prompt: &st
         return -1;
     }
     let tools = call_tools(inner.cfg.tools.is_some(), &callid, tools, context);
+    let language = language.trim();
+    let language = if language.is_empty() || kind != Kind::ElevenLabs {
+        ""
+    } else if valid_language(language) {
+        language
+    } else {
+        sip_core::elog!("ai: call {callid}: language ignored (want a code such as uk or pt-br)");
+        ""
+    };
     let body = String::from_utf8_lossy(&ctx.body()).into_owned();
     let offer = match sdp::parse_offer(&body) {
         Ok(o) => o,
@@ -591,6 +658,7 @@ fn answer(inner: &Arc<Inner>, ctx: &mut Ctx<'_, '_>, provider: &str, prompt: &st
         local,
         prompt,
         voice: voice.to_string(),
+        language: language.to_string(),
         tool_context: if tools.is_empty() { String::new() } else { context.to_string() },
         tools,
         session_id: SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs()),
@@ -767,6 +835,42 @@ mod tests {
         assert!(call_tools(true, "c", list, &"x".repeat(513)).is_empty(), "context too long");
         assert!(call_tools(true, "c", "[{\"name\":\"end_call\"}]", "").is_empty(), "reserved name");
         assert!(call_tools(true, "c", "{oops", "").is_empty());
+    }
+
+    #[test]
+    fn elevenlabs_config() {
+        let cfg = |pairs: &[(&str, &str)]| config(&pairs.iter().map(|(k, v)| ((*k).to_string(), (*v).to_string())).collect());
+        let env_set = std::env::var_os("ELEVENLABS_API_KEY").is_some() || std::env::var_os("ELEVENLABS_AGENT_ID").is_some();
+        let c = cfg(&[]).unwrap();
+        assert_eq!(c.elevenlabs.url, "https://api.elevenlabs.io");
+        if !env_set {
+            assert!(!c.configured(Kind::ElevenLabs), "no key, no agent");
+            assert!(!cfg(&[("elevenlabs_key", "k")]).unwrap().configured(Kind::ElevenLabs), "a key without an agent");
+            assert!(!cfg(&[("elevenlabs_agent", "a")]).unwrap().configured(Kind::ElevenLabs), "an agent without a key");
+        }
+        let c = cfg(&[("elevenlabs_key", " xi "), ("elevenlabs_agent", " agent_1 "), ("elevenlabs_url", "http://127.0.0.1:8099/")]).unwrap();
+        assert!(c.configured(Kind::ElevenLabs));
+        let e = c.provider(Kind::ElevenLabs);
+        assert_eq!((e.key.as_str(), e.model.as_str(), e.url.as_str(), e.voice.as_str()), ("xi", "agent_1", "http://127.0.0.1:8099/", ""));
+        assert_eq!((c.provider(Kind::OpenAi).url.as_str(), c.provider(Kind::Gemini).voice.as_str()), (c.openai.url.as_str(), "Puck"));
+        let f = std::env::temp_dir().join(format!("ferrosip-ai-el-{}", std::process::id()));
+        std::fs::write(&f, "from-file\n").unwrap();
+        let c = cfg(&[("elevenlabs_key", "ignored"), ("elevenlabs_key_file", f.to_str().unwrap())]).unwrap();
+        assert_eq!(c.elevenlabs.key, "from-file");
+        let _ = std::fs::remove_file(&f);
+        for bad in [("elevenlabs_url", "wss://api.elevenlabs.io"), ("elevenlabs_url", "api.elevenlabs.io"), ("elevenlabs_key_file", "/nonexistent/key")] {
+            assert!(cfg(&[bad]).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn language_codes() {
+        for ok in ["uk", "en", "pt-br", "zh", "es-419"] {
+            assert!(valid_language(ok), "{ok}");
+        }
+        for bad in ["", "u k", "uk;x", "ук", "a-very-long-language"] {
+            assert!(!valid_language(bad), "{bad}");
+        }
     }
 
     #[test]

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""Voice AI calls (loadmodule "ai") against mock OpenAI Realtime and Gemini
-Live servers (a local WebSocket server that speaks just enough of each).
+"""Voice AI calls (loadmodule "ai") against mock OpenAI Realtime, Gemini
+Live and ElevenLabs Agents servers (a local WebSocket server that speaks
+just enough of each, and an HTTPS server for ElevenLabs' signed URLs).
 
 - OpenAI, PCMU: the INVITE's X-AI-Prompt becomes the session's
   instructions (with the model, key and voice from modparams); 100 then
@@ -20,6 +21,15 @@ Live servers (a local WebSocket server that speaks just enough of each).
   flowing while the slow callback runs; the result goes back as
   function_call_output + response.create, a failing tool as "the tool is
   unavailable"; the log names the tool but never its arguments or result.
+- ElevenLabs (signed URL over https://, then wss://, both with the private
+  CA): the key goes in xi-api-key, the agent id in the query; the
+  initiation message carries the prompt, the tool ids, the language and the
+  voice; the greeting is a user_message after the metadata; µ-law audio
+  comes back byte for byte, 16 kHz PCM audibly; pings are answered; a
+  client_tool_call goes through tools_url and back as client_tool_result
+  (is_error for a failing tool); end_call plus a normal close plays what is
+  queued, then BYE; a 401 from get-signed-url is a 503. The key, the signed
+  URL's signature and the transcripts never reach the log.
 - CANCEL while the provider is still connecting: 200, then 487.
 - Provider refusing the session (401): 503 with a Warning. No PCMU/PCMA,
   or SRTP: 488.
@@ -34,7 +44,8 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from harness import wait_listening  # noqa: E402
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-PROXY, UAC, WS, WSS, WEB, TOOLS = 7600, 7602, 7690, 7691, 7695, 7696
+PROXY, UAC, WS, WSS, WEB, TOOLS, ELAPI = 7600, 7602, 7690, 7691, 7695, 7696, 7697
+EL_SIG = "sig-NEVER-LOGGED"
 TOOL_SECRET = b"tool-secret"
 RTP_PORTS = iter(range(7650, 7680, 2))
 failures = 0
@@ -100,6 +111,14 @@ class Conn:
 
     def of(self, key):
         return [m for m in self.msgs if key(m)]
+
+    def close(self, code=1000):
+        with self.lock:
+            try:
+                self.sock.sendall(bytes([0x88, 2]) + struct.pack(">H", code))
+                self.sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
 
 
 class Mock:
@@ -183,8 +202,42 @@ class Mock:
         c.closed = True
         s.close()
 
+    def eleven(self, c, m):
+        """Just enough of the ElevenLabs Agents WebSocket protocol."""
+        c.events = getattr(c, "events", 0) + 1
+        ev = c.events
+        if m.get("type") == "conversation_initiation_client_data":
+            prompt = m["conversation_config_override"]["agent"]["prompt"]["prompt"]
+            c.prompt = prompt
+            fmt = "pcm_16000" if "PCM" in prompt else "ulaw_8000"
+            c.send({"type": "conversation_initiation_metadata", "conversation_initiation_metadata_event": {
+                "conversation_id": "conv_1", "agent_output_audio_format": fmt, "user_input_audio_format": fmt}})
+            # Text that must never reach ferrosip's log.
+            c.send({"type": "agent_response", "agent_response_event": {"agent_response": "SECRET-TRANSCRIPT", "event_id": 1}})
+            c.send({"type": "user_transcript", "user_transcription_event": {"user_transcript": "SECRET-TRANSCRIPT", "event_id": 1}})
+            c.send({"type": "ping", "ping_event": {"event_id": 7, "ping_ms": 50}})
+            if "TOOLS" in prompt:
+                threading.Timer(0.5, lambda: (
+                    c.send({"type": "client_tool_call", "client_tool_call": {"tool_name": "find_order", "tool_call_id": "el_t1", "parameters": {"order": "A-1"}, "event_id": 2, "expects_response": True}}),
+                    c.send({"type": "client_tool_call", "client_tool_call": {"tool_name": "broken", "tool_call_id": "el_t2", "parameters": {}, "event_id": 3, "expects_response": True}}),
+                )).start()
+            if "HANGUP" in prompt:
+                def goodbye():
+                    tone_1s = bytes(lin2ulaw(v) for v in tone(600, 8000, 8000))
+                    for i in range(0, 8000, 800):
+                        c.send({"type": "audio", "audio_event": {"audio_base_64": base64.b64encode(tone_1s[i:i + 800]).decode(), "event_id": 100 + i}})
+                    c.send({"type": "agent_tool_response", "agent_tool_response": {"tool_name": "end_call", "tool_call_id": "sys_1", "tool_type": "system", "is_error": False, "status": "success"}})
+                    c.ended_at = time.time()
+                    c.close(1000)
+                threading.Timer(0.5, goodbye).start()
+        elif "user_audio_chunk" in m and "HANGUP" not in getattr(c, "prompt", ""):
+            # An echo: µ-law byte for byte, 16 kHz PCM as it came.
+            c.send({"type": "audio", "audio_event": {"audio_base_64": m["user_audio_chunk"], "event_id": 1000 + ev}})
+
     def react(self, c, m, phase):
-        if c.path.startswith("/v1/realtime"):
+        if c.path.startswith("/v1/convai/"):
+            self.eleven(c, m)
+        elif c.path.startswith("/v1/realtime"):
             t = m.get("type")
             if t == "session.update":
                 instr = m["session"]["instructions"]
@@ -242,6 +295,41 @@ class ToolServer:
             s.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s" % (len(out), out))
         else:
             s.sendall(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n")
+        s.close()
+
+
+class ElevenApi:
+    """https:// get-signed-url: records each request; 401 when told to."""
+
+    def __init__(self):
+        self.reqs, self.refuse_next = [], False
+        tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        tls.load_cert_chain(CERT, KEY)
+        ls = socket.socket()
+        ls.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        ls.bind(("127.0.0.1", ELAPI))
+        ls.listen(8)
+        threading.Thread(target=lambda: [threading.Thread(target=self.serve, args=(ls.accept()[0], tls), daemon=True).start() for _ in iter(int, 1)], daemon=True).start()
+
+    def serve(self, s, tls):
+        try:
+            s = tls.wrap_socket(s, server_side=True)
+            buf = b""
+            while b"\r\n\r\n" not in buf:
+                buf += s.recv(4096)
+        except (ssl.SSLError, OSError) as e:
+            print("elevenlabs api mock:", e)
+            return
+        lines = buf.split(b"\r\n\r\n")[0].decode().split("\r\n")
+        headers = {k.strip().lower(): v.strip() for k, v in (l.split(":", 1) for l in lines[1:] if ":" in l)}
+        self.reqs.append((lines[0], headers))
+        if self.refuse_next:
+            self.refuse_next = False
+            out, status = b'{"detail":{"status":"invalid_api_key","message":"Invalid API key"}}', b"401 Unauthorized"
+        else:
+            agent = lines[0].split("agent_id=")[1].split()[0]
+            out, status = json.dumps({"signed_url": f"wss://localhost:{WSS}/v1/convai/conversation?agent_id={agent}&conversation_signature={EL_SIG}"}).encode(), b"200 OK"
+        s.sendall(b"HTTP/1.1 %s\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s" % (status, len(out), out))
         s.close()
 
 
@@ -399,11 +487,16 @@ modparam("ai", "rtp_timeout", 3)
 modparam("ai", "connect_timeout", 5000)
 modparam("ai", "tools_url", "http://127.0.0.1:{TOOLS}/hooks/ai-tools")
 modparam("ai", "tools_secret", "{TOOL_SECRET.decode()}")
+modparam("ai", "elevenlabs_url", "https://localhost:{ELAPI}")
+modparam("ai", "elevenlabs_key", "xi-test-key")
+modparam("ai", "elevenlabs_agent", "agent-e2e")
 
 request_route {{
     if (ai_dialog()) exit;
     if (is_method("INVITE")) {{
-        if (is_present_hf("X-AI-Tools")) {{
+        if (is_present_hf("X-AI-Language")) {{
+            ai_answer("$hdr(X-AI-Provider)", "$hdr(X-AI-Prompt)", "$hdr(X-AI-Voice)", "$hdr(X-AI-Tools)", "$hdr(X-AI-Context)", "$hdr(X-AI-Language)");
+        }} else if (is_present_hf("X-AI-Tools")) {{
             ai_answer("$hdr(X-AI-Provider)", "$hdr(X-AI-Prompt)", "", "$hdr(X-AI-Tools)", "$hdr(X-AI-Context)");
         }} else if (is_present_hf("X-AI-Voice")) {{
             ai_answer("$hdr(X-AI-Provider)", "$hdr(X-AI-Prompt)", "$hdr(X-AI-Voice)");
@@ -418,6 +511,7 @@ request_route {{
 
 mock = Mock()
 tools = ToolServer()
+elapi = ElevenApi()
 cfg = f"{ROOT}/target/e2e_ai.cfg"
 open(cfg, "w").write(CFG)
 proxy = subprocess.Popen([f"{ROOT}/target/release/ferrosip", "-f", cfg, "-l", f"udp:127.0.0.1:{PROXY}", "--rpc-socket", f"{ROOT}/target/e2e_ai.sock"],
@@ -563,6 +657,92 @@ try:
     check("tools: BYE answered", recv_sip(resp("tool-1", 200, "BYE")) is not None)
     rtp.close()
 
+    # ------------------------------------------------------ ElevenLabs ---
+    EL_TOOLS = json.dumps([{"name": "find_order", "id": "tool_find", "parameters": {"type": "object", "properties": {"order": {"type": "string"}}}},
+                           {"name": "broken"}])
+    eh = ("X-AI-Voice: voice-e2e\r\nX-AI-Tools: b64:" + base64.b64encode(EL_TOOLS.encode()).decode()
+          + "\r\nX-AI-Context: tenant=42\r\nX-AI-Language: uk\r\n")
+    EPROMPT = "You are Ela. TOOLS when asked."
+    n_reqs = len(tools.reqs)
+    ok, rtp = call_up("el-1", "elevenlabs", EPROMPT, eh)
+    check("elevenlabs: 200 OK", ok is not None)
+    port_ai, pt = media(ok)
+    line, h = elapi.reqs[0] if elapi.reqs else ("", {})
+    check("elevenlabs: signed URL fetched with the key and the agent id",
+          line == "GET /v1/convai/conversation/get-signed-url?agent_id=agent-e2e HTTP/1.1" and h.get("xi-api-key") == "xi-test-key", (line, h))
+    time.sleep(0.2)
+    got = converse(rtp, ("127.0.0.1", port_ai), 0, 100, lin2ulaw, 0.5)
+    ec = [c for c in mock.conns if c.path.startswith("/v1/convai/")][0]
+    check("elevenlabs: the WebSocket is the signed URL, over TLS",
+          ec.path == f"/v1/convai/conversation?agent_id=agent-e2e&conversation_signature={EL_SIG}" and isinstance(ec.sock, ssl.SSLSocket), ec.path)
+    check("elevenlabs: the initiation carries the prompt, tool ids, language and voice", ec.msgs[0] == {
+        "type": "conversation_initiation_client_data",
+        "conversation_config_override": {"agent": {"prompt": {"prompt": EPROMPT, "tool_ids": ["tool_find"]}, "language": "uk"}, "tts": {"voice_id": "voice-e2e"}}},
+        ec.msgs[0])
+    typed = [m.get("type") for m in ec.msgs if "user_audio_chunk" not in m]
+    check("elevenlabs: greeting as a user_message after the metadata",
+          ec.of(lambda m: m.get("type") == "user_message") == [{"type": "user_message", "text": "(The phone call has just been connected. Greet the caller.)"}], typed)
+    check("elevenlabs: the ping is answered", ec.of(lambda m: m.get("type") == "pong") == [{"type": "pong", "event_id": 7}], typed)
+    sent = {bytes(lin2ulaw(v) for v in tone(440, 8000, 160, i * 160)) for i in range(100)}
+    chunks = ec.of(lambda m: "user_audio_chunk" in m)
+    check("elevenlabs: caller audio up as µ-law user_audio_chunk", len(chunks) >= 90 and all(base64.b64decode(m["user_audio_chunk"]) in sent for m in chunks), len(chunks))
+    check("elevenlabs: the echoed µ-law arrives byte for byte", sum(p[12:] in sent for p in got) >= 80, sum(p[12:] in sent for p in got))
+    for _ in range(40):
+        if len(ec.of(lambda m: m.get("type") == "client_tool_result")) >= 2:
+            break
+        time.sleep(0.05)
+    new = tools.reqs[n_reqs:]
+    fo = [json.loads(b) for _, _, b, _ in new if json.loads(b)["name"] == "find_order"]
+    check("elevenlabs: a client_tool_call becomes the signed POST", fo == [{"call": "el-1", "context": "tenant=42", "name": "find_order", "arguments": {"order": "A-1"}}], new)
+    res = {m["tool_call_id"]: m for m in ec.of(lambda m: m.get("type") == "client_tool_result")}
+    check("elevenlabs: the result goes back as client_tool_result (a JSON string)",
+          res.get("el_t1", {}).get("is_error") is False and json.loads(res["el_t1"]["result"]) == {"status": "shipped", "order": "A-1"}, res)
+    check("elevenlabs: a failing tool is an error result",
+          res.get("el_t2", {}).get("is_error") is True and json.loads(res["el_t2"]["result"]) == {"error": "the tool is unavailable"}, res)
+    lst = json.loads(ferroctl("ai.list") or "[]")
+    check("elevenlabs: ai.list shows the provider, language and tools",
+          any(c.get("provider") == "elevenlabs" and c.get("language") == "uk" and c.get("tools") == ["find_order", "broken"] for c in lst), lst)
+    request("BYE", "el-1", 2, to_tag=hdr(ok, "To").split("tag=")[1])
+    check("elevenlabs: BYE answered", recv_sip(resp("el-1", 200, "BYE")) is not None)
+    time.sleep(0.3)
+    check("elevenlabs: the session closes on BYE", ec.closed)
+    rtp.close()
+
+    # 16 kHz PCM both ways (the ElevenLabs default), A-law caller.
+    ok, rtp = call_up("el-pcm", "elevenlabs", "PCM please", "X-AI-Voice: \r\nX-AI-Tools: \r\nX-AI-Context: \r\nX-AI-Language: \r\n", pts=(8, 101))
+    port_ai, _ = media(ok)
+    time.sleep(0.2)
+    got = converse(rtp, ("127.0.0.1", port_ai), 8, 50, lin2alaw)
+    pc = [c for c in mock.conns if getattr(c, "prompt", "") == "PCM please"][0]
+    check("elevenlabs: only the prompt is overridden when nothing else is set",
+          pc.msgs[0] == {"type": "conversation_initiation_client_data", "conversation_config_override": {"agent": {"prompt": {"prompt": "PCM please"}}}}, pc.msgs[0])
+    ups = pc.of(lambda m: "user_audio_chunk" in m)
+    avg = sum(len(base64.b64decode(m["user_audio_chunk"])) // 2 for m in ups) / max(1, len(ups))
+    check("elevenlabs: caller audio up as 16 kHz PCM", len(ups) >= 45 and 300 <= avg <= 330, (len(ups), avg))
+    loud = [p for p in got if (sum(alaw2lin(b) ** 2 for b in p[12:]) / 160) ** 0.5 > 3000]
+    check("elevenlabs: the 16 kHz echo arrives as audible 8 kHz A-law", len(loud) >= 30, f"{len(loud)} loud of {len(got)}")
+    request("BYE", "el-pcm", 2, to_tag=hdr(ok, "To").split("tag=")[1])
+    recv_sip(resp("el-pcm", 200, "BYE"))
+    rtp.close()
+
+    # end_call, then a normal close: the goodbye plays out, then BYE.
+    ok, rtp = call_up("el-hang", "elevenlabs", "HANGUP after a goodbye", "X-AI-Voice: \r\nX-AI-Tools: \r\nX-AI-Context: \r\nX-AI-Language: \r\n")
+    port_ai, _ = media(ok)
+    got = converse(rtp, ("127.0.0.1", port_ai), 0, 10, lin2ulaw, 0)
+    bye = recv_sip(lambda m: m.startswith("BYE ") and hdr(m, "Call-ID") == "el-hang", 6)
+    hc = [c for c in mock.conns if getattr(c, "prompt", "").startswith("HANGUP after a goodbye")][0]
+    played = time.time() - getattr(hc, "ended_at", time.time())
+    check("elevenlabs: end_call and a normal close end the call with a BYE", bye is not None)
+    check("elevenlabs: the queued goodbye (1 s) plays before the BYE", played >= 0.8, played)
+    if bye:
+        answer_bye(bye)
+    rtp.close()
+
+    elapi.refuse_next = True
+    invite("el-401", "elevenlabs", "x", next(RTP_PORTS))
+    r = recv_sip(resp("el-401", 503), 5)
+    check("elevenlabs: a 401 from get-signed-url is a 503 with the reason", r is not None and "401 (invalid_api_key)" in hdr(r, "Warning"), r)
+
     ok, rtp = call_up("drop-1", "openai", "CLOSE after one second")
     port_ai, _ = media(ok)
     converse(rtp, ("127.0.0.1", port_ai), 0, 10, lin2ulaw, 0)
@@ -622,6 +802,9 @@ try:
         "gm-1": ("answered", "caller hung up"),
         "hang-1": ("answered", "the AI ended the call"),
         "drop-1": ("answered", "AI session closed"),
+        "el-1": ("answered", "caller hung up"),
+        "el-hang": ("answered", "the AI ended the call"),
+        "el-401": ("failed", "provider unavailable: HTTP 401 (invalid_api_key)"),
         "quiet-1": ("answered", "no RTP from the caller"),
         "cancel-1": ("cancelled", "cancelled by the caller"),
         "refused-1": ("failed", "provider unavailable: HTTP/1.1 401"),
@@ -645,5 +828,8 @@ check("proxy: no panics", "panicked" not in text, text[-600:])
 check("proxy: the Gemini key never appears in the log", "gk-test" not in text)
 check("proxy: tool calls are logged by name and status", "tool find_order: 200 in" in text and "tool broken: failed" in text, text[-800:])
 check("proxy: tool arguments, results and context are never logged", not any(x in text for x in ("A-1", "shipped", "tenant=42")))
+check("proxy: the ElevenLabs key, the URL's signature and transcripts never appear in the log",
+      not any(x in text for x in ("xi-test-key", EL_SIG, "SECRET-TRANSCRIPT", "conversation_signature")), text[-800:])
+check("proxy: ElevenLabs tool calls are logged by name and status", text.count("tool find_order: 200 in") >= 2, text[-800:])
 print(f"\n{failures} FAILED" if failures else "\nall passed")
 sys.exit(1 if failures else 0)

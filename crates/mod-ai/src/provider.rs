@@ -1,4 +1,4 @@
-//! The two realtime voice APIs, as message translation only: what to send
+//! The three realtime voice APIs, as message translation only: what to send
 //! after connecting, how caller audio goes up, and what the provider's
 //! messages mean for the call. No I/O here.
 //!
@@ -7,9 +7,15 @@
 //!   The beta event names (`response.audio.delta`) are accepted too.
 //! - Gemini Live: `BidiGenerateContent` with `?key=`. 16 kHz PCM up,
 //!   24 kHz PCM down (the rate is read from each chunk's MIME type).
+//! - `ElevenLabs` Agents Platform: a signed URL fetched over HTTPS with
+//!   `xi-api-key` (`get-signed-url?agent_id=…`), then its WebSocket. The
+//!   agent's audio formats arrive in `conversation_initiation_metadata`
+//!   (µ-law 8 kHz or PCM at any listed rate, each way). Its tools live in
+//!   the `ElevenLabs` workspace and are picked per conversation by id.
 
 use crate::audio::{self, Codec, Resampler};
 use crate::tools::{self, Tool};
+use crate::wsc::{self, Url};
 use serde_json::{Value, json};
 use sip_transport::ws::base64;
 
@@ -17,6 +23,7 @@ use sip_transport::ws::base64;
 pub enum Kind {
     OpenAi,
     Gemini,
+    ElevenLabs,
 }
 
 impl Kind {
@@ -24,6 +31,7 @@ impl Kind {
         match s.trim().to_ascii_lowercase().as_str() {
             "openai" => Some(Kind::OpenAi),
             "gemini" | "google" => Some(Kind::Gemini),
+            "elevenlabs" => Some(Kind::ElevenLabs),
             _ => None,
         }
     }
@@ -31,6 +39,7 @@ impl Kind {
         match self {
             Kind::OpenAi => "openai",
             Kind::Gemini => "gemini",
+            Kind::ElevenLabs => "elevenlabs",
         }
     }
 }
@@ -38,7 +47,9 @@ impl Kind {
 /// One provider's settings (modparams).
 #[derive(Clone, Debug)]
 pub struct Cfg {
+    /// The WebSocket endpoint (`ElevenLabs`: the HTTPS API base).
     pub url: String,
+    /// The model (`ElevenLabs`: the agent id).
     pub model: String,
     pub key: String,
     pub voice: String,
@@ -55,17 +66,73 @@ pub struct Setup<'a> {
     pub end_call_tool: bool,
     /// The company's own functions (answered through `tools_url`).
     pub tools: &'a [Tool],
+    /// The conversation's language code ("" = the agent's own; used by
+    /// `ElevenLabs` only).
+    pub language: &'a str,
 }
 
 pub const END_CALL: &str = "end_call";
 const END_CALL_HELP: &str = "Hang up the phone call. Use it after saying goodbye, when the caller is done or asks to end the call.";
 
-/// The WebSocket URL and headers to open a session.
+/// The WebSocket URL and headers to open a session (`ElevenLabs`: the
+/// signed URL, with no headers).
 pub fn target(kind: Kind, cfg: &Cfg) -> (String, Vec<(&'static str, String)>) {
     let sep = if cfg.url.contains('?') { '&' } else { '?' };
     match kind {
         Kind::OpenAi => (format!("{}{sep}model={}", cfg.url, url_enc(&cfg.model)), vec![("Authorization", format!("Bearer {}", cfg.key))]),
         Kind::Gemini => (format!("{}{sep}key={}", cfg.url, url_enc(&cfg.key)), vec![]),
+        Kind::ElevenLabs => (cfg.url.clone(), vec![]),
+    }
+}
+
+/// `ElevenLabs`: the request for a signed WebSocket URL
+/// (`GET {base}/v1/convai/conversation/get-signed-url?agent_id=…`, the key
+/// in `xi-api-key`), and where to send it.
+pub fn signed_url_request(cfg: &Cfg) -> Result<(Url, String), String> {
+    let base = cfg.url.trim_end_matches('/');
+    let u = wsc::parse_http_url(&format!("{base}/v1/convai/conversation/get-signed-url?agent_id={}", url_enc(&cfg.model)))?;
+    let req = format!(
+        "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: ferrosip\r\nAccept: application/json\r\nxi-api-key: {}\r\nConnection: close\r\n\r\n",
+        u.path,
+        wsc::host_header(&u),
+        cfg.key
+    );
+    Ok((u, req))
+}
+
+/// `ElevenLabs`: the signed URL from a `get-signed-url` answer. Errors
+/// carry the status and the API's short error code, never the URL (it
+/// holds a signature).
+pub fn signed_url_answer(status: u16, body: &[u8]) -> Result<String, String> {
+    let v: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+    if status != 200 {
+        // {"detail": {"status": "invalid_api_key", "message": …}}
+        let code = v.pointer("/detail/status").and_then(Value::as_str).filter(|c| c.len() <= 64 && c.bytes().all(|b| b.is_ascii_graphic()));
+        return Err(match code {
+            Some(c) => format!("HTTP {status} ({c})"),
+            None => format!("HTTP {status}"),
+        });
+    }
+    let url = v.get("signed_url").and_then(Value::as_str).ok_or("no signed_url in the answer")?;
+    wsc::parse_url(url).map_err(|_| "signed_url is not a ws:// or wss:// URL")?;
+    Ok(url.to_string())
+}
+
+/// An `ElevenLabs` audio format: µ-law at 8 kHz, or 16-bit PCM at a rate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Format {
+    Ulaw,
+    Pcm(u32),
+}
+
+impl Format {
+    /// `ulaw_8000`, `pcm_8000` … `pcm_48000` (the rates the API lists).
+    pub fn parse(s: &str) -> Option<Format> {
+        if s == "ulaw_8000" {
+            return Some(Format::Ulaw);
+        }
+        let rate = s.strip_prefix("pcm_")?.parse().ok()?;
+        [8000, 16000, 22050, 24000, 44100, 48000].contains(&rate).then_some(Format::Pcm(rate))
     }
 }
 
@@ -85,8 +152,11 @@ pub enum Action {
     Send(String),
     /// The model called a declared tool: run it, then `tool_output`.
     Tool(tools::Request),
-    /// Ready for audio (Gemini: after `setupComplete`).
+    /// Ready for audio (Gemini: after `setupComplete`; `ElevenLabs`: after
+    /// `conversation_initiation_metadata`).
     Ready,
+    /// The session can't go on: hang up now, for this reason.
+    End(String),
     Log(String),
 }
 
@@ -105,6 +175,14 @@ pub struct Session {
     /// `response.create` waits for it to finish.
     responding: bool,
     create_pending: bool,
+    /// `ElevenLabs`: the agent's audio formats (from the metadata).
+    input: Option<Format>,
+    output: Option<Format>,
+    /// `ElevenLabs`: audio events up to this id belong to an interrupted
+    /// answer.
+    interrupted: u64,
+    /// `ElevenLabs`: tool calls that want no result back.
+    no_reply: Vec<String>,
 }
 
 impl Session {
@@ -120,6 +198,10 @@ impl Session {
             tools: Vec::new(),
             responding: false,
             create_pending: false,
+            input: None,
+            output: None,
+            interrupted: 0,
+            no_reply: Vec::new(),
         }
     }
 
@@ -184,6 +266,32 @@ impl Session {
                 self.first_message = s.first_message.to_string();
                 vec![json!({"setup": setup}).to_string()]
             }
+            Kind::ElevenLabs => {
+                // Only what the call sets; the rest is the agent's own
+                // configuration (its overrides must be allowed there).
+                let mut prompt = json!({"prompt": s.prompt});
+                let ids: Vec<&str> = s.tools.iter().map(|t| t.id.as_str()).filter(|i| !i.is_empty()).collect();
+                if !ids.is_empty()
+                    && let Some(o) = prompt.as_object_mut()
+                {
+                    o.insert("tool_ids".into(), json!(ids));
+                }
+                let mut agent = json!({"prompt": prompt});
+                if !s.language.is_empty()
+                    && let Some(o) = agent.as_object_mut()
+                {
+                    o.insert("language".into(), json!(s.language));
+                }
+                let mut over = json!({"agent": agent});
+                if !voice.is_empty()
+                    && let Some(o) = over.as_object_mut()
+                {
+                    o.insert("tts".into(), json!({"voice_id": voice}));
+                }
+                // The greeting waits for conversation_initiation_metadata.
+                self.first_message = s.first_message.to_string();
+                vec![json!({"type": "conversation_initiation_client_data", "conversation_config_override": over}).to_string()]
+            }
         }
     }
 
@@ -207,6 +315,21 @@ impl Session {
                 self.up.as_mut()?.push(&pcm, &mut up);
                 Some(json!({"realtimeInput": {"audio": {"data": base64(&audio::pcm16_to_le(&up)), "mimeType": "audio/pcm;rate=16000"}}}).to_string())
             }
+            Kind::ElevenLabs => {
+                let bytes = match self.input? {
+                    Format::Ulaw => match self.codec {
+                        Codec::Pcmu => payload.to_vec(),
+                        Codec::Pcma => payload.iter().map(|&b| audio::ulaw_encode(audio::alaw_decode(b))).collect(),
+                    },
+                    Format::Pcm(_) => {
+                        let pcm: Vec<i16> = payload.iter().map(|&b| self.codec.decode(b)).collect();
+                        let mut up = Vec::with_capacity(pcm.len().saturating_mul(6));
+                        self.up.as_mut()?.push(&pcm, &mut up);
+                        audio::pcm16_to_le(&up)
+                    }
+                };
+                Some(json!({"user_audio_chunk": base64(&bytes)}).to_string())
+            }
         }
     }
 
@@ -224,14 +347,23 @@ impl Session {
         match self.kind {
             Kind::OpenAi => self.openai(&v, out),
             Kind::Gemini => self.gemini(&v, out),
+            Kind::ElevenLabs => self.elevenlabs(&v, out),
         }
     }
 
     fn function_call(&mut self, name: &str, id: &str, args: Option<&Value>, out: &mut Vec<Action>) {
+        self.function_call_reply(name, id, args, true, out);
+    }
+
+    /// `reply`: the provider wants the result (`ElevenLabs` may not).
+    fn function_call_reply(&mut self, name: &str, id: &str, args: Option<&Value>, reply: bool, out: &mut Vec<Action>) {
         if self.seen_calls.iter().any(|c| c == id) {
             return;
         }
         self.seen_calls.push(id.to_string());
+        if !reply {
+            self.no_reply.push(id.to_string());
+        }
         if name != END_CALL && self.tools.iter().any(|t| t == name) {
             out.push(Action::Tool(tools::Request { id: id.to_string(), name: name.to_string(), arguments: tools::arguments(args) }));
             return;
@@ -243,6 +375,11 @@ impl Session {
                 json!({"type": "conversation.item.create", "item": {"type": "function_call_output", "call_id": id, "output": json!({"result": result}).to_string()}}).to_string(),
             )),
             Kind::Gemini => out.push(Action::Send(json!({"toolResponse": {"functionResponses": [{"id": id, "name": name, "response": {"result": result}}]}}).to_string())),
+            Kind::ElevenLabs => {
+                if reply {
+                    out.push(Action::Send(json!({"type": "client_tool_result", "tool_call_id": id, "result": result, "is_error": !ok}).to_string()));
+                }
+            }
         }
         if ok {
             out.push(Action::Hangup);
@@ -272,6 +409,19 @@ impl Session {
                 v
             }
             Kind::Gemini => vec![json!({"toolResponse": {"functionResponses": [{"id": id, "name": name, "response": output}]}}).to_string()],
+            Kind::ElevenLabs => {
+                if let Some(i) = self.no_reply.iter().position(|c| c == id) {
+                    self.no_reply.swap_remove(i);
+                    return Vec::new();
+                }
+                // The result is a string: the JSON of the result itself, or
+                // of the error.
+                let (result, is_error) = match result {
+                    Ok(v) => (v.to_string(), false),
+                    Err(()) => (output.to_string(), true),
+                };
+                vec![json!({"type": "client_tool_result", "tool_call_id": id, "result": result, "is_error": is_error}).to_string()]
+            }
         }
     }
 
@@ -310,6 +460,93 @@ impl Session {
                     out.push(Action::Log(format!("openai error: {} {msg}", e["code"].as_str().or(e["type"].as_str()).unwrap_or(""))));
                 }
             }
+            _ => {}
+        }
+    }
+
+    fn elevenlabs(&mut self, v: &Value, out: &mut Vec<Action>) {
+        match v["type"].as_str().unwrap_or("") {
+            "conversation_initiation_metadata" => {
+                if self.ready {
+                    return;
+                }
+                let m = &v["conversation_initiation_metadata_event"];
+                // Absent: the API's default, 16 kHz PCM.
+                let fmt = |k: &str| m[k].as_str().unwrap_or("pcm_16000");
+                let (Some(input), Some(output)) = (Format::parse(fmt("user_input_audio_format")), Format::parse(fmt("agent_output_audio_format"))) else {
+                    out.push(Action::End(format!(
+                        "elevenlabs: unsupported audio format (input {:?}, output {:?}; want ulaw_8000 or pcm_*)",
+                        fmt("user_input_audio_format").chars().take(32).collect::<String>(),
+                        fmt("agent_output_audio_format").chars().take(32).collect::<String>(),
+                    )));
+                    return;
+                };
+                if let Format::Pcm(rate) = input {
+                    self.up = Resampler::new(8000, rate);
+                }
+                if let Format::Pcm(rate) = output {
+                    self.down = Resampler::new(rate, 8000).map(|r| (rate, r));
+                }
+                (self.input, self.output) = (Some(input), Some(output));
+                self.ready = true;
+                out.push(Action::Ready);
+                if !self.first_message.is_empty() {
+                    let text = std::mem::take(&mut self.first_message);
+                    out.push(Action::Send(json!({"type": "user_message", "text": text}).to_string()));
+                }
+            }
+            "audio" => {
+                let a = &v["audio_event"];
+                // Late chunks of an interrupted answer.
+                if a["event_id"].as_u64().is_some_and(|id| id <= self.interrupted) {
+                    return;
+                }
+                let Some(bytes) = a["audio_base_64"].as_str().and_then(base64_decode) else { return };
+                let pcm = match self.output {
+                    Some(Format::Ulaw) => bytes.iter().map(|&u| audio::ulaw_decode(u)).collect(),
+                    Some(Format::Pcm(_)) => {
+                        let pcm = audio::pcm16_from_le(&bytes);
+                        let mut o = Vec::with_capacity(pcm.len().saturating_add(1));
+                        if let Some((_, r)) = self.down.as_mut() {
+                            r.push(&pcm, &mut o);
+                        }
+                        o
+                    }
+                    None => return,
+                };
+                out.push(Action::Play(pcm, None));
+            }
+            "interruption" => {
+                if let Some(id) = v.pointer("/interruption_event/event_id").and_then(Value::as_u64) {
+                    self.interrupted = self.interrupted.max(id);
+                }
+                out.push(Action::Interrupt);
+            }
+            "ping" => {
+                if let Some(id) = v.pointer("/ping_event/event_id").and_then(Value::as_u64) {
+                    out.push(Action::Send(json!({"type": "pong", "event_id": id}).to_string()));
+                }
+            }
+            "client_tool_call" => {
+                let c = &v["client_tool_call"];
+                let reply = c["expects_response"].as_bool().unwrap_or(true);
+                if let (Some(name), Some(id)) = (c["tool_name"].as_str(), c["tool_call_id"].as_str()) {
+                    self.function_call_reply(name, id, c.get("parameters"), reply, out);
+                }
+            }
+            // The agent's own (system or server) tools: only end_call matters.
+            "agent_tool_response" => {
+                let r = &v["agent_tool_response"];
+                if r["tool_name"] == END_CALL && r["is_error"] != true {
+                    out.push(Action::Hangup);
+                }
+            }
+            "client_error" => {
+                let e = &v["error_event"];
+                let name = e["error_name"].as_str().unwrap_or("").chars().take(64).collect::<String>();
+                out.push(Action::End(format!("elevenlabs error {} {name}", e["code"].as_i64().unwrap_or(0)).trim_end().to_string()));
+            }
+            // agent_response, user_transcript, vad_score, …: text stays out of the logs.
             _ => {}
         }
     }
@@ -424,7 +661,7 @@ mod tests {
         assert_eq!(target(Kind::OpenAi, &cfg()).1[0].1, "Bearer k/1");
         assert_eq!(target(Kind::Gemini, &cfg()).0, "wss://example/x?key=k%2F1");
         let mut s = Session::new(Kind::OpenAi, Codec::Pcma);
-        let m = s.setup(&cfg(), &Setup { prompt: "Be brief.", voice: "", first_message: "Hi", end_call_tool: true, tools: &[] });
+        let m = s.setup(&cfg(), &Setup { prompt: "Be brief.", voice: "", first_message: "Hi", end_call_tool: true, tools: &[], language: "" });
         assert_eq!(m.len(), 3);
         let u: Value = serde_json::from_str(&m[0]).unwrap();
         assert_eq!(u["session"]["instructions"], "Be brief.");
@@ -451,7 +688,7 @@ mod tests {
     #[test]
     fn gemini_flow() {
         let mut s = Session::new(Kind::Gemini, Codec::Pcmu);
-        let m = s.setup(&cfg(), &Setup { prompt: "P", voice: "Kore", first_message: "Hello?", end_call_tool: false, tools: &[] });
+        let m = s.setup(&cfg(), &Setup { prompt: "P", voice: "Kore", first_message: "Hello?", end_call_tool: false, tools: &[], language: "" });
         assert_eq!(m.len(), 1);
         let u: Value = serde_json::from_str(&m[0]).unwrap();
         assert_eq!(u["setup"]["model"], "models/m1");
@@ -512,13 +749,14 @@ mod tests {
             (" OpenAI ", Some(Kind::OpenAi)),
             ("gemini", Some(Kind::Gemini)),
             ("Google", Some(Kind::Gemini)),
+            ("ElevenLabs", Some(Kind::ElevenLabs)),
             ("", None),
             ("open-ai", None),
         ];
         for &(s, want) in cases {
             assert_eq!(Kind::parse(s), want, "{s:?}");
         }
-        assert_eq!((Kind::OpenAi.name(), Kind::Gemini.name()), ("openai", "gemini"));
+        assert_eq!((Kind::OpenAi.name(), Kind::Gemini.name(), Kind::ElevenLabs.name()), ("openai", "gemini", "elevenlabs"));
     }
 
     #[test]
@@ -545,7 +783,7 @@ mod tests {
     #[test]
     fn openai_session_update_is_exact() {
         let mut s = Session::new(Kind::OpenAi, Codec::Pcmu);
-        let m = s.setup(&cfg(), &Setup { prompt: "P", voice: "alloy", first_message: "", end_call_tool: false, tools: &[] });
+        let m = s.setup(&cfg(), &Setup { prompt: "P", voice: "alloy", first_message: "", end_call_tool: false, tools: &[], language: "" });
         assert_eq!(m.len(), 1, "no greeting: wait for the caller");
         assert_eq!(
             parse(&m[0]),
@@ -557,7 +795,7 @@ mod tests {
                 },
             }})
         );
-        let m = s.setup(&cfg(), &Setup { prompt: "P", voice: "", first_message: "Hi \"there\"", end_call_tool: true, tools: &[] });
+        let m = s.setup(&cfg(), &Setup { prompt: "P", voice: "", first_message: "Hi \"there\"", end_call_tool: true, tools: &[], language: "" });
         let u = parse(&m[0]);
         assert_eq!(
             u["session"]["tools"],
@@ -576,7 +814,7 @@ mod tests {
         let mut s = Session::new(Kind::Gemini, Codec::Pcma);
         let mut c = cfg();
         c.model = "models/gemini-x".into();
-        let m = s.setup(&c, &Setup { prompt: "P", voice: "", first_message: "", end_call_tool: true, tools: &[] });
+        let m = s.setup(&c, &Setup { prompt: "P", voice: "", first_message: "", end_call_tool: true, tools: &[], language: "" });
         assert_eq!(
             parse(&m[0]),
             json!({"setup": {
@@ -592,7 +830,7 @@ mod tests {
     #[test]
     fn gemini_greets_once_after_setup_complete() {
         let mut s = Session::new(Kind::Gemini, Codec::Pcmu);
-        s.setup(&cfg(), &Setup { prompt: "P", voice: "", first_message: "Hello", end_call_tool: false, tools: &[] });
+        s.setup(&cfg(), &Setup { prompt: "P", voice: "", first_message: "Hello", end_call_tool: false, tools: &[], language: "" });
         let out = feed(&mut s, r#"{"setupComplete":{}}"#);
         let Some(Action::Send(m)) = out.get(1) else { panic!("{out:?}") };
         assert_eq!(parse(m), json!({"clientContent": {"turns": [{"role": "user", "parts": [{"text": "Hello"}]}], "turnComplete": true}}));
@@ -696,7 +934,7 @@ mod tests {
     fn setup_declares_company_tools() {
         let t = company_tools();
         let mut s = Session::new(Kind::OpenAi, Codec::Pcmu);
-        let m = s.setup(&cfg(), &Setup { prompt: "P", voice: "", first_message: "", end_call_tool: true, tools: &t });
+        let m = s.setup(&cfg(), &Setup { prompt: "P", voice: "", first_message: "", end_call_tool: true, tools: &t, language: "" });
         let u = parse(&m[0]);
         assert_eq!(
             u["session"]["tools"],
@@ -708,11 +946,11 @@ mod tests {
         );
         assert_eq!(u["session"]["tool_choice"], "auto");
         // Without end_call the company's tools are still offered.
-        let m = s.setup(&cfg(), &Setup { prompt: "P", voice: "", first_message: "", end_call_tool: false, tools: &t });
+        let m = s.setup(&cfg(), &Setup { prompt: "P", voice: "", first_message: "", end_call_tool: false, tools: &t, language: "" });
         assert_eq!(parse(&m[0])["session"]["tools"].as_array().map(Vec::len), Some(2));
 
         let mut g = Session::new(Kind::Gemini, Codec::Pcmu);
-        let m = g.setup(&cfg(), &Setup { prompt: "P", voice: "", first_message: "", end_call_tool: true, tools: &t });
+        let m = g.setup(&cfg(), &Setup { prompt: "P", voice: "", first_message: "", end_call_tool: true, tools: &t, language: "" });
         assert_eq!(
             parse(&m[0])["setup"]["tools"],
             json!([{"functionDeclarations": [
@@ -727,7 +965,7 @@ mod tests {
     fn a_declared_tool_call_becomes_a_request() {
         let t = company_tools();
         let mut s = Session::new(Kind::OpenAi, Codec::Pcmu);
-        s.setup(&cfg(), &Setup { prompt: "P", voice: "", first_message: "", end_call_tool: true, tools: &t });
+        s.setup(&cfg(), &Setup { prompt: "P", voice: "", first_message: "", end_call_tool: true, tools: &t, language: "" });
         let want = Action::Tool(tools::Request { id: "c1".into(), name: "find_order".into(), arguments: json!({"n": "A-1"}) });
         assert_eq!(
             feed(&mut s, r#"{"type":"response.function_call_arguments.done","name":"find_order","call_id":"c1","arguments":"{\"n\":\"A-1\"}"}"#),
@@ -754,7 +992,7 @@ mod tests {
         ));
 
         let mut g = Session::new(Kind::Gemini, Codec::Pcmu);
-        g.setup(&cfg(), &Setup { prompt: "P", voice: "", first_message: "", end_call_tool: true, tools: &t });
+        g.setup(&cfg(), &Setup { prompt: "P", voice: "", first_message: "", end_call_tool: true, tools: &t, language: "" });
         assert_eq!(
             feed(&mut g, r#"{"toolCall":{"functionCalls":[{"id":"f1","name":"find_order","args":{"n":"B-2"}},{"id":"f2","name":"ping"}]}}"#),
             [
@@ -784,7 +1022,7 @@ mod tests {
         assert_eq!(s.tool_output("c4", "t", Ok(&json!(4))).len(), 2, "idle: at once");
         // The greeting's response.create counts as running.
         let mut g = Session::new(Kind::OpenAi, Codec::Pcmu);
-        g.setup(&cfg(), &Setup { prompt: "P", voice: "", first_message: "Hi", end_call_tool: true, tools: &[] });
+        g.setup(&cfg(), &Setup { prompt: "P", voice: "", first_message: "Hi", end_call_tool: true, tools: &[], language: "" });
         assert_eq!(g.tool_output("c1", "t", Err(())).len(), 1);
     }
 
@@ -835,6 +1073,241 @@ mod tests {
         assert_eq!(feed(&mut s, r#"{"goAway":{"timeLeft":"10s"}}"#), [Action::Log(r#"gemini goAway: {"timeLeft":"10s"}"#.into())]);
         assert_eq!(feed(&mut s, r#"{"error":{"code":400}}"#), [Action::Log(r#"gemini error: {"code":400}"#.into())]);
         assert_eq!(feed(&mut s, "{}"), []);
+    }
+
+    fn el_cfg() -> Cfg {
+        Cfg { url: "https://api.example.io/".into(), model: "agent_7 x".into(), key: "xi-secret".into(), voice: String::new() }
+    }
+
+    fn el_setup<'a>(voice: &'a str, first: &'a str, tools: &'a [Tool], language: &'a str) -> Setup<'a> {
+        Setup { prompt: "Be brief.", voice, first_message: first, end_call_tool: true, tools, language }
+    }
+
+    /// An `ElevenLabs` session after the metadata with these formats.
+    fn el_ready(input: &str, output: &str, codec: Codec) -> Session {
+        let mut s = Session::new(Kind::ElevenLabs, codec);
+        s.setup(&el_cfg(), &el_setup("", "", &[], ""));
+        let meta = format!(
+            r#"{{"type":"conversation_initiation_metadata","conversation_initiation_metadata_event":{{"conversation_id":"c","agent_output_audio_format":"{output}","user_input_audio_format":"{input}"}}}}"#
+        );
+        assert_eq!(feed(&mut s, &meta), [Action::Ready]);
+        s
+    }
+
+    #[test]
+    fn elevenlabs_signed_url_request_and_answer() {
+        let (u, req) = signed_url_request(&el_cfg()).unwrap();
+        assert_eq!((u.host.as_str(), u.port, u.tls), ("api.example.io", 443, true));
+        assert_eq!(
+            req,
+            "GET /v1/convai/conversation/get-signed-url?agent_id=agent_7%20x HTTP/1.1\r\nHost: api.example.io\r\nUser-Agent: ferrosip\r\n\
+             Accept: application/json\r\nxi-api-key: xi-secret\r\nConnection: close\r\n\r\n"
+        );
+        let mut c = el_cfg();
+        c.url = "http://127.0.0.1:8099/eu".into();
+        assert!(signed_url_request(&c).unwrap().1.starts_with("GET /eu/v1/convai/conversation/get-signed-url?agent_id="));
+        c.url = "wss://x".into();
+        assert!(signed_url_request(&c).is_err());
+
+        let ok = br#"{"signed_url":"wss://api.example.io/v1/convai/conversation?agent_id=a&conversation_signature=SIG"}"#;
+        assert_eq!(signed_url_answer(200, ok).unwrap(), "wss://api.example.io/v1/convai/conversation?agent_id=a&conversation_signature=SIG");
+        // (status, body, error)
+        let cases: &[(u16, &[u8], &str)] = &[
+            (401, br#"{"detail":{"status":"invalid_api_key","message":"Invalid API key"}}"#, "HTTP 401 (invalid_api_key)"),
+            (404, b"not json", "HTTP 404"),
+            (500, br#"{"detail":{"status":"a b"}}"#, "HTTP 500"),
+            (200, b"{}", "no signed_url in the answer"),
+            (200, br#"{"signed_url":"https://h/x"}"#, "signed_url is not a ws:// or wss:// URL"),
+            (200, b"oops", "no signed_url in the answer"),
+        ];
+        for &(status, body, want) in cases {
+            assert_eq!(signed_url_answer(status, body), Err(want.to_string()), "{status}");
+        }
+        assert_eq!(target(Kind::ElevenLabs, &Cfg { url: "wss://signed?x=1".into(), ..el_cfg() }), ("wss://signed?x=1".to_string(), vec![]));
+    }
+
+    #[test]
+    fn elevenlabs_initiation() {
+        // Nothing but the prompt: the rest is the agent's own.
+        let mut s = Session::new(Kind::ElevenLabs, Codec::Pcmu);
+        let m = s.setup(&el_cfg(), &el_setup("", "Hi", &[], ""));
+        assert_eq!(m.len(), 1, "the greeting waits for the metadata");
+        assert_eq!(
+            parse(&m[0]),
+            json!({"type": "conversation_initiation_client_data", "conversation_config_override": {"agent": {"prompt": {"prompt": "Be brief."}}}})
+        );
+        // Voice, language and the tools that carry ids.
+        let t = tools::parse(r#"[{"name":"find_order","id":"tool_A1"},{"name":"no_id"},{"name":"book","id":"tool-B2"}]"#).unwrap();
+        let m = s.setup(&el_cfg(), &el_setup("voice123", "", &t, "uk"));
+        assert_eq!(
+            parse(&m[0]),
+            json!({"type": "conversation_initiation_client_data", "conversation_config_override": {
+                "agent": {"prompt": {"prompt": "Be brief.", "tool_ids": ["tool_A1", "tool-B2"]}, "language": "uk"},
+                "tts": {"voice_id": "voice123"},
+            }})
+        );
+        let t = tools::parse(r#"[{"name":"no_id"}]"#).unwrap();
+        let m = s.setup(&el_cfg(), &el_setup("", "", &t, ""));
+        assert!(parse(&m[0]).pointer("/conversation_config_override/agent/prompt/tool_ids").is_none(), "no ids: no tool_ids");
+        // The language is used by ElevenLabs only.
+        let mut g = Session::new(Kind::Gemini, Codec::Pcmu);
+        assert!(!g.setup(&cfg(), &el_setup("", "", &[], "uk"))[0].contains("uk"));
+        let mut o = Session::new(Kind::OpenAi, Codec::Pcmu);
+        assert!(!o.setup(&cfg(), &el_setup("", "", &[], "uk"))[0].contains("\"uk\""));
+    }
+
+    #[test]
+    fn elevenlabs_greets_after_the_metadata() {
+        let mut s = Session::new(Kind::ElevenLabs, Codec::Pcmu);
+        s.setup(&el_cfg(), &el_setup("", "Greet the caller.", &[], ""));
+        assert_eq!(s.audio(&[0xFF; 160]), None, "no audio before the metadata");
+        let meta = r#"{"type":"conversation_initiation_metadata","conversation_initiation_metadata_event":{"agent_output_audio_format":"ulaw_8000","user_input_audio_format":"ulaw_8000"}}"#;
+        let out = feed(&mut s, meta);
+        assert_eq!(out, [Action::Ready, Action::Send(json!({"type": "user_message", "text": "Greet the caller."}).to_string())]);
+        assert_eq!(feed(&mut s, meta), [], "once");
+        // No greeting configured: the agent waits.
+        let mut w = Session::new(Kind::ElevenLabs, Codec::Pcmu);
+        w.setup(&el_cfg(), &el_setup("", "", &[], ""));
+        assert_eq!(feed(&mut w, meta), [Action::Ready]);
+        // No formats in the metadata: the API default, 16 kHz PCM.
+        let mut d = Session::new(Kind::ElevenLabs, Codec::Pcmu);
+        assert_eq!(feed(&mut d, r#"{"type":"conversation_initiation_metadata","conversation_initiation_metadata_event":{}}"#), [Action::Ready]);
+        assert_eq!((d.input, d.output), (Some(Format::Pcm(16000)), Some(Format::Pcm(16000))));
+    }
+
+    #[test]
+    fn elevenlabs_formats() {
+        let cases: &[(&str, Option<Format>)] = &[
+            ("ulaw_8000", Some(Format::Ulaw)),
+            ("pcm_8000", Some(Format::Pcm(8000))),
+            ("pcm_16000", Some(Format::Pcm(16000))),
+            ("pcm_22050", Some(Format::Pcm(22050))),
+            ("pcm_24000", Some(Format::Pcm(24000))),
+            ("pcm_44100", Some(Format::Pcm(44100))),
+            ("pcm_48000", Some(Format::Pcm(48000))),
+            ("pcm_12345", None),
+            ("ulaw_16000", None),
+            ("mp3_44100_128", None),
+            ("", None),
+        ];
+        for &(f, want) in cases {
+            assert_eq!(Format::parse(f), want, "{f}");
+        }
+        let mut s = Session::new(Kind::ElevenLabs, Codec::Pcmu);
+        let out = feed(
+            &mut s,
+            r#"{"type":"conversation_initiation_metadata","conversation_initiation_metadata_event":{"agent_output_audio_format":"mp3_44100_128","user_input_audio_format":"ulaw_8000"}}"#,
+        );
+        assert!(matches!(&out[..], [Action::End(m)] if m.contains("unsupported audio format") && m.contains("mp3_44100_128")), "{out:?}");
+        assert_eq!(s.audio(&[0xFF; 160]), None, "not ready");
+    }
+
+    #[test]
+    fn elevenlabs_ulaw_audio_both_ways() {
+        let mut s = el_ready("ulaw_8000", "ulaw_8000", Codec::Pcmu);
+        assert_eq!(parse(&s.audio(&[0xFF, 0x00, 0x7F]).unwrap()), json!({"user_audio_chunk": "/wB/"}), "µ-law passes through");
+        assert_eq!(s.audio(&[]), None);
+        let mut a = el_ready("ulaw_8000", "ulaw_8000", Codec::Pcma);
+        let up = parse(&a.audio(&[0xD5, 0x55]).unwrap());
+        let want: Vec<u8> = [0xD5u8, 0x55].iter().map(|&b| audio::ulaw_encode(audio::alaw_decode(b))).collect();
+        assert_eq!(base64_decode(up["user_audio_chunk"].as_str().unwrap()).unwrap(), want, "A-law goes up as µ-law");
+        assert_eq!(feed(&mut s, r#"{"type":"audio","audio_event":{"audio_base_64":"AIA=","event_id":3}}"#), [Action::Play(vec![-32124, 32124], None)]);
+        assert_eq!(feed(&mut s, r#"{"type":"audio","audio_event":{"audio_base_64":"!!","event_id":4}}"#), []);
+    }
+
+    #[test]
+    fn elevenlabs_pcm_audio_both_ways() {
+        let mut s = el_ready("pcm_16000", "pcm_16000", Codec::Pcmu);
+        let m = parse(&s.audio(&[0xFF; 160]).unwrap());
+        let pcm = audio::pcm16_from_le(&base64_decode(m["user_audio_chunk"].as_str().unwrap()).unwrap());
+        assert!((280..=320).contains(&pcm.len()), "8 kHz to 16 kHz: {}", pcm.len());
+        assert!(pcm.iter().all(|&v| v == 0), "silence stays silent");
+        let chunk = base64(&audio::pcm16_to_le(&[1000i16; 320]));
+        let out = feed(&mut s, &format!(r#"{{"type":"audio","audio_event":{{"audio_base_64":"{chunk}","event_id":1}}}}"#));
+        assert!(matches!(&out[..], [Action::Play(p, None)] if (120..=160).contains(&p.len())), "16 kHz to 8 kHz: {out:?}");
+        // 8 kHz PCM: no resampling.
+        let mut e = el_ready("pcm_8000", "pcm_8000", Codec::Pcma);
+        let m = parse(&e.audio(&[0xD5; 4]).unwrap());
+        assert_eq!(audio::pcm16_from_le(&base64_decode(m["user_audio_chunk"].as_str().unwrap()).unwrap()), vec![audio::alaw_decode(0xD5); 4]);
+        let chunk = base64(&audio::pcm16_to_le(&[7, -7]));
+        assert_eq!(feed(&mut e, &format!(r#"{{"type":"audio","audio_event":{{"audio_base_64":"{chunk}","event_id":1}}}}"#)), [Action::Play(vec![7, -7], None)]);
+    }
+
+    #[test]
+    fn elevenlabs_interruption_ping_and_ignored_events() {
+        let mut s = el_ready("ulaw_8000", "ulaw_8000", Codec::Pcmu);
+        let audio = |id: u64| format!(r#"{{"type":"audio","audio_event":{{"audio_base_64":"/w==","event_id":{id}}}}}"#);
+        assert_eq!(feed(&mut s, &audio(5)).len(), 1);
+        assert_eq!(feed(&mut s, r#"{"type":"interruption","interruption_event":{"event_id":6}}"#), [Action::Interrupt]);
+        assert_eq!(feed(&mut s, &audio(6)), [], "late audio of the interrupted answer is dropped");
+        assert_eq!(feed(&mut s, &audio(7)).len(), 1, "the next answer plays");
+        assert_eq!(feed(&mut s, r#"{"type":"interruption","interruption_event":{"event_id":2}}"#), [Action::Interrupt]);
+        assert_eq!(feed(&mut s, &audio(7)).len(), 1, "the mark never moves back");
+        assert_eq!(
+            feed(&mut s, r#"{"type":"ping","ping_event":{"event_id":42,"ping_ms":120}}"#),
+            [Action::Send(json!({"type": "pong", "event_id": 42}).to_string())]
+        );
+        assert_eq!(feed(&mut s, r#"{"type":"ping","ping_event":{}}"#), []);
+        for m in [
+            r#"{"type":"agent_response","agent_response_event":{"agent_response":"secret words"}}"#,
+            r#"{"type":"user_transcript","user_transcription_event":{"user_transcript":"my card number"}}"#,
+            r#"{"type":"vad_score","vad_score_event":{"vad_score":0.9}}"#,
+            r#"{"type":"agent_tool_response","agent_tool_response":{"tool_name":"transfer_to_number","is_error":false}}"#,
+            r#"{"type":"agent_tool_response","agent_tool_response":{"tool_name":"end_call","is_error":true}}"#,
+            r#"{"type":"something_new"}"#,
+        ] {
+            assert_eq!(feed(&mut s, m), [], "{m}");
+        }
+        assert_eq!(
+            feed(
+                &mut s,
+                r#"{"type":"agent_tool_response","agent_tool_response":{"tool_name":"end_call","tool_call_id":"t","is_error":false,"status":"success"}}"#
+            ),
+            [Action::Hangup]
+        );
+        assert_eq!(
+            feed(&mut s, r#"{"type":"client_error","error_event":{"code":1008,"error_name":"policy_violation","message":"x"}}"#),
+            [Action::End("elevenlabs error 1008 policy_violation".into())]
+        );
+        assert_eq!(feed(&mut s, r#"{"type":"client_error"}"#), [Action::End("elevenlabs error 0".into())]);
+    }
+
+    #[test]
+    fn elevenlabs_tool_calls() {
+        let t = tools::parse(r#"[{"name":"find_order","id":"tool_A1"},{"name":"note"}]"#).unwrap();
+        let mut s = Session::new(Kind::ElevenLabs, Codec::Pcmu);
+        s.setup(&el_cfg(), &el_setup("", "", &t, ""));
+        let call = |name: &str, id: &str, expects: bool| {
+            format!(
+                r#"{{"type":"client_tool_call","client_tool_call":{{"tool_name":"{name}","tool_call_id":"{id}","parameters":{{"n":"A-1"}},"event_id":9,"expects_response":{expects}}}}}"#
+            )
+        };
+        assert_eq!(
+            feed(&mut s, &call("find_order", "k1", true)),
+            [Action::Tool(tools::Request { id: "k1".into(), name: "find_order".into(), arguments: json!({"n": "A-1"}) })]
+        );
+        assert_eq!(feed(&mut s, &call("find_order", "k1", true)), [], "each call id once");
+        let m = s.tool_output("k1", "find_order", Ok(&json!({"status": "shipped"})));
+        assert_eq!(m.len(), 1);
+        assert_eq!(parse(&m[0]), json!({"type": "client_tool_result", "tool_call_id": "k1", "result": "{\"status\":\"shipped\"}", "is_error": false}));
+        let m = s.tool_output("k2", "find_order", Err(()));
+        assert_eq!(
+            parse(&m[0]),
+            json!({"type": "client_tool_result", "tool_call_id": "k2", "result": "{\"error\":\"the tool is unavailable\"}", "is_error": true})
+        );
+        // expects_response false: it still runs, but nothing goes back.
+        assert_eq!(feed(&mut s, &call("note", "k3", false)).len(), 1);
+        assert_eq!(s.tool_output("k3", "note", Ok(&json!(1))), Vec::<String>::new());
+        assert_eq!(s.tool_output("k3", "note", Ok(&json!(1))).len(), 1, "only once");
+        // Undeclared: an error result; end_call as a client tool hangs up.
+        let out = feed(&mut s, &call("other", "k4", true));
+        let [Action::Send(m), Action::Log(_)] = &out[..] else { panic!("{out:?}") };
+        assert_eq!(parse(m), json!({"type": "client_tool_result", "tool_call_id": "k4", "result": "unknown function", "is_error": true}));
+        assert!(matches!(&feed(&mut s, &call("other", "k5", false))[..], [Action::Log(_)]), "no reply wanted");
+        let out = feed(&mut s, &call("end_call", "k6", true));
+        let [Action::Send(m), Action::Hangup] = &out[..] else { panic!("{out:?}") };
+        assert_eq!(parse(m)["is_error"], false);
+        assert_eq!(s.truncate("x", 5), None);
     }
 
     #[test]
