@@ -699,7 +699,7 @@ mod tests {
     }
 
     fn el(url: String) -> provider::Cfg {
-        provider::Cfg { url, model: "agent_9".into(), key: "xi-key".into(), voice: String::new() }
+        provider::Cfg { url, model: "agent_9".into(), key: "xi-key".into(), voice: String::new(), turns: provider::Turns::default() }
     }
 
     #[test]

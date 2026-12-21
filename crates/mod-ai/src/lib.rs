@@ -172,6 +172,12 @@ pub struct Ai {
 
 const PARAMS: &[&str] = &[
     "openai_url",
+    "openai_vad",
+    "openai_vad_eagerness",
+    "openai_vad_threshold",
+    "openai_vad_silence_ms",
+    "openai_vad_prefix_ms",
+    "openai_noise_reduction",
     "openai_model",
     "openai_voice",
     "openai_key",
@@ -181,6 +187,10 @@ const PARAMS: &[&str] = &[
     "gemini_voice",
     "gemini_key",
     "gemini_key_file",
+    "gemini_vad_start_sensitivity",
+    "gemini_vad_end_sensitivity",
+    "gemini_vad_prefix_ms",
+    "gemini_vad_silence_ms",
     "elevenlabs_url",
     "elevenlabs_agent",
     "elevenlabs_key",
@@ -242,10 +252,45 @@ impl Module for Ai {
             p("openai_model", Ty::Str, "gpt-realtime", "Realtime model"),
             p("openai_voice", Ty::Str, "marin", "Default voice"),
             p("openai_url", Ty::Str, "wss://api.openai.com/v1/realtime", "Endpoint"),
+            p(
+                "openai_vad",
+                Ty::Enum(&[("semantic_vad", "semantic_vad"), ("server_vad", "server_vad")]),
+                "semantic_vad",
+                "OpenAI turn detection: semantic_vad (the model judges the end of a turn) or server_vad (silence)",
+            ),
+            p(
+                "openai_vad_eagerness",
+                Ty::Enum(&[("low", "low"), ("medium", "medium"), ("high", "high"), ("auto", "auto")]),
+                "low",
+                "semantic_vad: how soon the model takes its turn (low: lets the caller finish)",
+            ),
+            p("openai_vad_threshold", Ty::Str, "0.6", "server_vad: speech threshold, 0.0..1.0 (higher: less sensitive to noise)"),
+            p("openai_vad_silence_ms", Ty::Duration(Unit::Ms), "700", "server_vad: silence that ends the caller's turn (100..10000 ms)"),
+            p("openai_vad_prefix_ms", Ty::Duration(Unit::Ms), "300", "server_vad: audio kept before detected speech (at most 5000 ms)"),
+            p(
+                "openai_noise_reduction",
+                Ty::Enum(&[("near_field", "near_field"), ("far_field", "far_field"), ("off", ""), ("", "")]),
+                "near_field",
+                "OpenAI input noise reduction: near_field (phones, headsets), far_field or off",
+            ),
             p("gemini_key", Ty::Str, "$GEMINI_API_KEY", "Gemini API key (prefer gemini_key_file)"),
             p("gemini_key_file", Ty::Str, "", "File with the Gemini API key"),
             p("gemini_model", Ty::Str, "gemini-2.5-flash-native-audio-preview-09-2025", "Live model"),
             p("gemini_voice", Ty::Str, "Puck", "Default voice"),
+            p(
+                "gemini_vad_start_sensitivity",
+                Ty::Enum(&[("low", "low"), ("high", "high")]),
+                "low",
+                "Gemini activity detection: how readily speech starts a turn (low: noise and breaths don't)",
+            ),
+            p(
+                "gemini_vad_end_sensitivity",
+                Ty::Enum(&[("low", "low"), ("high", "high")]),
+                "low",
+                "Gemini activity detection: how readily a pause ends the turn (low: the caller may pause)",
+            ),
+            p("gemini_vad_prefix_ms", Ty::Duration(Unit::Ms), "300", "Gemini activity detection: audio kept before detected speech (at most 5000 ms)"),
+            p("gemini_vad_silence_ms", Ty::Duration(Unit::Ms), "700", "Gemini activity detection: silence that ends the caller's turn (100..10000 ms)"),
             p("gemini_url", Ty::Str, "wss://generativelanguage.googleapis.com/…/BidiGenerateContent", "Endpoint"),
             p("gemini_token_url", Ty::Str, "wss://generativelanguage.googleapis.com/…/BidiGenerateContentConstrained", "Endpoint for a token from session_url"),
             p("elevenlabs_key", Ty::Str, "$ELEVENLABS_API_KEY", "ElevenLabs API key (prefer elevenlabs_key_file)"),
@@ -271,7 +316,12 @@ impl Module for Ai {
             p("max_duration", Ty::Duration(Unit::Sec), "30m", "Longest call"),
             p("rtp_timeout", Ty::Duration(Unit::Sec), "30s", "Hang up after this long without RTP from the caller"),
             p("connect_timeout", Ty::Duration(Unit::Ms), "5s", "Time to open the provider session"),
-            p("first_message", Ty::Str, "(The phone call has just been connected. Greet the caller.)", "First user turn (empty: the AI waits)"),
+            p(
+                "first_message",
+                Ty::Str,
+                "(Service note, not the caller's words: the call has just connected. Greet the caller once, briefly; never greet again.)",
+                "One-time instruction so the AI speaks first (OpenAI: a system item; Gemini, ElevenLabs: a user turn; empty: the AI waits)",
+            ),
             p("default_prompt", Ty::Str, "", "Prompt when the call gives none"),
             p("prompt_max", UINT, "16384", "Longest prompt (bytes)"),
             p("end_call_tool", Ty::Bool, "true", "Offer the model an end_call function"),
@@ -422,19 +472,36 @@ fn config(p: &HashMap<String, String>) -> Result<Config, String> {
         model: get("openai_model").unwrap_or_else(|| "gpt-realtime".into()),
         voice: get("openai_voice").unwrap_or_else(|| "marin".into()),
         key: key("openai", "OPENAI_API_KEY")?,
+        turns: provider::Turns::parse(
+            &get("openai_vad").unwrap_or_default(),
+            &get("openai_vad_eagerness").unwrap_or_default(),
+            &get("openai_vad_threshold").unwrap_or_default(),
+            get("openai_vad_silence_ms").map(|_| num("openai_vad_silence_ms", 0)).transpose()?,
+            get("openai_vad_prefix_ms").map(|_| num("openai_vad_prefix_ms", 0)).transpose()?,
+            &get("openai_noise_reduction").unwrap_or_else(|| "near_field".into()),
+        )?,
     };
+    let opt_num = |k: &str| get(k).map(|_| num(k, 0)).transpose();
+    let gemini_vad = provider::GeminiVad::parse(
+        &get("gemini_vad_start_sensitivity").unwrap_or_default(),
+        &get("gemini_vad_end_sensitivity").unwrap_or_default(),
+        opt_num("gemini_vad_prefix_ms")?,
+        opt_num("gemini_vad_silence_ms")?,
+    )?;
     let gemini = provider::Cfg {
         url: get("gemini_url")
             .unwrap_or_else(|| "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent".into()),
         model: get("gemini_model").unwrap_or_else(|| "gemini-2.5-flash-native-audio-preview-09-2025".into()),
         voice: get("gemini_voice").unwrap_or_else(|| "Puck".into()),
         key: key("gemini", "GEMINI_API_KEY")?,
+        turns: provider::Turns { gemini: gemini_vad, ..provider::Turns::default() },
     };
     let elevenlabs = provider::Cfg {
         url: get("elevenlabs_url").map(|u| u.trim().to_string()).filter(|u| !u.is_empty()).unwrap_or_else(|| "https://api.elevenlabs.io".into()),
         model: get("elevenlabs_agent").or_else(|| std::env::var("ELEVENLABS_AGENT_ID").ok()).unwrap_or_default().trim().to_string(),
         voice: String::new(),
         key: key("elevenlabs", "ELEVENLABS_API_KEY")?,
+        turns: provider::Turns::default(),
     };
     let gemini_token_url = get("gemini_token_url").map(|u| u.trim().to_string()).filter(|u| !u.is_empty()).unwrap_or_else(|| {
         "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContentConstrained".into()
@@ -489,7 +556,8 @@ fn config(p: &HashMap<String, String>) -> Result<Config, String> {
         }
     };
     let tls = wsc::tls_config(get("tls_ca_file").as_deref()).map_err(|e| format!("ai: tls_ca_file {e}"))?;
-    let first_message = get("first_message").unwrap_or_else(|| "(The phone call has just been connected. Greet the caller.)".into());
+    let first_message = get("first_message")
+        .unwrap_or_else(|| "(Service note, not the caller's words: the call has just connected. Greet the caller once, briefly; never greet again.)".into());
     Ok(Config {
         openai,
         gemini,
@@ -1066,6 +1134,13 @@ mod tests {
             (c.openai.url.as_str(), c.openai.model.as_str(), c.openai.voice.as_str(), c.openai.key.as_str()),
             ("wss://api.openai.com/v1/realtime", "gpt-realtime", "marin", "sk")
         );
+        assert_eq!(c.openai.turns, provider::Turns::default(), "semantic_vad low and near_field by default");
+        assert!(c.first_message.contains("never greet again"), "{}", c.first_message);
+        assert_eq!(c.gemini.turns.gemini, provider::GeminiVad::default(), "low sensitivities, 300/700 ms by default");
+        let g = cfg(&[("gemini_vad_start_sensitivity", "high"), ("gemini_vad_silence_ms", "1200")]).unwrap();
+        assert_eq!(g.gemini.turns.gemini, provider::GeminiVad { start_low: false, end_low: true, prefix_ms: 300, silence_ms: 1200 });
+        let off = cfg(&[("openai_vad", "server_vad"), ("openai_vad_silence_ms", "900"), ("openai_noise_reduction", "")]).unwrap();
+        assert_eq!(off.openai.turns, provider::Turns::parse("server_vad", "", "", Some(900), None, "").unwrap());
         assert_eq!((c.gemini.voice.as_str(), c.gemini.key.as_str()), ("Puck", "g"));
         assert_eq!((c.port_min, c.port_max, c.max_calls, c.prompt_max), (30000, 30999, 100, 16384));
         assert_eq!((c.max_duration, c.rtp_timeout, c.connect_timeout), (Duration::from_mins(30), Duration::from_secs(30), Duration::from_millis(5000)));
@@ -1093,7 +1168,17 @@ mod tests {
         ] {
             assert_eq!(cfg(&[("rtp_port_min", lo), ("rtp_port_max", hi)]).is_ok(), ok, "{lo}..{hi}");
         }
-        for (k, v) in [("max_calls", "many"), ("openai_url", "wss://"), ("openai_url", "wss://h:99999/"), ("openai_key_file", "/nonexistent/key")] {
+        for (k, v) in [
+            ("max_calls", "many"),
+            ("openai_url", "wss://"),
+            ("openai_url", "wss://h:99999/"),
+            ("openai_key_file", "/nonexistent/key"),
+            ("openai_vad", "loud"),
+            ("openai_vad_eagerness", "slow"),
+            ("openai_noise_reduction", "studio"),
+            ("gemini_vad_start_sensitivity", "medium"),
+            ("gemini_vad_silence_ms", "20"),
+        ] {
             assert!(cfg(&[(k, v)]).is_err(), "{k}={v}");
         }
     }
