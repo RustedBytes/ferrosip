@@ -54,14 +54,147 @@ pub struct Cfg {
     pub model: String,
     pub key: String,
     pub voice: String,
+    /// Turn-taking: `OpenAI`'s turn detection and noise reduction, Gemini's
+    /// activity detection (`ElevenLabs`: the agent's own settings).
+    pub turns: Turns,
+}
+
+/// `OpenAI` Realtime turn detection (`session.audio.input.turn_detection`).
+#[derive(Clone, Debug, PartialEq)]
+pub enum Vad {
+    /// The model decides when the caller has finished (`eagerness`: `low`,
+    /// `medium`, `high` or `auto`); robust to breaths and line noise.
+    Semantic { eagerness: String },
+    /// Plain voice activity detection.
+    Server { threshold: f64, silence_ms: u64, prefix_ms: u64 },
+}
+
+/// Gemini Live activity detection
+/// (`realtimeInputConfig.automaticActivityDetection`). Low sensitivities
+/// suit phone lines: breaths and line noise neither start nor cut a turn.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GeminiVad {
+    pub start_low: bool,
+    pub end_low: bool,
+    pub prefix_ms: u64,
+    pub silence_ms: u64,
+}
+
+impl Default for GeminiVad {
+    fn default() -> Self {
+        GeminiVad { start_low: true, end_low: true, prefix_ms: 300, silence_ms: 700 }
+    }
+}
+
+impl GeminiVad {
+    /// From the modparams' values ("" / None = the default), checked.
+    pub fn parse(start: &str, end: &str, prefix_ms: Option<u64>, silence_ms: Option<u64>) -> Result<GeminiVad, String> {
+        let low = |k: &str, v: &str| match v.trim().to_ascii_lowercase().as_str() {
+            "" | "low" => Ok(true),
+            "high" => Ok(false),
+            other => Err(format!("ai: {k} {other:?} must be low or high")),
+        };
+        let d = GeminiVad::default();
+        let (prefix_ms, silence_ms) = (prefix_ms.unwrap_or(d.prefix_ms), silence_ms.unwrap_or(d.silence_ms));
+        if prefix_ms > 5000 {
+            return Err("ai: gemini_vad_prefix_ms must be at most 5000 ms".into());
+        }
+        if !(100..=10_000).contains(&silence_ms) {
+            return Err("ai: gemini_vad_silence_ms must be within 100..10000 ms".into());
+        }
+        Ok(GeminiVad { start_low: low("gemini_vad_start_sensitivity", start)?, end_low: low("gemini_vad_end_sensitivity", end)?, prefix_ms, silence_ms })
+    }
+
+    fn json(&self) -> Value {
+        json!({"automaticActivityDetection": {
+            "startOfSpeechSensitivity": if self.start_low { "START_SENSITIVITY_LOW" } else { "START_SENSITIVITY_HIGH" },
+            "endOfSpeechSensitivity": if self.end_low { "END_SENSITIVITY_LOW" } else { "END_SENSITIVITY_HIGH" },
+            "prefixPaddingMs": self.prefix_ms,
+            "silenceDurationMs": self.silence_ms,
+        }})
+    }
+}
+
+/// Turn-taking on phone lines. `OpenAI`: who decides the caller's turn,
+/// and the noise reduction applied before it (`""`: none). Gemini: its
+/// activity detection.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Turns {
+    pub vad: Vad,
+    pub noise_reduction: String,
+    pub gemini: GeminiVad,
+}
+
+impl Default for Turns {
+    fn default() -> Self {
+        Turns { vad: Vad::Semantic { eagerness: "low".into() }, noise_reduction: "near_field".into(), gemini: GeminiVad::default() }
+    }
+}
+
+impl Turns {
+    /// `OpenAI`'s part from the modparams' values ("" = the default),
+    /// checked (Gemini's: the default).
+    pub fn parse(vad: &str, eagerness: &str, threshold: &str, silence_ms: Option<u64>, prefix_ms: Option<u64>, noise: &str) -> Result<Turns, String> {
+        let vad = match vad.trim().to_ascii_lowercase().as_str() {
+            "" | "semantic_vad" => {
+                let eagerness = match eagerness.trim().to_ascii_lowercase().as_str() {
+                    "" => "low".to_string(),
+                    e @ ("low" | "medium" | "high" | "auto") => e.to_string(),
+                    other => return Err(format!("ai: openai_vad_eagerness {other:?} must be low, medium, high or auto")),
+                };
+                Vad::Semantic { eagerness }
+            }
+            "server_vad" => {
+                let threshold = match threshold.trim() {
+                    "" => 0.6,
+                    t => match t.parse::<f64>() {
+                        Ok(v) if (0.0..=1.0).contains(&v) => v,
+                        _ => return Err(format!("ai: openai_vad_threshold {t:?} must be a number from 0.0 to 1.0")),
+                    },
+                };
+                let silence_ms = silence_ms.unwrap_or(700);
+                let prefix_ms = prefix_ms.unwrap_or(300);
+                if !(100..=10_000).contains(&silence_ms) {
+                    return Err("ai: openai_vad_silence_ms must be within 100..10000 ms".into());
+                }
+                if prefix_ms > 5000 {
+                    return Err("ai: openai_vad_prefix_ms must be at most 5000 ms".into());
+                }
+                Vad::Server { threshold, silence_ms, prefix_ms }
+            }
+            other => return Err(format!("ai: openai_vad {other:?} must be semantic_vad or server_vad")),
+        };
+        let noise_reduction = match noise.trim().to_ascii_lowercase().as_str() {
+            "" | "off" | "none" => String::new(),
+            n @ ("near_field" | "far_field") => n.to_string(),
+            other => return Err(format!("ai: openai_noise_reduction {other:?} must be near_field, far_field or off")),
+        };
+        Ok(Turns { vad, noise_reduction, gemini: GeminiVad::default() })
+    }
+
+    /// `session.audio.input` without its format. Interruption and
+    /// automatic responses stay on (the API's defaults).
+    fn input(&self) -> Value {
+        let td = match &self.vad {
+            Vad::Semantic { eagerness } => json!({"type": "semantic_vad", "eagerness": eagerness}),
+            Vad::Server { threshold, silence_ms, prefix_ms } => {
+                json!({"type": "server_vad", "threshold": threshold, "silence_duration_ms": silence_ms, "prefix_padding_ms": prefix_ms})
+            }
+        };
+        let nr = if self.noise_reduction.is_empty() { Value::Null } else { json!({"type": self.noise_reduction}) };
+        json!({"format": {"type": "audio/pcmu"}, "turn_detection": td, "noise_reduction": nr})
+    }
 }
 
 /// What this call's session asks for.
 pub struct Setup<'a> {
     pub prompt: &'a str,
     pub voice: &'a str,
-    /// A user turn sent once connected so the AI speaks first ("" = wait
-    /// for the caller).
+    /// The one-time instruction sent once connected so the AI speaks first
+    /// ("" = wait for the caller). `OpenAI`: a system item (not a user
+    /// turn, which the model would answer again after an interruption);
+    /// Gemini and `ElevenLabs`: a user turn (they have no other way to make
+    /// the agent speak first), so the text says it is a one-time note.
     pub first_message: &'a str,
     /// Offer an `end_call` function the model can use to hang up.
     pub end_call_tool: bool,
@@ -267,7 +400,7 @@ impl Session {
                     "instructions": s.prompt,
                     "output_modalities": ["audio"],
                     "audio": {
-                        "input": {"format": {"type": "audio/pcmu"}, "turn_detection": {"type": "server_vad"}},
+                        "input": cfg.turns.input(),
                         "output": {"format": {"type": "audio/pcmu"}, "voice": voice},
                     },
                 });
@@ -285,7 +418,10 @@ impl Session {
                 }
                 let mut v = vec![json!({"type": "session.update", "session": session}).to_string()];
                 if !s.first_message.is_empty() {
-                    v.push(json!({"type": "conversation.item.create", "item": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": s.first_message}]}}).to_string());
+                    // A system item, not a user turn: after a barge-in with
+                    // little or no speech the model would answer a user turn
+                    // again and greet a second time.
+                    v.push(json!({"type": "conversation.item.create", "item": {"type": "message", "role": "system", "content": [{"type": "input_text", "text": s.first_message}]}}).to_string());
                     v.push(json!({"type": "response.create"}).to_string());
                     self.responding = true;
                 }
@@ -300,6 +436,7 @@ impl Session {
                         "speechConfig": {"voiceConfig": {"prebuiltVoiceConfig": {"voiceName": voice}}},
                     },
                     "systemInstruction": {"parts": [{"text": s.prompt}]},
+                    "realtimeInputConfig": cfg.turns.gemini.json(),
                 });
                 let mut functions = Vec::new();
                 if s.end_call_tool {
@@ -694,7 +831,7 @@ mod tests {
     use super::*;
 
     fn cfg() -> Cfg {
-        Cfg { url: "wss://example/x".into(), model: "m1".into(), key: "k/1".into(), voice: "v0".into() }
+        Cfg { url: "wss://example/x".into(), model: "m1".into(), key: "k/1".into(), voice: "v0".into(), turns: Turns::default() }
     }
 
     #[test]
@@ -813,7 +950,8 @@ mod tests {
     fn websocket_targets() {
         // (kind, cfg, URL, headers)
         type Case = (Kind, Cfg, &'static str, Vec<(&'static str, String)>);
-        let c = |url: &str, model: &str, key: &str| Cfg { url: url.into(), model: model.into(), key: key.into(), voice: String::new() };
+        let c =
+            |url: &str, model: &str, key: &str| Cfg { url: url.into(), model: model.into(), key: key.into(), voice: String::new(), turns: Turns::default() };
         let cases: Vec<Case> = vec![
             (
                 Kind::OpenAi,
@@ -831,6 +969,50 @@ mod tests {
     }
 
     #[test]
+    fn openai_turn_detection_and_noise_reduction() {
+        let input = |t: Turns| {
+            let c = Cfg { turns: t, ..cfg() };
+            let m = Session::new(Kind::OpenAi, Codec::Pcmu)
+                .setup(&c, &Setup { prompt: "P", voice: "", first_message: "", end_call_tool: false, tools: &[], language: "" });
+            parse(&m[0])["session"]["audio"]["input"].clone()
+        };
+        assert_eq!(
+            input(Turns::parse("", "", "", None, None, "near_field").unwrap()),
+            json!({"format": {"type": "audio/pcmu"}, "turn_detection": {"type": "semantic_vad", "eagerness": "low"}, "noise_reduction": {"type": "near_field"}})
+        );
+        assert_eq!(Turns::parse("", "", "", None, None, "near_field").unwrap(), Turns::default());
+        assert_eq!(
+            input(Turns::parse("semantic_vad", "HIGH", "", None, None, "far_field").unwrap()),
+            json!({"format": {"type": "audio/pcmu"}, "turn_detection": {"type": "semantic_vad", "eagerness": "high"}, "noise_reduction": {"type": "far_field"}})
+        );
+        assert_eq!(
+            input(Turns::parse("server_vad", "", "", None, None, "").unwrap()),
+            json!({
+                "format": {"type": "audio/pcmu"},
+                "turn_detection": {"type": "server_vad", "threshold": 0.6, "silence_duration_ms": 700, "prefix_padding_ms": 300},
+                "noise_reduction": null,
+            }),
+            "server_vad defaults; noise reduction off is null"
+        );
+        assert_eq!(
+            input(Turns::parse("server_vad", "low", "0.75", Some(900), Some(200), "off").unwrap())["turn_detection"],
+            json!({"type": "server_vad", "threshold": 0.75, "silence_duration_ms": 900, "prefix_padding_ms": 200})
+        );
+        for (vad, eag, th, sil, pre, nr, err) in [
+            ("vad", "", "", None, None, "", "openai_vad"),
+            ("", "slow", "", None, None, "", "openai_vad_eagerness"),
+            ("server_vad", "", "1.5", None, None, "", "openai_vad_threshold"),
+            ("server_vad", "", "x", None, None, "", "openai_vad_threshold"),
+            ("server_vad", "", "", Some(50), None, "", "openai_vad_silence_ms"),
+            ("server_vad", "", "", None, Some(6000), "", "openai_vad_prefix_ms"),
+            ("", "", "", None, None, "studio", "openai_noise_reduction"),
+        ] {
+            let e = Turns::parse(vad, eag, th, sil, pre, nr).unwrap_err();
+            assert!(e.contains(err), "{e}");
+        }
+    }
+
+    #[test]
     fn openai_session_update_is_exact() {
         let mut s = Session::new(Kind::OpenAi, Codec::Pcmu);
         let m = s.setup(&cfg(), &Setup { prompt: "P", voice: "alloy", first_message: "", end_call_tool: false, tools: &[], language: "" });
@@ -840,7 +1022,11 @@ mod tests {
             json!({"type": "session.update", "session": {
                 "type": "realtime", "model": "m1", "instructions": "P", "output_modalities": ["audio"],
                 "audio": {
-                    "input": {"format": {"type": "audio/pcmu"}, "turn_detection": {"type": "server_vad"}},
+                    "input": {
+                        "format": {"type": "audio/pcmu"},
+                        "turn_detection": {"type": "semantic_vad", "eagerness": "low"},
+                        "noise_reduction": {"type": "near_field"},
+                    },
                     "output": {"format": {"type": "audio/pcmu"}, "voice": "alloy"},
                 },
             }})
@@ -854,9 +1040,10 @@ mod tests {
         assert_eq!(u["session"]["tool_choice"], "auto");
         assert_eq!(
             parse(&m[1]),
-            json!({"type": "conversation.item.create", "item": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Hi \"there\""}]}})
+            json!({"type": "conversation.item.create", "item": {"type": "message", "role": "system", "content": [{"type": "input_text", "text": "Hi \"there\""}]}})
         );
         assert_eq!(parse(&m[2]), json!({"type": "response.create"}));
+        assert!(!m.iter().any(|x| parse(x)["item"]["role"] == "user"), "the greeting is never a user turn: {m:?}");
     }
 
     #[test]
@@ -871,9 +1058,37 @@ mod tests {
                 "model": "models/gemini-x",
                 "generationConfig": {"responseModalities": ["AUDIO"], "speechConfig": {"voiceConfig": {"prebuiltVoiceConfig": {"voiceName": "v0"}}}},
                 "systemInstruction": {"parts": [{"text": "P"}]},
+                "realtimeInputConfig": {"automaticActivityDetection": {
+                    "startOfSpeechSensitivity": "START_SENSITIVITY_LOW",
+                    "endOfSpeechSensitivity": "END_SENSITIVITY_LOW",
+                    "prefixPaddingMs": 300,
+                    "silenceDurationMs": 700,
+                }},
                 "tools": [{"functionDeclarations": [{"name": "end_call", "description": END_CALL_HELP}]}],
             }})
         );
+        c.turns.gemini = GeminiVad::parse("high", "HIGH", Some(100), Some(1500)).unwrap();
+        let m = Session::new(Kind::Gemini, Codec::Pcma)
+            .setup(&c, &Setup { prompt: "P", voice: "", first_message: "", end_call_tool: false, tools: &[], language: "" });
+        assert_eq!(
+            parse(&m[0])["setup"]["realtimeInputConfig"],
+            json!({"automaticActivityDetection": {
+                "startOfSpeechSensitivity": "START_SENSITIVITY_HIGH",
+                "endOfSpeechSensitivity": "END_SENSITIVITY_HIGH",
+                "prefixPaddingMs": 100,
+                "silenceDurationMs": 1500,
+            }})
+        );
+        assert_eq!(GeminiVad::parse("", "", None, None).unwrap(), GeminiVad::default());
+        for (st, en, pre, sil, err) in [
+            ("medium", "", None, None, "gemini_vad_start_sensitivity"),
+            ("", "x", None, None, "gemini_vad_end_sensitivity"),
+            ("", "", Some(6000), None, "gemini_vad_prefix_ms"),
+            ("", "", None, Some(50), "gemini_vad_silence_ms"),
+        ] {
+            let e = GeminiVad::parse(st, en, pre, sil).unwrap_err();
+            assert!(e.contains(err), "{e}");
+        }
         assert_eq!(feed(&mut s, r#"{"setupComplete":{}}"#), [Action::Ready], "no greeting configured");
     }
 
@@ -1126,7 +1341,7 @@ mod tests {
     }
 
     fn el_cfg() -> Cfg {
-        Cfg { url: "https://api.example.io/".into(), model: "agent_7 x".into(), key: "xi-secret".into(), voice: String::new() }
+        Cfg { url: "https://api.example.io/".into(), model: "agent_7 x".into(), key: "xi-secret".into(), voice: String::new(), turns: Turns::default() }
     }
 
     fn el_setup<'a>(voice: &'a str, first: &'a str, tools: &'a [Tool], language: &'a str) -> Setup<'a> {
@@ -1187,15 +1402,26 @@ mod tests {
 
     #[test]
     fn token_targets() {
-        let c =
-            Cfg { url: "wss://api.openai.com/v1/realtime".into(), model: "gpt-realtime-2.1-mini".into(), key: "sk-configured".into(), voice: "marin".into() };
+        let c = Cfg {
+            url: "wss://api.openai.com/v1/realtime".into(),
+            model: "gpt-realtime-2.1-mini".into(),
+            key: "sk-configured".into(),
+            voice: "marin".into(),
+            turns: Turns::default(),
+        };
         let g = "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContentConstrained";
         assert_eq!(
             token_target(Kind::OpenAi, &c, g, "ek_abc"),
             ("wss://api.openai.com/v1/realtime?model=gpt-realtime-2.1-mini".to_string(), vec![("Authorization", "Bearer ek_abc".to_string())]),
             "the same URL as with a key, the token as the bearer"
         );
-        let gc = Cfg { url: "wss://h/BidiGenerateContent".into(), model: "gem".into(), key: "AIza-configured".into(), voice: String::new() };
+        let gc = Cfg {
+            url: "wss://h/BidiGenerateContent".into(),
+            model: "gem".into(),
+            key: "AIza-configured".into(),
+            voice: String::new(),
+            turns: Turns::default(),
+        };
         let (url, headers) = token_target(Kind::Gemini, &gc, g, "auth_tokens/a+b/c=");
         assert_eq!(url, format!("{g}?access_token=auth_tokens%2Fa%2Bb%2Fc%3D"));
         assert!(headers.is_empty() && !url.contains("key=") && !url.contains("AIza"), "never the configured key");

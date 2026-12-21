@@ -138,10 +138,17 @@ Via sent-by (`lenient_matching`). The module no longer needs `tm`.
     gets through [NAT](../../docs/glossary.md#nat).
   - It sends silence while the AI is quiet. This keeps NAT bindings open.
 - **OpenAI:** µ-law both ways, so audio passes through without
-  transcoding. A-law callers are transcoded. Server VAD handles
-  turn-taking.
+  transcoding. A-law callers are transcoded. Turn-taking is tuned for
+  phone lines: `semantic_vad` with low eagerness (the model judges when
+  the caller has finished, so breaths, line noise and the echo of its own
+  voice don't start a new turn) and `near_field` input noise reduction.
+  `openai_vad = "server_vad"` switches to silence-based detection with its
+  own threshold, silence and prefix (`openai_vad_*`).
 - **Gemini:** caller audio is resampled to 16 kHz PCM. The answer (24 kHz
-  PCM) is resampled to 8 kHz with a windowed-sinc filter.
+  PCM) is resampled to 8 kHz with a windowed-sinc filter. Its automatic
+  activity detection gets low start and end sensitivities (noise doesn't
+  start a turn, a short pause doesn't end it), 300 ms of prefix and 700 ms
+  of silence (`gemini_vad_*`).
 - **ElevenLabs:** the formats come from the agent's configuration, in
   `conversation_initiation_metadata`. `ulaw_8000` passes through like
   OpenAI's (set it both ways on the agent for telephony); `pcm_8000` …
@@ -153,8 +160,14 @@ Via sent-by (`lenient_matching`). The module no longer needs `tm`.
   ElevenLabs with `interruption`. Queued audio is then dropped at once
   (ElevenLabs: so are late chunks of the interrupted answer, by event id). OpenAI is told how much was heard
   (`conversation.item.truncate`), so its transcript matches.
-- **Greeting:** once connected, the AI gets `first_message` as a user turn,
-  so it speaks first (ElevenLabs: a `user_message` after the metadata).
+- **Greeting:** once connected, the AI gets `first_message`, a one-time
+  instruction, so it speaks first. OpenAI gets it as a `system` message
+  item followed by `response.create`: as a user turn the model would
+  answer it again after a barge-in with little or no speech and greet a
+  second time. Gemini (a `clientContent` user turn after `setupComplete`)
+  and ElevenLabs (a `user_message` after the metadata) have no other way
+  to make the agent speak first, so the default text says it is a service
+  note, not the caller's words, to be followed once.
   Set it to `""` to let the caller speak first. For ElevenLabs, leave the
   agent's own first message empty, or the agent greets twice.
 - **Ending:**
@@ -271,9 +284,19 @@ within `tools_timeout`, no connection — gives the model
 | `openai_model` | `gpt-realtime` | Realtime model |
 | `openai_voice` | `marin` | Default voice |
 | `openai_url` | `wss://api.openai.com/v1/realtime` | Endpoint (`?model=` is appended) |
+| `openai_vad` | `semantic_vad` | OpenAI turn detection (`session.audio.input.turn_detection`): `semantic_vad` (the model judges the end of the caller's turn) or `server_vad` (silence). Interruption and automatic responses stay on |
+| `openai_vad_eagerness` | `low` | `semantic_vad` only: `low` (lets the caller finish), `medium`, `high` or `auto` |
+| `openai_vad_threshold` | 0.6 | `server_vad` only: speech threshold, 0.0 … 1.0 (higher: less sensitive to noise) |
+| `openai_vad_silence_ms` | 700 | `server_vad` only: silence that ends the caller's turn (100 … 10000 ms) |
+| `openai_vad_prefix_ms` | 300 | `server_vad` only: audio kept before detected speech (at most 5000 ms) |
+| `openai_noise_reduction` | `near_field` | Input noise reduction (`session.audio.input.noise_reduction`): `near_field` (phones, headsets), `far_field` (speakerphones) or `off` / `""` |
 | `gemini_key` / `gemini_key_file` | `$GEMINI_API_KEY` | API key |
 | `gemini_model` | `gemini-2.5-flash-native-audio-preview-09-2025` | Live model (`models/` is added) |
 | `gemini_voice` | `Puck` | Default voice |
+| `gemini_vad_start_sensitivity` | `low` | Gemini activity detection (`realtimeInputConfig.automaticActivityDetection`): how readily speech starts a turn, `low` or `high` |
+| `gemini_vad_end_sensitivity` | `low` | How readily a pause ends the caller's turn, `low` or `high` |
+| `gemini_vad_prefix_ms` | 300 | Audio kept before detected speech (at most 5000 ms) |
+| `gemini_vad_silence_ms` | 700 | Silence that ends the caller's turn (100 … 10000 ms) |
 | `gemini_url` | `wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent` | Endpoint (`?key=` is appended) |
 | `gemini_token_url` | `wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContentConstrained` | Endpoint used with a token from `session_url` (`?access_token=` is appended): the one that takes ephemeral tokens |
 | `elevenlabs_key` / `elevenlabs_key_file` | `$ELEVENLABS_API_KEY` | ElevenLabs API key, sent as `xi-api-key` to fetch the signed URL |
@@ -287,7 +310,7 @@ within `tools_timeout`, no connection — gives the model
 | `max_duration` | 1800 | Seconds before ferrosip hangs up |
 | `rtp_timeout` | 30 | Seconds without RTP from the caller before hanging up |
 | `connect_timeout` | 5000 | ms to open the provider session: the session hook's answer (or ElevenLabs' `get-signed-url`) and the WebSocket together. The caller hears ringing silence meanwhile |
-| `first_message` | "(The phone call has just been connected. Greet the caller.)" | Sent as the first user turn. `""`: the AI waits |
+| `first_message` | "(Service note, not the caller's words: the call has just connected. Greet the caller once, briefly; never greet again.)" | One-time instruction so the AI speaks first: a `system` item for OpenAI, a user turn for Gemini and ElevenLabs. `""`: the AI waits |
 | `default_prompt` | a short generic assistant prompt | Used when the prompt argument is empty |
 | `prompt_max` | 16384 | Longest prompt accepted (bytes, after base64) |
 | `end_call_tool` | 1 | Offer the model the `end_call` function |

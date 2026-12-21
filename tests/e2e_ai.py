@@ -6,12 +6,15 @@ just enough of each, and an HTTPS server for ElevenLabs' signed URLs).
 - OpenAI, PCMU: the INVITE's X-AI-Prompt becomes the session's
   instructions (with the model, key and voice from modparams); 100 then
   200 with an SDP answer; the mock echoes the caller's audio and it comes
-  back over RTP byte for byte; the greeting is requested; a retransmitted
+  back over RTP byte for byte; phone-line turn-taking (semantic_vad, low
+  eagerness, near_field noise reduction); the greeting is a system item
+  (never a user turn) and is requested once; a retransmitted
   INVITE is answered again without a second session; ai.list shows the
   call; BYE closes the provider session.
 - Gemini, PCMA, over wss:// (a self-signed CA given as tls_ca_file): a base64 multi-line prompt and a per-call voice reach the
   setup message; caller audio goes up as 16 kHz PCM, the mock's 24 kHz
-  tone comes down as audible 8 kHz A-law.
+  tone comes down as audible 8 kHz A-law; activity detection with low
+  sensitivities (end sensitivity from a modparam).
 - The model's end_call function makes ferrosip send BYE (after answering
   the function call); a provider that drops the session gets the caller a
   BYE too; so does a caller who stops sending RTP.
@@ -59,6 +62,7 @@ from harness import wait_listening  # noqa: E402
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PROXY, UAC, WS, WSS, WEB, TOOLS, ELAPI, HOOK = 7600, 7602, 7690, 7691, 7695, 7696, 7697, 7698
 EL_SIG = "sig-NEVER-LOGGED"
+GREETING = "(Service note, not the caller's words: the call has just connected. Greet the caller once, briefly; never greet again.)"  # first_message's default
 HOOK_SIG = "hooksig-NEVER-LOGGED"
 OA_TOKEN = "ek_hooktoken-NEVER-LOGGED"
 GM_TOKEN = "auth_tokens/hook+tok/NEVER-LOGGED="
@@ -537,6 +541,7 @@ modparam("ai", "openai_url", "ws://127.0.0.1:{WS}/v1/realtime")
 modparam("ai", "openai_model", "test-model")
 modparam("ai", "openai_key", "sk-test")
 modparam("ai", "openai_voice", "verse")
+modparam("ai", "gemini_vad_end_sensitivity", "high")
 modparam("ai", "gemini_url", "wss://localhost:{WSS}/gemini")
 modparam("ai", "tls_ca_file", "{CA}")
 modparam("ai", "gemini_model", "gem-test")
@@ -615,6 +620,12 @@ try:
     check("openai: µ-law both ways, the configured voice, end_call tool",
           s.get("audio", {}).get("input", {}).get("format", {}).get("type") == "audio/pcmu" and s.get("audio", {}).get("output", {}).get("voice") == "verse"
           and s.get("tools", [{}])[0].get("name") == "end_call", s)
+    check("openai: phone-line turn-taking (semantic_vad low, near_field noise reduction)",
+          s.get("audio", {}).get("input", {}).get("turn_detection") == {"type": "semantic_vad", "eagerness": "low"}
+          and s.get("audio", {}).get("input", {}).get("noise_reduction") == {"type": "near_field"}, s.get("audio"))
+    items = c.of(lambda m: m.get("type") == "conversation.item.create" and m.get("item", {}).get("type") == "message")
+    check("openai: the greeting is a system item, never a user turn",
+          [(i["item"]["role"], i["item"]["content"][0]["text"]) for i in items] == [("system", GREETING)], items)
     check("openai: asks the model to greet the caller", len(c.of(lambda m: m.get("type") == "response.create")) == 1)
     check("openai: caller audio sent as input_audio_buffer.append", len(c.of(lambda m: m.get("type") == "input_audio_buffer.append")) >= 45)
     invite("oa-1", "openai", PROMPT, port)
@@ -654,7 +665,11 @@ try:
     rates = {m["realtimeInput"]["audio"]["mimeType"] for m in ups}
     avg = sum(len(base64.b64decode(m["realtimeInput"]["audio"]["data"])) // 2 for m in ups) / max(1, len(ups))
     check("gemini: caller audio up as 16 kHz PCM", rates == {"audio/pcm;rate=16000"} and 300 <= avg <= 330, (rates, avg))
-    check("gemini: greeting sent after setupComplete", len(gm.of(lambda m: "clientContent" in m)) == 1)
+    check("gemini: activity detection for phone lines (low start, end from the modparam)", st.get("realtimeInputConfig") == {"automaticActivityDetection": {
+        "startOfSpeechSensitivity": "START_SENSITIVITY_LOW", "endOfSpeechSensitivity": "END_SENSITIVITY_HIGH", "prefixPaddingMs": 300, "silenceDurationMs": 700}},
+        st.get("realtimeInputConfig"))
+    check("gemini: greeting sent after setupComplete, once, as the service note",
+          [m["clientContent"]["turns"][0]["parts"][0]["text"] for m in gm.of(lambda m: "clientContent" in m)] == [GREETING])
     to_tag = hdr(ok, "To").split("tag=")[1]
     request("BYE", "gm-1", 2, to_tag=to_tag)
     check("gemini: BYE answered", recv_sip(resp("gm-1", 200, "BYE")) is not None)
@@ -744,7 +759,7 @@ try:
         ec.msgs[0])
     typed = [m.get("type") for m in ec.msgs if "user_audio_chunk" not in m]
     check("elevenlabs: greeting as a user_message after the metadata",
-          ec.of(lambda m: m.get("type") == "user_message") == [{"type": "user_message", "text": "(The phone call has just been connected. Greet the caller.)"}], typed)
+          ec.of(lambda m: m.get("type") == "user_message") == [{"type": "user_message", "text": GREETING}], typed)
     check("elevenlabs: the ping is answered", ec.of(lambda m: m.get("type") == "pong") == [{"type": "pong", "event_id": 7}], typed)
     sent = {bytes(lin2ulaw(v) for v in tone(440, 8000, 160, i * 160)) for i in range(100)}
     chunks = ec.of(lambda m: "user_audio_chunk" in m)
@@ -1087,8 +1102,14 @@ try:
     r = recv_sip(resp("hook-bad", 503), 5)
     check("hook: a URL that is not ws:// or wss:// is a 503", r is not None and "not a ws:// or wss:// URL" in hdr(r, "Warning") and HOOK_SIG not in r, r)
     check("hook: get-signed-url is never called", len(elapi.reqs) == el_before, elapi.reqs[el_before:])
-    recent = {c["call_id"]: c for c in json.loads(subprocess.run([f"{ROOT}/target/release/ferroctl", "-s", f"{ROOT}/target/e2e_ai_hook.sock", "ai.recent"],
-                                                                 capture_output=True, text=True).stdout or "[]")}
+    # A call joins ai.recent when its thread winds down, just after its BYE
+    # is answered: wait for the last answered one (Gemini's).
+    for _ in range(40):
+        recent = {c["call_id"]: c for c in json.loads(subprocess.run([f"{ROOT}/target/release/ferroctl", "-s", f"{ROOT}/target/e2e_ai_hook.sock", "ai.recent"],
+                                                                     capture_output=True, text=True).stdout or "[]")}
+        if "hook-gm" in recent:
+            break
+        time.sleep(0.05)
     check("hook: ai.recent says why the hooked calls failed",
           recent.get("hook-fail", {}).get("reason") == "provider unavailable: session hook: HTTP 500" and recent.get("hook-1", {}).get("outcome") == "answered"
           and recent.get("hook-oa-fail", {}).get("reason") == "provider unavailable: session hook: HTTP 500"
