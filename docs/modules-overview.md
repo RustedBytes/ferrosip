@@ -468,7 +468,7 @@ route main(msg: Request) {
         exit
     }
     if msg.method == INVITE && msg.ruri.user == "ai" {
-        ai.answer("openai", msg.headers["X-AI-Prompt"])   // or "gemini", "elevenlabs"; optional voice, tools, context, language, agent
+        ai.answer("openai", msg.headers["X-AI-Prompt"])   // or "gemini", "elevenlabs"; optional voice, tools, context, language, agent, hold
     }
     …
 }
@@ -483,7 +483,7 @@ route main(msg: Request) {
   - Barge-in, a greeting, and an `end_call` function the model uses to
     hang up.
 - **Limits:** `max_calls`, `max_duration`, an RTP timeout.
-- **Management:** `ferroctl ai.list` and `ai:*` statistics.
+- **Management:** `ferroctl ai.list`, `ai.recent`, `ai.release` (a held call) and `ai:*` statistics.
 - **Security:** take the prompt only from trusted callers, since it
   steers the AI and spends your API credit.
 

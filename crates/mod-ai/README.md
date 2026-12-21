@@ -59,10 +59,10 @@ An assistant that follows that prompt answers it.
 ## Functions
 
 In [`.fsr`](../../docs/glossary.md#fsr):
-`ai.answer(provider, prompt[, voice[, tools[, context[, language[, agent]]]]])` and `ai.dialog()`. In a Kamailio-style [`.cfg`](../../docs/glossary.md#cfg):
+`ai.answer(provider, prompt[, voice[, tools[, context[, language[, agent[, hold]]]]]])` and `ai.dialog()`. In a Kamailio-style [`.cfg`](../../docs/glossary.md#cfg):
 `ai_answer()` and `ai_dialog()`.
 
-**`ai_answer(provider, prompt [, voice [, tools [, context [, language [, agent]]]]])`**: answers an
+**`ai_answer(provider, prompt [, voice [, tools [, context [, language [, agent [, hold]]]]]])`**: answers an
 [initial](../../docs/glossary.md#initial-request)
 [INVITE](../../docs/glossary.md#invite) with the AI. Every argument may
 contain variables.
@@ -94,6 +94,9 @@ contain variables.
   `elevenlabs_agent` may be unset. `ai.list` and `ai.recent` still say
   `elevenlabs`; the agent id isn't logged. With the session hook the
   agent (or `""`) goes to it, and it decides.
+- `hold`: `Bool` (default `false`; in `.cfg` `1`/`yes`/`true`). Answer the
+  call, prepare the greeting, and wait for [`ai.release`](#held-calls)
+  before playing anything (see [Held calls](#held-calls)).
 
 The function sends `100 Trying` and opens the provider session. Then it
 answers `200 OK` with an [SDP](../../docs/glossary.md#sdp) answer. It
@@ -188,6 +191,57 @@ Via sent-by (`lenient_matching`). The module no longer needs `tm`.
     - no ACK arrives for the 200 within 32 s;
     - ferrosip shuts down.
 - **One thread per call** runs the RTP and the WebSocket.
+
+## Held calls
+
+For outbound calls the application can connect the AI first and the
+customer second, so the customer hears the greeting the moment they
+answer instead of ~2 s of silence (session hook, WebSocket, then the model
+generating the greeting):
+
+1. The application calls ferrosip's AI target with `hold` true. ferrosip
+   answers as usual (the provider session opens first, then `200 OK`) and
+   the application parks this leg.
+2. It dials the customer. Meanwhile:
+   - **OpenAI, Gemini:** the session is set up and asked for the greeting
+     (`first_message`) as usual. The provider's audio is kept, not sent over
+     RTP (silence goes out instead, keeping NATs open). At most 30 s of it
+     is kept; beyond that the oldest is dropped (one log line). The leg's
+     own RTP is read but not sent to the provider: a parked leg sends
+     silence, comfort noise or nothing, and the model must not answer it.
+     `rtp_timeout` doesn't apply while held.
+   - **ElevenLabs** (billed per connected minute): the signed URL is fetched
+     at once (from `get-signed-url` or the session hook), but the WebSocket
+     opens only on release; the greeting then comes as for any call
+     (a signed URL is valid for 15 minutes, well over `hold_timeout`). The
+     customer hears the agent's usual connect time after release. A failure
+     to connect then ends the call with BYE, outcome `failed`.
+3. When the customer answers, the application bridges the two legs and
+   calls `ai.release` with the AI leg's Call-ID. The kept greeting plays at
+   once, in real time (20 ms per packet), then the conversation goes on as
+   for any call.
+
+`ai.release` (JSON-RPC, `ferroctl ai.release <Call-ID>`): params are the
+Call-ID positionally, `["<Call-ID>"]`, or named, `{"call_id": "<Call-ID>"}`.
+The result is `{"released": true}` or `{"released": false, "reason": …}`
+with `unknown call` (no such call, or it has ended), `not held` (answered
+without `hold`) or `already released`. A release that arrives while the
+session is still opening is kept: the greeting then plays as it comes.
+
+A call never released ends when the application hangs up its leg (the
+customer didn't answer), or after `hold_timeout` (default 120 s; reason
+`hold_timeout reached`). Either way `ai.recent` gives it the outcome
+`unreleased`, not `answered`. `max_duration` counts from the release.
+
+`ai.list` and `ai.recent` add, for a held call: `hold: true`, `invited`
+(the INVITE's time, Unix seconds) and `released` (the release's time, or
+`null`). `started` is then the release's time and `duration` counts from
+it, so per-minute billing covers the conversation only (`0` while held and
+for an unreleased call).
+
+The log has one line when a call is held and one on release (`released
+after N ms, greeting buffered M ms of audio`, N from the INVITE); never
+audio or the prompt.
 
 ## Tools
 
@@ -307,7 +361,8 @@ within `tools_timeout`, no connection — gives the model
 | `media_ip` | the SIP address | IP put in the SDP answer. Set it when listening on 0.0.0.0 or behind NAT |
 | `rtp_port_min`, `rtp_port_max` | 30000, 30999 | RTP ports (even ones are used) |
 | `max_calls` | 100 | Concurrent AI calls. Beyond that: 486 |
-| `max_duration` | 1800 | Seconds before ferrosip hangs up |
+| `max_duration` | 1800 | Seconds before ferrosip hangs up (a [held call](#held-calls): from its release) |
+| `hold_timeout` | 120 | Seconds a [held call](#held-calls) waits for `ai.release` before ferrosip hangs up (outcome `unreleased`) |
 | `rtp_timeout` | 30 | Seconds without RTP from the caller before hanging up |
 | `connect_timeout` | 5000 | ms to open the provider session: the session hook's answer (or ElevenLabs' `get-signed-url`) and the WebSocket together. The caller hears ringing silence meanwhile |
 | `first_message` | "(Service note, not the caller's words: the call has just connected. Greet the caller once, briefly; never greet again.)" | One-time instruction so the AI speaks first: a `system` item for OpenAI, a user turn for Gemini and ElevenLabs. `""`: the AI waits |
@@ -443,7 +498,8 @@ Security:
   - duration, and packets each way.
 - `ferroctl ai.recent` lists the last 100 finished calls, newest first.
   Each has:
-  - its `outcome`: `answered`, `failed` or `cancelled`;
+  - its `outcome`: `answered`, `failed`, `cancelled` or `unreleased` (a
+    [held call](#held-calls) never released);
   - the `reason` it ended, e.g. `caller hung up`, `the AI ended the call`,
     `no RTP from the caller`, `provider unavailable: HTTP/1.1 401 …`;
   - when it `ended`.
@@ -511,6 +567,10 @@ ElevenLabs signed-URL endpoint. It covers:
   from get-signed-url, a per-call agent (the `agent` argument) and a bad
   agent id (the configured agent instead), and a log free of the key, the
   signature and transcripts;
+- held calls: the greeting generated while held but only silence on RTP,
+  no caller audio sent up, the greeting at once and in real time after
+  `ai.release`, its refusals, `unreleased` for a call hung up or timed out
+  while held, and ElevenLabs opening its WebSocket only on release;
 - the session hook, on a second ferrosip without any key or ElevenLabs
   agent: the signed POST (provider, agent, Call-ID, context) checked by the
   mock hook; for ElevenLabs no `get-signed-url` and the WebSocket opened on

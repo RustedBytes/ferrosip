@@ -378,7 +378,7 @@ checksum = "da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223"
 
 [[package]]
 name = "ferroctl"
-version = "0.4.10"
+version = "0.4.11"
 dependencies = [
  "ring",
  "serde_json",
@@ -387,7 +387,7 @@ dependencies = [
 
 [[package]]
 name = "ferrosip"
-version = "0.4.10"
+version = "0.4.11"
 dependencies = [
  "bumpalo",
  "fsr",
@@ -478,7 +478,7 @@ dependencies = [
 
 [[package]]
 name = "fsr"
-version = "0.4.10"
+version = "0.4.11"
 dependencies = [
  "sip-core",
  "sip-script",
@@ -1171,7 +1171,7 @@ dependencies = [
 
 [[package]]
 name = "mod-ai"
-version = "0.4.10"
+version = "0.4.11"
 dependencies = [
  "bumpalo",
  "ring",
@@ -1186,7 +1186,7 @@ dependencies = [
 
 [[package]]
 name = "mod-async"
-version = "0.4.10"
+version = "0.4.11"
 dependencies = [
  "mod-txn",
  "rustix",
@@ -1199,7 +1199,7 @@ dependencies = [
 
 [[package]]
 name = "mod-auth"
-version = "0.4.10"
+version = "0.4.11"
 dependencies = [
  "bumpalo",
  "md-5",
@@ -1211,7 +1211,7 @@ dependencies = [
 
 [[package]]
 name = "mod-b2bua"
-version = "0.4.10"
+version = "0.4.11"
 dependencies = [
  "sip-core",
  "sip-parser",
@@ -1220,7 +1220,7 @@ dependencies = [
 
 [[package]]
 name = "mod-carrier"
-version = "0.4.10"
+version = "0.4.11"
 dependencies = [
  "bumpalo",
  "md-5",
@@ -1235,7 +1235,7 @@ dependencies = [
 
 [[package]]
 name = "mod-dialog"
-version = "0.4.10"
+version = "0.4.11"
 dependencies = [
  "bumpalo",
  "mod-txn",
@@ -1247,7 +1247,7 @@ dependencies = [
 
 [[package]]
 name = "mod-extra"
-version = "0.4.10"
+version = "0.4.11"
 dependencies = [
  "bumpalo",
  "mod-dialog",
@@ -1262,7 +1262,7 @@ dependencies = [
 
 [[package]]
 name = "mod-grpc"
-version = "0.4.10"
+version = "0.4.11"
 dependencies = [
  "bumpalo",
  "mod-txn",
@@ -1281,7 +1281,7 @@ dependencies = [
 
 [[package]]
 name = "mod-ims"
-version = "0.4.10"
+version = "0.4.11"
 dependencies = [
  "bumpalo",
  "md-5",
@@ -1296,7 +1296,7 @@ dependencies = [
 
 [[package]]
 name = "mod-limits"
-version = "0.4.10"
+version = "0.4.11"
 dependencies = [
  "regex",
  "sip-core",
@@ -1306,7 +1306,7 @@ dependencies = [
 
 [[package]]
 name = "mod-location"
-version = "0.4.10"
+version = "0.4.11"
 dependencies = [
  "bumpalo",
  "sip-core",
@@ -1316,7 +1316,7 @@ dependencies = [
 
 [[package]]
 name = "mod-lua"
-version = "0.4.10"
+version = "0.4.11"
 dependencies = [
  "mlua",
  "sip-core",
@@ -1325,7 +1325,7 @@ dependencies = [
 
 [[package]]
 name = "mod-maxfwd"
-version = "0.4.10"
+version = "0.4.11"
 dependencies = [
  "bumpalo",
  "sip-core",
@@ -1334,7 +1334,7 @@ dependencies = [
 
 [[package]]
 name = "mod-media"
-version = "0.4.10"
+version = "0.4.11"
 dependencies = [
  "sip-core",
  "sip-parser",
@@ -1342,7 +1342,7 @@ dependencies = [
 
 [[package]]
 name = "mod-ops"
-version = "0.4.10"
+version = "0.4.11"
 dependencies = [
  "mod-txn",
  "serde_json",
@@ -1352,7 +1352,7 @@ dependencies = [
 
 [[package]]
 name = "mod-presence"
-version = "0.4.10"
+version = "0.4.11"
 dependencies = [
  "bumpalo",
  "mod-dialog",
@@ -1364,7 +1364,7 @@ dependencies = [
 
 [[package]]
 name = "mod-prometheus"
-version = "0.4.10"
+version = "0.4.11"
 dependencies = [
  "flate2",
  "sip-core",
@@ -1372,7 +1372,7 @@ dependencies = [
 
 [[package]]
 name = "mod-routing"
-version = "0.4.10"
+version = "0.4.11"
 dependencies = [
  "bumpalo",
  "mod-dialog",
@@ -1386,7 +1386,7 @@ dependencies = [
 
 [[package]]
 name = "mod-sip"
-version = "0.4.10"
+version = "0.4.11"
 dependencies = [
  "bumpalo",
  "regex",
@@ -1397,7 +1397,7 @@ dependencies = [
 
 [[package]]
 name = "mod-txn"
-version = "0.4.10"
+version = "0.4.11"
 dependencies = [
  "bumpalo",
  "regex",
@@ -1407,7 +1407,7 @@ dependencies = [
 
 [[package]]
 name = "mod-webui"
-version = "0.4.10"
+version = "0.4.11"
 dependencies = [
  "flate2",
  "ring",
@@ -2178,7 +2178,7 @@ checksum = "3a219298ac11a56ea9a6d2120044824d6f01aeb034955e7af7bc16858527deea"
 
 [[package]]
 name = "sip-core"
-version = "0.4.10"
+version = "0.4.11"
 dependencies = [
  "bumpalo",
  "loom",
@@ -2190,7 +2190,7 @@ dependencies = [
 
 [[package]]
 name = "sip-db"
-version = "0.4.10"
+version = "0.4.11"
 dependencies = [
  "bytes",
  "mysql",
@@ -2203,7 +2203,7 @@ dependencies = [
 
 [[package]]
 name = "sip-diameter"
-version = "0.4.10"
+version = "0.4.11"
 dependencies = [
  "rustls",
  "sip-core",
@@ -2213,7 +2213,7 @@ dependencies = [
 
 [[package]]
 name = "sip-parser"
-version = "0.4.10"
+version = "0.4.11"
 dependencies = [
  "bumpalo",
  "memchr",
@@ -2221,7 +2221,7 @@ dependencies = [
 
 [[package]]
 name = "sip-script"
-version = "0.4.10"
+version = "0.4.11"
 dependencies = [
  "arc-swap",
  "bumpalo",
@@ -2233,7 +2233,7 @@ dependencies = [
 
 [[package]]
 name = "sip-transport"
-version = "0.4.10"
+version = "0.4.11"
 dependencies = [
  "bumpalo",
  "flate2",
@@ -2248,7 +2248,7 @@ dependencies = [
 
 [[package]]
 name = "sip-ua"
-version = "0.4.10"
+version = "0.4.11"
 dependencies = [
  "bumpalo",
  "md-5",
@@ -2264,7 +2264,7 @@ dependencies = [
 
 [[package]]
 name = "sipflood"
-version = "0.4.10"
+version = "0.4.11"
 dependencies = [
  "bumpalo",
  "rustls",

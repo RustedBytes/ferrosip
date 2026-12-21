@@ -21,6 +21,21 @@ const FRAME: usize = 160;
 const TICK: Duration = Duration::from_millis(20);
 /// Most audio we queue for the caller (the provider sends faster than real time).
 const MAX_QUEUE: usize = 8000 * 600;
+/// Most audio a held call keeps for its release (30 s; beyond, the oldest goes).
+const MAX_HELD: usize = 8000 * 30;
+
+/// A call answered with `hold`: it waits, answered and with its greeting
+/// prepared, for `ai.release`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Hold {
+    /// An ordinary call.
+    Off,
+    /// Waiting for `ai.release`: the provider's audio is kept, the
+    /// caller's isn't sent up.
+    Held,
+    /// Released at this moment (monotonic, wall clock).
+    Released(Instant, SystemTime),
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Phase {
@@ -61,6 +76,7 @@ pub struct St {
     pub cancelled: bool,
     pub sdp_version: u64,
     pub reason: String,
+    pub hold: Hold,
 }
 
 pub struct Call {
@@ -110,6 +126,13 @@ impl Call {
 
     pub fn json(&self) -> serde_json::Value {
         let st = self.lock();
+        let secs = |t: SystemTime| t.duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        // A held call's conversation (what is billed) starts at its release.
+        let (started, duration) = match st.hold {
+            Hold::Off => (secs(self.created), self.started.elapsed().as_secs()),
+            Hold::Held => (secs(self.created), 0),
+            Hold::Released(at, wall) => (secs(wall), at.elapsed().as_secs()),
+        };
         let mut v = serde_json::json!({
             "call_id": self.callid,
             "provider": self.kind.name(),
@@ -119,8 +142,8 @@ impl Call {
             "codec": self.codec.name(),
             "remote_rtp": st.remote.to_string(),
             "local_rtp": self.local.to_string(),
-            "duration": self.started.elapsed().as_secs(),
-            "started": self.created.duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs()),
+            "duration": duration,
+            "started": started,
             "rtp_in": self.rtp_in.load(Ordering::Relaxed),
             "rtp_out": self.rtp_out.load(Ordering::Relaxed),
             "prompt": self.prompt,
@@ -135,13 +158,96 @@ impl Call {
             if !self.tools.is_empty() {
                 o.insert("tools".into(), serde_json::json!(self.tools.iter().map(|t| t.name.as_str()).collect::<Vec<_>>()));
             }
+            if st.hold != Hold::Off {
+                // When the INVITE came, and the release (null: not yet, or never).
+                o.insert("hold".into(), serde_json::json!(true));
+                o.insert("invited".into(), serde_json::json!(secs(self.created)));
+                let released = match st.hold {
+                    Hold::Released(_, wall) => serde_json::json!(secs(wall)),
+                    _ => serde_json::Value::Null,
+                };
+                o.insert("released".into(), released);
+            }
         }
         v
     }
 }
 
+/// The provider's audio for a held call, kept until its release: at most
+/// `cap` samples, the oldest dropped beyond.
+struct HeldAudio {
+    chunks: VecDeque<(Vec<i16>, Option<String>)>,
+    len: usize,
+    cap: usize,
+    dropped: usize,
+}
+
+impl HeldAudio {
+    fn new(cap: usize) -> Self {
+        HeldAudio { chunks: VecDeque::new(), len: 0, cap, dropped: 0 }
+    }
+
+    /// Keep a chunk. True the first time audio had to be dropped.
+    fn push(&mut self, pcm: Vec<i16>, item: Option<String>) -> bool {
+        if pcm.is_empty() {
+            return false;
+        }
+        self.len = self.len.saturating_add(pcm.len());
+        self.chunks.push_back((pcm, item));
+        let first = self.dropped == 0;
+        let mut over = self.len.saturating_sub(self.cap);
+        while over > 0 {
+            let Some((front, _)) = self.chunks.front_mut() else { break };
+            let n = over.min(front.len());
+            front.drain(..n);
+            if front.is_empty() {
+                self.chunks.pop_front();
+            }
+            over = over.saturating_sub(n);
+            self.len = self.len.saturating_sub(n);
+            self.dropped = self.dropped.saturating_add(n);
+        }
+        first && self.dropped > 0
+    }
+
+    fn ms(&self) -> u64 {
+        self.len as u64 / 8
+    }
+
+    /// Everything kept, in order, into the caller's queue: the 20 ms tick
+    /// then plays it in real time.
+    fn flush(&mut self, play: &mut Playback) {
+        for (pcm, item) in self.chunks.drain(..) {
+            play.push(pcm, item);
+        }
+        self.len = 0;
+    }
+}
+
+/// `ElevenLabs` bills a conversation from its WebSocket: a held call
+/// fetches its signed URL at once but opens the socket on release.
+fn defers_socket(kind: Kind, hold: bool) -> bool {
+    hold && kind == Kind::ElevenLabs
+}
+
+/// How a call ended for `ai.recent`: a call that was answered but never
+/// released is `unreleased` (no conversation took place).
+fn outcome(end: &End, hold: Hold) -> (&'static str, String) {
+    let (o, r) = match end {
+        End::CallerBye => ("answered", "caller hung up".to_string()),
+        End::Bye(r) | End::Gone(r) => ("answered", r.clone()),
+        End::Broken(r) => ("failed", r.clone()),
+        End::Failed(o, r) => (*o, r.clone()),
+    };
+    match (end, hold) {
+        (End::Failed(..), _) => (o, r),
+        (_, Hold::Held) => ("unreleased", r),
+        _ => (o, r),
+    }
+}
+
 /// How a call ended, for `ai.recent` and the call-length histogram.
-pub const OUTCOMES: [&str; 3] = ["answered", "failed", "cancelled"];
+pub const OUTCOMES: [&str; 4] = ["answered", "failed", "cancelled", "unreleased"];
 
 pub fn connect_hist(kind: Kind) -> &'static sip_core::stats::Histogram {
     static CONNECT: &[u64] = &[50_000, 100_000, 250_000, 500_000, 1_000_000, 2_500_000, 5_000_000, 10_000_000];
@@ -163,6 +269,9 @@ enum End {
     Bye(String),
     /// The engine ended the dialog itself (and sent what was owed).
     Gone(String),
+    /// Answered, but the provider couldn't be reached after all (a held
+    /// `ElevenLabs` call on its release): BYE, counted as failed.
+    Broken(String),
     /// Never answered (final non-2xx sent): nothing to hang up.
     Failed(&'static str, String),
 }
@@ -225,19 +334,17 @@ impl Playback {
 
 pub fn run(inner: Arc<Inner>, call: Arc<Call>, rx: Receiver<Ev>, sock: UdpSocket) {
     let end = session(&inner, &call, &rx, &sock, &call.prompt, &call.voice);
-    let (outcome, reason) = match &end {
-        End::CallerBye => ("answered", "caller hung up".to_string()),
-        End::Bye(r) | End::Gone(r) => ("answered", r.clone()),
-        End::Failed(o, r) => (*o, r.clone()),
-    };
-    {
+    // Under one lock with Done, so a late ai.release is refused, not lost.
+    let (outcome, reason) = {
         let mut st = call.lock();
+        let (o, r) = outcome(&end, st.hold);
         st.phase = Phase::Done;
         st.ended = Some(Instant::now());
-        st.reason.clone_from(&reason);
-    }
+        st.reason.clone_from(&r);
+        (o, r)
+    };
     inner.active.fetch_sub(1, Ordering::Relaxed);
-    if let End::Bye(_) = end {
+    if let End::Bye(_) | End::Broken(_) = end {
         bye(&inner, &call);
     }
     let mut summary = call.json();
@@ -292,12 +399,14 @@ pub fn session_credential(cb: &tools::Callback, kind: Kind, callid: &str, agent:
     provider::session_answer(kind, status, &body).map_err(|e| format!("session hook: {e}"))
 }
 
-/// Open the provider's WebSocket within `connect_timeout` (with the
-/// session hook, its credential first; `ElevenLabs` without it: the signed
-/// URL from `get-signed-url` first). Err: why, and the host to log (never
-/// a URL: they carry Gemini's key or token and `ElevenLabs`' signature).
-fn open_session(call: &Call, cfg: &Config, pcfg: &provider::Cfg, cancelled: &dyn Fn() -> bool) -> Result<wsc::Client, (String, String)> {
-    let started = Instant::now();
+/// Where the provider's WebSocket is and how to open it.
+type Target = (String, Vec<(&'static str, String)>);
+
+/// The provider's WebSocket URL and headers (with the session hook, its
+/// credential first; `ElevenLabs` without it: the signed URL from
+/// `get-signed-url` first). Err: why, and the host to log (never a URL:
+/// they carry Gemini's key or token and `ElevenLabs`' signature).
+fn session_target(call: &Call, cfg: &Config, pcfg: &provider::Cfg) -> Result<Target, (String, String)> {
     let per_call;
     let pcfg = if call.agent.is_empty() {
         pcfg
@@ -317,8 +426,24 @@ fn open_session(call: &Call, cfg: &Config, pcfg: &provider::Cfg, cancelled: &dyn
         }
         (kind, None) => provider::target(kind, pcfg),
     };
-    let left = cfg.connect_timeout.saturating_sub(started.elapsed()).max(Duration::from_millis(100));
-    wsc::Client::connect(&url, &headers, &cfg.tls, left, cancelled).map_err(|e| (e, wsc::parse_url(&url).map_or_default(|u| u.host)))
+    Ok((url, headers))
+}
+
+/// Open the WebSocket within what is `left` of `connect_timeout`.
+fn connect_ws((url, headers): &Target, cfg: &Config, left: Duration, cancelled: &dyn Fn() -> bool) -> Result<wsc::Client, (String, String)> {
+    let left = left.max(Duration::from_millis(100));
+    wsc::Client::connect(url, headers, &cfg.tls, left, cancelled).map_err(|e| (e, wsc::parse_url(url).map_or_default(|u| u.host)))
+}
+
+/// Send to the provider; nothing to do before a deferred socket opens.
+fn send_ws(ws: &mut Option<wsc::Client>, m: &str) -> std::io::Result<()> {
+    ws.as_mut().map_or(Ok(()), |w| w.send_text(m))
+}
+
+/// The caller's audio goes up only once the call is released (a held,
+/// parked leg sends silence or noise the model must not answer).
+fn sends_caller_audio(holding: bool, ws_open: bool) -> bool {
+    !holding && ws_open
 }
 
 fn session(inner: &Inner, call: &Call, rx: &Receiver<Ev>, sock: &UdpSocket, prompt: &str, voice: &str) -> End {
@@ -326,10 +451,22 @@ fn session(inner: &Inner, call: &Call, rx: &Receiver<Ev>, sock: &UdpSocket, prom
     let pcfg = cfg.provider(call.kind);
     let cancelled = || call.lock().cancelled || call.stopping.load(Ordering::Relaxed);
     let connecting = Instant::now();
-    let mut ws = match open_session(call, cfg, pcfg, &cancelled) {
-        Ok(ws) => {
-            connect_hist(call.kind).observe(connecting.elapsed());
-            ws
+    let mut holding = call.lock().hold == Hold::Held;
+    // A held ElevenLabs call opens its socket on release (`pending`).
+    let defer = defers_socket(call.kind, holding);
+    let opened = session_target(call, cfg, pcfg).and_then(|t| {
+        if defer {
+            Ok((None, Some(t)))
+        } else {
+            connect_ws(&t, cfg, cfg.connect_timeout.saturating_sub(connecting.elapsed()), &cancelled).map(|w| (Some(w), None))
+        }
+    });
+    let (mut ws, mut pending) = match opened {
+        Ok(o) => {
+            if !defer {
+                connect_hist(call.kind).observe(connecting.elapsed());
+            }
+            o
         }
         Err(e) if call.lock().cancelled => {
             let _ = e;
@@ -342,12 +479,12 @@ fn session(inner: &Inner, call: &Call, rx: &Receiver<Ev>, sock: &UdpSocket, prom
         }
     };
     let mut sess = Session::new(call.kind, call.codec);
-    for m in sess.setup(
-        pcfg,
-        &Setup { prompt, voice, first_message: &cfg.first_message, end_call_tool: cfg.end_call_tool, tools: &call.tools, language: &call.language },
-    ) {
-        if let Err(e) = ws.send_text(&m) {
-            return fail(inner, call, 503, "Service Unavailable", &format!("provider session: {e}"));
+    let setup = Setup { prompt, voice, first_message: &cfg.first_message, end_call_tool: cfg.end_call_tool, tools: &call.tools, language: &call.language };
+    if ws.is_some() {
+        for m in sess.setup(pcfg, &setup) {
+            if let Err(e) = send_ws(&mut ws, &m) {
+                return fail(inner, call, 503, "Service Unavailable", &format!("provider session: {e}"));
+            }
         }
     }
     // Answer, unless a CANCEL won the race (the engine answered it 487).
@@ -369,6 +506,12 @@ fn session(inner: &Inner, call: &Call, rx: &Receiver<Ev>, sock: &UdpSocket, prom
     call.lock().phase = Phase::Answered;
     let answered = Instant::now();
     let mut acked = false;
+    // max_duration counts from here; a held call's from its release.
+    let mut talk_from = answered;
+    let mut held = HeldAudio::new(MAX_HELD);
+    if holding {
+        sip_core::elog!("ai: call {}: held until ai.release ({})", call.callid, if defer { "the session opens on release" } else { "the greeting is kept" });
+    }
 
     let mut seed = [0u8; 10];
     let _ = ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut seed);
@@ -414,21 +557,67 @@ fn session(inner: &Inner, call: &Call, rx: &Receiver<Ev>, sock: &UdpSocket, prom
                 continue;
             }
             for m in sess.tool_output(&done.id, &done.name, done.result.as_ref().map_err(|_| ())) {
-                if let Err(e) = ws.send_text(&m) {
+                if let Err(e) = send_ws(&mut ws, &m) {
                     return End::Bye(format!("AI session: {e}"));
                 }
             }
         }
-        if now.duration_since(answered) > cfg.max_duration {
+        if holding {
+            let released = match call.lock().hold {
+                Hold::Released(at, _) => Some(at),
+                _ => None,
+            };
+            if let Some(at) = released {
+                holding = false;
+                talk_from = at;
+                last_rtp = now;
+                if let Some(h) = hangup_at.as_mut() {
+                    *h = now;
+                }
+                if let Some(t) = pending.take() {
+                    let opening = Instant::now();
+                    match connect_ws(&t, cfg, cfg.connect_timeout, &cancelled) {
+                        Ok(w) => {
+                            connect_hist(call.kind).observe(opening.elapsed());
+                            ws = Some(w);
+                        }
+                        Err((e, host)) => {
+                            sip_core::elog!("ai: call {}: cannot reach {} ({host}) on release: {e}", call.callid, call.kind.name());
+                            inner.failed.fetch_add(1, Ordering::Relaxed);
+                            return End::Broken(format!("provider unavailable on release: {}", e.chars().take(120).collect::<String>()));
+                        }
+                    }
+                    for m in sess.setup(pcfg, &setup) {
+                        if let Err(e) = send_ws(&mut ws, &m) {
+                            return End::Broken(format!("provider session: {e}"));
+                        }
+                    }
+                }
+                sip_core::elog!(
+                    "ai: call {}: released after {} ms, greeting buffered {} ms of audio",
+                    call.callid,
+                    at.saturating_duration_since(call.started).as_millis(),
+                    held.ms()
+                );
+                held.flush(&mut play);
+            } else if now.duration_since(call.started) > cfg.hold_timeout {
+                return End::Bye("hold_timeout reached".into());
+            }
+        }
+        if !holding && now.duration_since(talk_from) > cfg.max_duration {
             return End::Bye("max_duration reached".into());
         }
-        if now.duration_since(last_rtp) > cfg.rtp_timeout {
+        // A parked leg may send nothing while held.
+        if !holding && now.duration_since(last_rtp) > cfg.rtp_timeout {
             return End::Bye("no RTP from the caller".into());
         }
 
         // Provider → caller (blocks a few ms when idle: the loop's pace).
         events.clear();
-        ws.poll(&mut events);
+        match ws.as_mut() {
+            Some(w) => w.poll(&mut events),
+            None => std::thread::sleep(Duration::from_millis(5)),
+        }
         for e in events.drain(..) {
             match e {
                 Event::Closed(why) => {
@@ -444,19 +633,24 @@ fn session(inner: &Inner, call: &Call, rx: &Receiver<Ev>, sock: &UdpSocket, prom
                     sess.on_message(&m, &mut actions);
                     for a in actions.drain(..) {
                         match a {
+                            Action::Play(pcm, item) if holding => {
+                                if held.push(pcm, item) {
+                                    sip_core::elog!("ai: call {}: held audio over {} s: dropping the oldest", call.callid, MAX_HELD / 8000);
+                                }
+                            }
                             Action::Play(pcm, item) => play.push(pcm, item),
                             Action::Interrupt => {
                                 if let Some((item, ms)) = play.clear()
                                     && let Some(t) = sess.truncate(&item, ms)
                                 {
-                                    let _ = ws.send_text(&t);
+                                    let _ = send_ws(&mut ws, &t);
                                 }
                             }
                             Action::Hangup => {
                                 hangup_at.get_or_insert(now);
                             }
                             Action::Send(m) => {
-                                if let Err(e) = ws.send_text(&m) {
+                                if let Err(e) = send_ws(&mut ws, &m) {
                                     return End::Bye(format!("AI session: {e}"));
                                 }
                             }
@@ -479,7 +673,7 @@ fn session(inner: &Inner, call: &Call, rx: &Receiver<Ev>, sock: &UdpSocket, prom
                                         continue;
                                     }
                                     for m in sess.tool_output(&req.id, &req.name, Err(())) {
-                                        if let Err(e) = ws.send_text(&m) {
+                                        if let Err(e) = send_ws(&mut ws, &m) {
                                             return End::Bye(format!("AI session: {e}"));
                                         }
                                     }
@@ -516,9 +710,9 @@ fn session(inner: &Inner, call: &Call, rx: &Receiver<Ev>, sock: &UdpSocket, prom
                     }
                     last_rtp = Instant::now();
                     call.rtp_in.fetch_add(1, Ordering::Relaxed);
-                    if ws_open
+                    if sends_caller_audio(holding, ws_open)
                         && let Some(m) = sess.audio(payload)
-                        && let Err(e) = ws.send_text(&m)
+                        && let Err(e) = send_ws(&mut ws, &m)
                     {
                         return End::Bye(format!("AI session: {e}"));
                     }
@@ -543,11 +737,49 @@ fn session(inner: &Inner, call: &Call, rx: &Receiver<Ev>, sock: &UdpSocket, prom
             let Some(t) = next_tick.checked_add(TICK) else { break };
             next_tick = t;
         }
-        if let Some(at) = hangup_at
+        if !holding
+            && let Some(at) = hangup_at
             && (play.samples.is_empty() && now.duration_since(at) > Duration::from_millis(600) || now.duration_since(at) > Duration::from_secs(20))
         {
             return End::Bye("the AI ended the call".into());
         }
+    }
+}
+
+/// A call as `answer` builds it (`OpenAI`, PCMA, not held), for tests.
+#[cfg(test)]
+pub fn test_call() -> Call {
+    let (tx, _rx) = std::sync::mpsc::channel();
+    Call {
+        callid: "abc@h".into(),
+        leg: OnceLock::new(),
+        kind: Kind::OpenAi,
+        agent: String::new(),
+        from_hdr: "<sip:a@x>;tag=f1".into(),
+        to_hdr: "<sip:ai@x>".into(),
+        codec: Codec::Pcma,
+        local: "192.0.2.1:30000".parse().unwrap(),
+        prompt: "P".into(),
+        voice: String::new(),
+        language: String::new(),
+        tools: Vec::new(),
+        context: String::new(),
+        session_id: 42,
+        started: Instant::now(),
+        created: SystemTime::UNIX_EPOCH,
+        st: Mutex::new(St {
+            phase: Phase::Connecting,
+            remote: "192.0.2.5:4000".parse().unwrap(),
+            ended: None,
+            cancelled: false,
+            sdp_version: 1,
+            reason: String::new(),
+            hold: Hold::Off,
+        }),
+        tx: Mutex::new(tx),
+        rtp_in: AtomicU64::new(0),
+        rtp_out: AtomicU64::new(0),
+        stopping: AtomicBool::new(false),
     }
 }
 
@@ -639,41 +871,7 @@ mod tests {
         let names: Vec<&str> = [Phase::Connecting, Phase::Answered, Phase::Up, Phase::Done].iter().map(|p| p.name()).collect();
         assert_eq!(names, ["connecting", "answered", "up", "done"]);
         assert_eq!(FRAME, 160, "20 ms at 8 kHz");
-        assert_eq!(OUTCOMES, ["answered", "failed", "cancelled"]);
-    }
-
-    fn test_call() -> Call {
-        let (tx, _rx) = std::sync::mpsc::channel();
-        Call {
-            callid: "abc@h".into(),
-            leg: OnceLock::new(),
-            kind: Kind::OpenAi,
-            agent: String::new(),
-            from_hdr: "<sip:a@x>;tag=f1".into(),
-            to_hdr: "<sip:ai@x>".into(),
-            codec: Codec::Pcma,
-            local: "192.0.2.1:30000".parse().unwrap(),
-            prompt: "P".into(),
-            voice: String::new(),
-            language: String::new(),
-            tools: Vec::new(),
-            context: String::new(),
-            session_id: 42,
-            started: Instant::now(),
-            created: SystemTime::UNIX_EPOCH,
-            st: Mutex::new(St {
-                phase: Phase::Connecting,
-                remote: "192.0.2.5:4000".parse().unwrap(),
-                ended: None,
-                cancelled: false,
-                sdp_version: 1,
-                reason: String::new(),
-            }),
-            tx: Mutex::new(tx),
-            rtp_in: AtomicU64::new(0),
-            rtp_out: AtomicU64::new(0),
-            stopping: AtomicBool::new(false),
-        }
+        assert_eq!(OUTCOMES, ["answered", "failed", "cancelled", "unreleased"]);
     }
 
     /// A one-shot HTTP server: checks the request with `check`, answers `answer`.
@@ -838,6 +1036,84 @@ mod tests {
             session_credential(&hook(u, Duration::from_secs(1)), Kind::Gemini, "c", "", "").unwrap_err().starts_with("session hook: "),
             "nothing listening"
         );
+    }
+
+    #[test]
+    fn held_audio_is_kept_in_order_and_flushed_into_the_queue() {
+        let mut h = HeldAudio::new(MAX_HELD);
+        assert!(!h.push(vec![1; 800], Some("g".into())));
+        assert!(!h.push(Vec::new(), Some("x".into())), "an empty chunk is nothing");
+        assert!(!h.push(vec![2; 400], Some("g".into())));
+        assert_eq!((h.ms(), h.chunks.len()), (150, 2), "1200 samples are 150 ms");
+        let mut p = playback();
+        h.flush(&mut p);
+        assert_eq!((h.ms(), h.chunks.len()), (0, 0));
+        assert_eq!(p.segments, [(Some("g".to_string()), 1200)], "one item, merged");
+        // Played one 20 ms frame per tick: real time, never a burst.
+        let mut f = [0; FRAME];
+        let mut frames = 0;
+        while !p.samples.is_empty() {
+            p.frame(&mut f);
+            frames += 1;
+        }
+        assert_eq!(frames, 8, "1200 samples: 7 full frames and a padded one");
+        assert_eq!(&f[..80], &[2; 80]);
+        assert_eq!(&f[80..], &[0; 80]);
+    }
+
+    #[test]
+    fn held_audio_is_capped_dropping_the_oldest() {
+        let mut h = HeldAudio::new(1000);
+        assert!(!h.push(vec![1; 600], Some("a".into())));
+        assert!(h.push(vec![2; 600], Some("b".into())), "the first drop is reported");
+        assert_eq!((h.len, h.dropped), (1000, 200));
+        assert_eq!(h.chunks.front().map(|c| c.0.len()), Some(400), "the oldest chunk lost its start");
+        assert!(!h.push(vec![3; 1500], Some("c".into())), "only once");
+        assert_eq!((h.len, h.chunks.len()), (1000, 1), "only the newest 1000 samples are left");
+        assert_eq!(h.chunks.front().map(|c| (c.0.len(), c.1.clone())), Some((1000, Some("c".to_string()))));
+        assert_eq!(MAX_HELD, 8000 * 30, "30 s at 8 kHz");
+    }
+
+    #[test]
+    fn a_held_call_sends_no_caller_audio_and_elevenlabs_defers_its_socket() {
+        assert!(!sends_caller_audio(true, true), "held: the caller's audio stays here");
+        assert!(sends_caller_audio(false, true));
+        assert!(!sends_caller_audio(false, false), "ElevenLabs closed its socket");
+        assert!(defers_socket(Kind::ElevenLabs, true), "billed per connected minute: opens on release");
+        assert!(!defers_socket(Kind::ElevenLabs, false));
+        assert!(!defers_socket(Kind::OpenAi, true) && !defers_socket(Kind::Gemini, true), "they prepare the greeting while held");
+        let mut ws = None;
+        assert!(send_ws(&mut ws, "{}").is_ok(), "nothing to send to before the socket opens");
+    }
+
+    #[test]
+    fn outcomes_of_held_calls() {
+        let at = (Instant::now(), SystemTime::now());
+        let released = Hold::Released(at.0, at.1);
+        assert_eq!(outcome(&End::CallerBye, Hold::Off), ("answered", "caller hung up".into()));
+        assert_eq!(outcome(&End::CallerBye, Hold::Held), ("unreleased", "caller hung up".into()), "the application hung up the waiting AI");
+        assert_eq!(outcome(&End::Bye("hold_timeout reached".into()), Hold::Held).0, "unreleased");
+        assert_eq!(outcome(&End::Gone("no ACK".into()), Hold::Held).0, "unreleased");
+        assert_eq!(outcome(&End::CallerBye, released).0, "answered");
+        assert_eq!(outcome(&End::Broken("provider unavailable on release: x".into()), released).0, "failed");
+        assert_eq!(outcome(&End::Failed("cancelled", "c".into()), Hold::Held).0, "cancelled", "never answered: not unreleased");
+        assert_eq!(outcome(&End::Failed("failed", "f".into()), Hold::Held).0, "failed");
+    }
+
+    #[test]
+    fn a_held_call_is_timed_from_its_release() {
+        let c = test_call();
+        assert!(c.json().get("hold").is_none(), "an ordinary call has no hold fields");
+        c.lock().hold = Hold::Held;
+        let v = c.json();
+        assert_eq!((v["hold"].as_bool(), v["released"].is_null(), v["duration"].as_u64(), v["started"].as_u64()), (Some(true), true, Some(0), Some(0)));
+        assert_eq!(v["invited"].as_u64(), Some(0), "the INVITE's time");
+        let wall = SystemTime::UNIX_EPOCH + Duration::from_secs(1_766_300_000);
+        let at = Instant::now().checked_sub(Duration::from_secs(5)).unwrap();
+        c.lock().hold = Hold::Released(at, wall);
+        let v = c.json();
+        assert_eq!((v["started"].as_u64(), v["released"].as_u64(), v["invited"].as_u64()), (Some(1_766_300_000), Some(1_766_300_000), Some(0)));
+        assert_eq!(v["duration"].as_u64(), Some(5), "from the release, not the INVITE");
     }
 
     #[test]

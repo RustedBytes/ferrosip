@@ -46,6 +46,16 @@ just enough of each, and an HTTPS server for ElevenLabs' signed URLs).
   A 500, a non-ws:// URL or an empty token from the hook is a 503 (also in
   ai.recent); the log names the hook's host and status, never a token, the
   signed URL or the hook's body.
+- Held calls (ai_answer's hold, then ai.release): an OpenAI call answers at
+  once and its greeting is generated while held, but only silence goes out
+  over RTP and the caller's audio isn't sent up; ai.release (a positional
+  Call-ID) plays the 1 s greeting at once and in real time, then the
+  caller's audio goes up; a second release, a call without hold and an
+  unknown or ended Call-ID are refused with a reason; a held call hung up
+  is "unreleased" in ai.recent, as is one ended by hold_timeout (a held leg
+  sending no RTP outlives rtp_timeout); a released call's started is its
+  release. A held ElevenLabs call fetches its signed URL at once but opens
+  the WebSocket only on release. .fsr takes hold as a literal or a Bool.
 - CANCEL while the provider is still connecting: 200, then 487.
 - Provider refusing the session (401): 503 with a Warning. No PCMU/PCMA,
   or SRTP: 488.
@@ -261,6 +271,7 @@ class Mock:
             t = m.get("type")
             if t == "session.update":
                 instr = m["session"]["instructions"]
+                c.instr = instr
                 if "HANGUP" in instr:
                     threading.Timer(1.0, lambda: c.send({"type": "response.output_item.done", "item": {"type": "function_call", "name": "end_call", "call_id": "call_9", "arguments": "{}"}})).start()
                 if "TOOLS" in instr:
@@ -273,6 +284,12 @@ class Mock:
             elif t == "response.create":
                 # One response at a time, as OpenAI runs them.
                 c.send({"type": "response.created"})
+                if "GREET" in getattr(c, "instr", ""):
+                    # A 1 s greeting, all at once (faster than real time).
+                    greet = bytes(lin2ulaw(v) for v in tone(600, 8000, 8000))
+                    for i in range(0, 8000, 800):
+                        c.send({"type": "response.output_audio.delta", "item_id": "greet_1", "delta": base64.b64encode(greet[i:i + 800]).decode()})
+                    c.greeted_at = time.time()
                 threading.Timer(0.1, lambda: c.send({"type": "response.done"})).start()
             elif t == "input_audio_buffer.append":
                 c.send({"type": "response.output_audio.delta", "item_id": "item_1", "delta": m["audio"]})
@@ -550,6 +567,7 @@ modparam("ai", "media_ip", "127.0.0.1")
 modparam("ai", "rtp_port_min", 7620)
 modparam("ai", "rtp_port_max", 7639)
 modparam("ai", "rtp_timeout", 3)
+modparam("ai", "hold_timeout", 5)
 modparam("ai", "connect_timeout", 5000)
 modparam("ai", "tools_url", "http://127.0.0.1:{TOOLS}/hooks/ai-tools")
 modparam("ai", "tools_secret", "{TOOL_SECRET.decode()}")
@@ -560,7 +578,9 @@ modparam("ai", "elevenlabs_agent", "agent-e2e")
 request_route {{
     if (ai_dialog()) exit;
     if (is_method("INVITE")) {{
-        if (is_present_hf("X-AI-Agent")) {{
+        if (is_present_hf("X-AI-Hold")) {{
+            ai_answer("$hdr(X-AI-Provider)", "$hdr(X-AI-Prompt)", "", "", "", "", "", "$hdr(X-AI-Hold)");
+        }} else if (is_present_hf("X-AI-Agent")) {{
             ai_answer("$hdr(X-AI-Provider)", "$hdr(X-AI-Prompt)", "", "", "", "", "$hdr(X-AI-Agent)");
         }} else if (is_present_hf("X-AI-Language")) {{
             ai_answer("$hdr(X-AI-Provider)", "$hdr(X-AI-Prompt)", "$hdr(X-AI-Voice)", "$hdr(X-AI-Tools)", "$hdr(X-AI-Context)", "$hdr(X-AI-Language)");
@@ -944,6 +964,123 @@ route main(msg: Request) {
 ''')
     r = subprocess.run([f"{ROOT}/target/release/ferrosip", "check", "-f", fsr], capture_output=True, text=True)
     check("fsr: ai.answer takes the language and agent from variables", r.returncode == 0, r.stderr[-400:])
+    open(fsr, "w").write('''import ai
+
+route main(msg: Request) {
+    if ai.dialog() { exit }
+    let held = msg.headers["X-AI-Hold"] == "1"
+    if held {
+        ai.answer("openai", msg.headers["X-AI-Prompt"], "", "", "", "", "", true)
+    }
+    ai.answer("openai", msg.headers["X-AI-Prompt"], "", "", "", "", "", held)
+}
+''')
+    r = subprocess.run([f"{ROOT}/target/release/ferrosip", "check", "-f", fsr], capture_output=True, text=True)
+    check("fsr: ai.answer takes hold as a literal or a Bool variable", r.returncode == 0, r.stderr[-400:])
+
+    # ------------------------------------------------- held calls (hold) ---
+    # The application calls the AI first (held: answered, greeting prepared),
+    # dials the customer meanwhile, then ai.release plays the greeting.
+    SILENCE = bytes([lin2ulaw(0)]) * 160
+    release = lambda cid: json.loads(ferroctl("ai.release", cid) or "null")
+    conns_before = len(mock.conns)
+    ok, rtp = call_up("held-1", "openai", "GREET held.", "X-AI-Hold: 1\r\n")
+    check("held: answered at once", ok is not None)
+    port_ai, _ = media(ok) if ok else (0, 0)
+    got = converse(rtp, ("127.0.0.1", port_ai), 0, 60, lin2ulaw, 0.3)  # ~1.5 s held, the caller talking
+    hc = [c for c in mock.conns[conns_before:] if c.path.startswith("/v1/realtime")]
+    c = hc[0] if hc else Conn(None, "", {})
+    check("held: the session is open and the greeting generated while held", len(hc) == 1 and hasattr(c, "greeted_at"), [x.path for x in hc])
+    check("held: RTP flows while held (~50 packets/s), only silence",
+          len(got) >= 50 and all(p[12:] == SILENCE for p in got), (len(got), [p[12:16] for p in got if p[12:] != SILENCE][:3]))
+    check("held: the caller's audio is not sent up while held", not c.of(lambda m: m.get("type") == "input_audio_buffer.append"))
+    row = next((x for x in json.loads(ferroctl("ai.list") or "[]") if x.get("call_id") == "held-1"), {})
+    check("held: ai.list shows it held, not released, duration 0", row.get("hold") is True and row.get("released") is None and row.get("duration") == 0, row)
+    t_rel = time.time()
+    check("ai.release: a held call (positional Call-ID) is released", release("held-1") == {"released": True})
+    rtp.settimeout(0.005)
+    after, end = [], time.time() + 1.6
+    while time.time() < end:
+        try:
+            after.append((time.time(), rtp.recv(2048)))
+        except socket.timeout:
+            pass
+    greet = [(t, p) for t, p in after if p[12:] != SILENCE]
+    check("held: the greeting starts right after ai.release", bool(greet) and greet[0][0] - t_rel < 0.2, greet[0][0] - t_rel if greet else None)
+    check("held: the whole greeting plays (1 s, 50 packets)", len(greet) >= 48, len(greet))
+    check("held: ...in real time, not a burst", len(greet) >= 2 and greet[-1][0] - greet[0][0] > 0.85, greet[-1][0] - greet[0][0] if greet else None)
+    check("ai.release: twice is already released", release("held-1") == {"released": False, "reason": "already released"})
+    converse(rtp, ("127.0.0.1", port_ai), 0, 10, lin2ulaw, 0.2)
+    check("held: after release the caller's audio goes up", len(c.of(lambda m: m.get("type") == "input_audio_buffer.append")) >= 8)
+    if ok:
+        request("BYE", "held-1", 2, to_tag=hdr(ok, "To").split("tag=")[1])
+        recv_sip(resp("held-1", 200, "BYE"))
+    rtp.close()
+
+    ok, rtp = call_up("plain-r", "openai", "Not held.")
+    check("ai.release: a call answered without hold is not held", release("plain-r") == {"released": False, "reason": "not held"})
+    check("ai.release: an unknown Call-ID", release("no-such-call") == {"released": False, "reason": "unknown call"})
+    if ok:
+        request("BYE", "plain-r", 2, to_tag=hdr(ok, "To").split("tag=")[1])
+        recv_sip(resp("plain-r", 200, "BYE"))
+    rtp.close()
+
+    # The customer didn't answer: the application hangs up the held AI leg.
+    ok, rtp = call_up("held-2", "openai", "GREET never released.", "X-AI-Hold: 1\r\n")
+    time.sleep(0.5)
+    if ok:
+        request("BYE", "held-2", 2, to_tag=hdr(ok, "To").split("tag=")[1])
+        recv_sip(resp("held-2", 200, "BYE"))
+    rtp.close()
+
+    # Nobody releases nor hangs up: hold_timeout (5 s) ends it, while the
+    # leg's silence (no RTP at all) doesn't (rtp_timeout is 3 s).
+    t0 = time.time()
+    ok, rtp = call_up("held-3", "openai", "GREET forgotten.", "X-AI-Hold: 1\r\n")
+    bye = recv_sip(lambda m: m.startswith("BYE ") and hdr(m, "Call-ID") == "held-3", 8)
+    check("held: hold_timeout ends a call never released (rtp_timeout doesn't, while held)", bye is not None and 4.5 < time.time() - t0 < 7, time.time() - t0)
+    if bye:
+        answer_bye(bye)
+    rtp.close()
+
+    # ElevenLabs bills a connected conversation: the signed URL comes at
+    # once, the WebSocket opens only on release.
+    el_before, conns_before = len(elapi.reqs), len(mock.conns)
+    ok, rtp = call_up("el-held", "elevenlabs", "Held agent.", "X-AI-Hold: 1\r\n")
+    check("held elevenlabs: answered, the signed URL fetched while held", ok is not None and len(elapi.reqs) == el_before + 1, elapi.reqs[el_before:])
+    time.sleep(1.0)
+    convai = lambda: [x for x in mock.conns[conns_before:] if x.path.startswith("/v1/convai/")]
+    check("held elevenlabs: no WebSocket before ai.release", convai() == [], [x.path for x in convai()])
+    check("held elevenlabs: released", release("el-held") == {"released": True})
+    for _ in range(40):
+        if convai() and convai()[0].msgs:
+            break
+        time.sleep(0.05)
+    ec = convai()
+    check("held elevenlabs: the WebSocket opens on release, with the initiation",
+          len(ec) == 1 and ec[0].msgs[:1] and ec[0].msgs[0].get("type") == "conversation_initiation_client_data", [x.msgs[:1] for x in ec])
+    if ok:
+        port_ai, _ = media(ok)
+        got = converse(rtp, ("127.0.0.1", port_ai), 0, 30, lin2ulaw, 0.5)
+        sent = {bytes(lin2ulaw(v) for v in tone(440, 8000, 160, i * 160)) for i in range(30)}
+        check("held elevenlabs: audio flows after release", sum(p[12:] in sent for p in got) >= 20, sum(p[12:] in sent for p in got))
+        request("BYE", "el-held", 2, to_tag=hdr(ok, "To").split("tag=")[1])
+        recv_sip(resp("el-held", 200, "BYE"))
+    rtp.close()
+
+    for _ in range(40):
+        recent = {x["call_id"]: x for x in json.loads(ferroctl("ai.recent") or "[]")}
+        if "el-held" in recent:
+            break
+        time.sleep(0.05)
+    h1, h2, h3, eh = (recent.get(k, {}) for k in ("held-1", "held-2", "held-3", "el-held"))
+    check("ai.recent: a released call is answered, started at its release",
+          h1.get("outcome") == "answered" and h1.get("hold") is True and h1.get("started") == h1.get("released") and h1.get("released", 0) >= h1.get("invited", 1)
+          and h1.get("duration", 99) <= 4, h1)
+    check("ai.recent: a call hung up while held is unreleased", h2.get("outcome") == "unreleased" and h2.get("released", 0) is None and h2.get("duration") == 0, h2)
+    check("ai.recent: hold_timeout is unreleased too", h3.get("outcome") == "unreleased" and h3.get("reason") == "hold_timeout reached", h3)
+    check("ai.recent: the held ElevenLabs call is answered", eh.get("outcome") == "answered" and eh.get("released") is not None, eh)
+    check("ai.release: an ended call is unknown", release("held-2") == {"released": False, "reason": "unknown call"})
 
     stats = ferroctl("stats.get_statistics", "ai:")
     check("stats: ai counters", "ai:calls" in stats and "ai:failed_calls" in stats, stats)
@@ -953,6 +1090,10 @@ finally:
 
 text = "".join(log)
 check("proxy: no panics", "panicked" not in text, text[-600:])
+check("proxy: hold and release are logged",
+      "call held-1: held until ai.release (the greeting is kept)" in text and "call held-1: released after" in text and "greeting buffered 1000 ms of audio" in text
+      and "call el-held: held until ai.release (the session opens on release)" in text, text[-1200:])
+check("proxy: no prompt of a held call is logged", "GREET held" not in text)
 check("proxy: the Gemini key never appears in the log", "gk-test" not in text)
 check("proxy: tool calls are logged by name and status", "tool find_order: 200 in" in text and "tool broken: failed" in text, text[-800:])
 check("proxy: tool arguments, results and context are never logged", not any(x in text for x in ("A-1", "shipped", "tenant=42")))
