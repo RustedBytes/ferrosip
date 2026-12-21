@@ -5,8 +5,9 @@
 //! - `OpenAI` Realtime (GA protocol): `wss://api.openai.com/v1/realtime?model=…`,
 //!   `Authorization: Bearer`. G.711 µ-law both ways, so no resampling.
 //!   The beta event names (`response.audio.delta`) are accepted too.
-//! - Gemini Live: `BidiGenerateContent` with `?key=`. 16 kHz PCM up,
-//!   24 kHz PCM down (the rate is read from each chunk's MIME type).
+//! - Gemini Live: `BidiGenerateContent` with `?key=` (with a session-hook
+//!   token: `BidiGenerateContentConstrained` with `?access_token=`). 16 kHz
+//!   PCM up, 24 kHz PCM down (the rate is read from each chunk's MIME type).
 //! - `ElevenLabs` Agents Platform: a signed URL fetched over HTTPS with
 //!   `xi-api-key` (`get-signed-url?agent_id=…`), then its WebSocket. The
 //!   agent's audio formats arrive in `conversation_initiation_metadata`
@@ -118,23 +119,53 @@ pub fn signed_url_answer(status: u16, body: &[u8]) -> Result<String, String> {
     Ok(url.to_string())
 }
 
-/// The session hook's request body: `{"agent", "call", "context"}`
-/// (`agent`: the call's agent argument, "" when it gave none).
-pub fn session_body(agent: &str, call: &str, context: &str) -> String {
-    json!({"agent": agent, "call": call, "context": context}).to_string()
+/// The session hook's request body: `{"agent", "call", "context",
+/// "provider"}` (`agent`: the call's agent argument, "" when it gave none,
+/// always "" for `OpenAI` and Gemini; `provider`: `openai`, `gemini` or
+/// `elevenlabs`).
+pub fn session_body(kind: Kind, agent: &str, call: &str, context: &str) -> String {
+    json!({"provider": kind.name(), "agent": agent, "call": call, "context": context}).to_string()
 }
 
-/// The session hook's answer: a 200 with `{"signed_url": "wss://…"}`.
-/// Errors name the status only: the body is the hook's, and a signed URL
-/// is never logged.
-pub fn session_answer(status: u16, body: &[u8]) -> Result<String, String> {
+/// The longest token the session hook may hand out (bytes).
+pub const MAX_TOKEN: usize = 8192;
+
+/// The session hook's answer: a 200 with `{"signed_url": "wss://…"}` for
+/// `ElevenLabs`, `{"token": "…"}` for `OpenAI` (an ephemeral key, `ek_…`)
+/// and Gemini (`auth_tokens/…`). A token must be printable ASCII without
+/// spaces (it goes into a header or a query). Errors name the status
+/// only: the body is the hook's, and a credential is never logged.
+pub fn session_answer(kind: Kind, status: u16, body: &[u8]) -> Result<String, String> {
     if status != 200 {
         return Err(format!("HTTP {status}"));
     }
     let v: Value = serde_json::from_slice(body).map_err(|_| "HTTP 200, not JSON")?;
-    let url = v.get("signed_url").and_then(Value::as_str).ok_or("HTTP 200, no signed_url")?;
-    wsc::parse_url(url).map_err(|_| "HTTP 200, signed_url is not a ws:// or wss:// URL")?;
-    Ok(url.to_string())
+    if kind == Kind::ElevenLabs {
+        let url = v.get("signed_url").and_then(Value::as_str).ok_or("HTTP 200, no signed_url")?;
+        wsc::parse_url(url).map_err(|_| "HTTP 200, signed_url is not a ws:// or wss:// URL")?;
+        return Ok(url.to_string());
+    }
+    let token = v.get("token").and_then(Value::as_str).ok_or("HTTP 200, no token")?;
+    if token.is_empty() || token.len() > MAX_TOKEN || !token.bytes().all(|b| b.is_ascii_graphic()) {
+        return Err("HTTP 200, token is empty, too long or not printable ASCII".into());
+    }
+    Ok(token.to_string())
+}
+
+/// The WebSocket URL and headers to open an `OpenAI` or Gemini session
+/// with a token from the session hook instead of the configured key:
+/// `OpenAI` — the same URL, `Authorization: Bearer <token>`; Gemini —
+/// `gemini_token_url` (the `BidiGenerateContentConstrained` endpoint, which
+/// takes ephemeral tokens) with `?access_token=<token>`.
+pub fn token_target(kind: Kind, cfg: &Cfg, gemini_token_url: &str, token: &str) -> (String, Vec<(&'static str, String)>) {
+    match kind {
+        Kind::Gemini => {
+            let sep = if gemini_token_url.contains('?') { '&' } else { '?' };
+            (format!("{gemini_token_url}{sep}access_token={}", url_enc(token)), vec![])
+        }
+        Kind::OpenAi => target(kind, &Cfg { key: token.to_string(), ..cfg.clone() }),
+        Kind::ElevenLabs => (token.to_string(), vec![]),
+    }
 }
 
 /// An `ElevenLabs` audio format: µ-law at 8 kHz, or 16-bit PCM at a rate.
@@ -1114,26 +1145,61 @@ mod tests {
     }
 
     #[test]
-    fn elevenlabs_session_hook_body_and_answer() {
-        assert_eq!(session_body("", "c1@h", "t:42"), r#"{"agent":"","call":"c1@h","context":"t:42"}"#);
-        assert_eq!(session_body("agent_7", "a\"b", ""), r#"{"agent":"agent_7","call":"a\"b","context":""}"#);
+    fn session_hook_body_and_answer() {
+        assert_eq!(session_body(Kind::ElevenLabs, "", "c1@h", "t:42"), r#"{"agent":"","call":"c1@h","context":"t:42","provider":"elevenlabs"}"#);
+        assert_eq!(session_body(Kind::ElevenLabs, "agent_7", "a\"b", ""), r#"{"agent":"agent_7","call":"a\"b","context":"","provider":"elevenlabs"}"#);
+        assert_eq!(session_body(Kind::OpenAi, "", "c", "t:1"), r#"{"agent":"","call":"c","context":"t:1","provider":"openai"}"#);
+        assert_eq!(session_body(Kind::Gemini, "", "c", ""), r#"{"agent":"","call":"c","context":"","provider":"gemini"}"#);
         let ok = br#"{"signed_url":"wss://api.elevenlabs.io/v1/convai/conversation?agent_id=a&conversation_signature=S"}"#;
-        assert!(session_answer(200, ok).unwrap().ends_with("conversation_signature=S"));
-        assert_eq!(session_answer(200, br#"{"signed_url":"ws://127.0.0.1:9/x"}"#).unwrap(), "ws://127.0.0.1:9/x");
-        let cases: &[(u16, &[u8], &str)] = &[
-            (500, br#"{"signed_url":"wss://h/x"}"#, "HTTP 500"),
-            (404, b"secret detail", "HTTP 404"),
-            (200, b"oops", "HTTP 200, not JSON"),
-            (200, b"{}", "HTTP 200, no signed_url"),
-            (200, br#"{"signed_url":42}"#, "HTTP 200, no signed_url"),
-            (200, br#"{"signed_url":"https://h/x?sig=S"}"#, "HTTP 200, signed_url is not a ws:// or wss:// URL"),
-            (200, br#"{"signed_url":""}"#, "HTTP 200, signed_url is not a ws:// or wss:// URL"),
+        assert!(session_answer(Kind::ElevenLabs, 200, ok).unwrap().ends_with("conversation_signature=S"));
+        assert_eq!(session_answer(Kind::ElevenLabs, 200, br#"{"signed_url":"ws://127.0.0.1:9/x"}"#).unwrap(), "ws://127.0.0.1:9/x");
+        assert_eq!(session_answer(Kind::OpenAi, 200, br#"{"token":"ek_abc123"}"#).unwrap(), "ek_abc123");
+        assert_eq!(session_answer(Kind::Gemini, 200, br#"{"token":"auth_tokens/x+y=","expires":1}"#).unwrap(), "auth_tokens/x+y=");
+        assert_eq!(session_answer(Kind::OpenAi, 200, &format!(r#"{{"token":"{}"}}"#, "a".repeat(MAX_TOKEN)).into_bytes()).unwrap().len(), MAX_TOKEN);
+        let bad_token = "HTTP 200, token is empty, too long or not printable ASCII";
+        let long = format!(r#"{{"token":"{}"}}"#, "a".repeat(MAX_TOKEN + 1)).into_bytes();
+        let cases: &[(Kind, u16, &[u8], &str)] = &[
+            (Kind::ElevenLabs, 500, br#"{"signed_url":"wss://h/x"}"#, "HTTP 500"),
+            (Kind::ElevenLabs, 404, b"secret detail", "HTTP 404"),
+            (Kind::ElevenLabs, 200, b"oops", "HTTP 200, not JSON"),
+            (Kind::ElevenLabs, 200, b"{}", "HTTP 200, no signed_url"),
+            (Kind::ElevenLabs, 200, br#"{"signed_url":42}"#, "HTTP 200, no signed_url"),
+            (Kind::ElevenLabs, 200, br#"{"token":"ek_x"}"#, "HTTP 200, no signed_url"),
+            (Kind::ElevenLabs, 200, br#"{"signed_url":"https://h/x?sig=S"}"#, "HTTP 200, signed_url is not a ws:// or wss:// URL"),
+            (Kind::ElevenLabs, 200, br#"{"signed_url":""}"#, "HTTP 200, signed_url is not a ws:// or wss:// URL"),
+            (Kind::OpenAi, 401, br#"{"token":"ek_secret"}"#, "HTTP 401"),
+            (Kind::OpenAi, 200, b"ek_secret", "HTTP 200, not JSON"),
+            (Kind::OpenAi, 200, b"{}", "HTTP 200, no token"),
+            (Kind::OpenAi, 200, br#"{"signed_url":"wss://h/x"}"#, "HTTP 200, no token"),
+            (Kind::Gemini, 200, br#"{"token":7}"#, "HTTP 200, no token"),
+            (Kind::OpenAi, 200, br#"{"token":""}"#, bad_token),
+            (Kind::OpenAi, 200, br#"{"token":"ek_secret\r\nX-Evil: 1"}"#, bad_token),
+            (Kind::Gemini, 200, br#"{"token":"auth tokens/secret"}"#, bad_token),
+            (Kind::Gemini, 200, br#"{"token":"auth_tokens/secret\u00e9"}"#, bad_token),
+            (Kind::OpenAi, 200, &long, bad_token),
         ];
-        for &(status, body, want) in cases {
-            let e = session_answer(status, body).unwrap_err();
-            assert_eq!(e, want);
+        for &(kind, status, body, want) in cases {
+            let e = session_answer(kind, status, body).unwrap_err();
+            assert_eq!(e, want, "{kind:?} {status} {}", String::from_utf8_lossy(body));
             assert!(!e.contains("sig=S") && !e.contains("secret"), "never the body: {e}");
         }
+    }
+
+    #[test]
+    fn token_targets() {
+        let c =
+            Cfg { url: "wss://api.openai.com/v1/realtime".into(), model: "gpt-realtime-2.1-mini".into(), key: "sk-configured".into(), voice: "marin".into() };
+        let g = "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContentConstrained";
+        assert_eq!(
+            token_target(Kind::OpenAi, &c, g, "ek_abc"),
+            ("wss://api.openai.com/v1/realtime?model=gpt-realtime-2.1-mini".to_string(), vec![("Authorization", "Bearer ek_abc".to_string())]),
+            "the same URL as with a key, the token as the bearer"
+        );
+        let gc = Cfg { url: "wss://h/BidiGenerateContent".into(), model: "gem".into(), key: "AIza-configured".into(), voice: String::new() };
+        let (url, headers) = token_target(Kind::Gemini, &gc, g, "auth_tokens/a+b/c=");
+        assert_eq!(url, format!("{g}?access_token=auth_tokens%2Fa%2Bb%2Fc%3D"));
+        assert!(headers.is_empty() && !url.contains("key=") && !url.contains("AIza"), "never the configured key");
+        assert_eq!(token_target(Kind::Gemini, &gc, "wss://h/c?alt=1", "t").0, "wss://h/c?alt=1&access_token=t");
     }
 
     #[test]

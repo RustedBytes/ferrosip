@@ -280,21 +280,22 @@ pub fn elevenlabs_signed_url(pcfg: &provider::Cfg, tls: &Arc<rustls::ClientConfi
     provider::signed_url_answer(status, &body)
 }
 
-/// `ElevenLabs` with `elevenlabs_session_url`: the system behind ferrosip
-/// (which holds the API key and picks the agent) hands out the signed URL.
-/// Neither the URL nor the answer's body is ever logged.
-pub fn elevenlabs_session_url(cb: &tools::Callback, callid: &str, agent: &str, context: &str) -> Result<String, String> {
+/// The session hook: the system behind ferrosip (which holds the API
+/// keys) hands out this call's credential — `ElevenLabs`: the signed URL,
+/// `OpenAI` and Gemini: a short-lived token. Neither the credential nor the
+/// answer's body is ever logged.
+pub fn session_credential(cb: &tools::Callback, kind: Kind, callid: &str, agent: &str, context: &str) -> Result<String, String> {
     let ts = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs());
-    let body = provider::session_body(agent, callid, context);
+    let body = provider::session_body(kind, agent, callid, context);
     let http = tools::http_request(&cb.url, &cb.secret, ts, &body);
     let (status, body) = tools::post(&cb.url, &cb.tls, cb.timeout, http.as_bytes()).map_err(|e| format!("session hook: {e}"))?;
-    provider::session_answer(status, &body).map_err(|e| format!("session hook: {e}"))
+    provider::session_answer(kind, status, &body).map_err(|e| format!("session hook: {e}"))
 }
 
-/// Open the provider's WebSocket within `connect_timeout` (`ElevenLabs`:
-/// the signed URL first, from `get-signed-url` or the session hook). Err:
-/// why, and the host to log (never a URL: they carry Gemini's key and
-/// `ElevenLabs`' signature).
+/// Open the provider's WebSocket within `connect_timeout` (with the
+/// session hook, its credential first; `ElevenLabs` without it: the signed
+/// URL from `get-signed-url` first). Err: why, and the host to log (never
+/// a URL: they carry Gemini's key or token and `ElevenLabs`' signature).
 fn open_session(call: &Call, cfg: &Config, pcfg: &provider::Cfg, cancelled: &dyn Fn() -> bool) -> Result<wsc::Client, (String, String)> {
     let started = Instant::now();
     let per_call;
@@ -304,17 +305,18 @@ fn open_session(call: &Call, cfg: &Config, pcfg: &provider::Cfg, cancelled: &dyn
         per_call = provider::Cfg { model: call.agent.clone(), ..pcfg.clone() };
         &per_call
     };
-    let url = match call.kind {
-        Kind::ElevenLabs if let Some(cb) = &cfg.elevenlabs_session => {
-            elevenlabs_session_url(cb, &call.callid, &call.agent, &call.context).map_err(|e| (e, cb.url.host.clone()))?
+    let (url, headers) = match (call.kind, cfg.session_hook(call.kind)) {
+        (kind, Some(cb)) => {
+            // The hook's timeout is connect_timeout: it and the WebSocket share it.
+            let cred = session_credential(cb, kind, &call.callid, &call.agent, &call.context).map_err(|e| (e, cb.url.host.clone()))?;
+            provider::token_target(kind, pcfg, &cfg.gemini_token_url, &cred)
         }
-        Kind::ElevenLabs => {
+        (Kind::ElevenLabs, None) => {
             let host = wsc::parse_http_url(&pcfg.url).map_or_default(|u| u.host);
-            elevenlabs_signed_url(pcfg, &cfg.tls, cfg.connect_timeout).map_err(|e| (e, host))?
+            (elevenlabs_signed_url(pcfg, &cfg.tls, cfg.connect_timeout).map_err(|e| (e, host))?, Vec::new())
         }
-        _ => provider::target(call.kind, pcfg).0,
+        (kind, None) => provider::target(kind, pcfg),
     };
-    let headers = provider::target(call.kind, pcfg).1;
     let left = cfg.connect_timeout.saturating_sub(started.elapsed()).max(Duration::from_millis(100));
     wsc::Client::connect(&url, &headers, &cfg.tls, left, cancelled).map_err(|e| (e, wsc::parse_url(&url).map_or_default(|u| u.host)))
 }
@@ -768,20 +770,48 @@ mod tests {
             assert!(req.contains("\r\nContent-Type: application/json\r\n"), "{req}");
             assert!(!req.to_ascii_lowercase().contains("xi-api-key"), "no key from ferrosip");
             let (head, body) = req.split_once("\r\n\r\n").unwrap();
-            assert_eq!(body, r#"{"agent":"agent_7","call":"c1@h","context":"t:42"}"#);
+            assert_eq!(body, r#"{"agent":"agent_7","call":"c1@h","context":"t:42","provider":"elevenlabs"}"#);
             let ts: u64 = head.lines().find_map(|l| l.strip_prefix("X-Hv-Timestamp: ")).unwrap().parse().unwrap();
             let sig = head.lines().find_map(|l| l.strip_prefix("X-Hv-Signature: ")).unwrap();
             assert_eq!(sig, tools::sign(b"hook-secret", ts, body), "HMAC-SHA256(secret, ts.body)");
             let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_secs();
             assert!(now.abs_diff(ts) < 60);
         });
-        let url = elevenlabs_session_url(&hook(u, Duration::from_secs(5)), "c1@h", "agent_7", "t:42").unwrap();
+        let url = session_credential(&hook(u, Duration::from_secs(5)), Kind::ElevenLabs, "c1@h", "agent_7", "t:42").unwrap();
         assert!(url.ends_with("conversation_signature=S"));
 
         let u = hook_once(json_200(r#"{"signed_url":"ws://127.0.0.1:9/x"}"#), |req| {
-            assert!(req.ends_with(r#"{"agent":"","call":"c2","context":""}"#), "{req}");
+            assert!(req.ends_with(r#"{"agent":"","call":"c2","context":"","provider":"elevenlabs"}"#), "{req}");
         });
-        assert_eq!(elevenlabs_session_url(&hook(u, Duration::from_secs(5)), "c2", "", "").unwrap(), "ws://127.0.0.1:9/x");
+        assert_eq!(session_credential(&hook(u, Duration::from_secs(5)), Kind::ElevenLabs, "c2", "", "").unwrap(), "ws://127.0.0.1:9/x");
+    }
+
+    #[test]
+    fn openai_and_gemini_tokens_from_the_session_hook() {
+        let u = hook_once(json_200(r#"{"token":"ek_68a1b2c3"}"#), |req| {
+            assert!(req.starts_with("POST /internal/ai/elevenlabs HTTP/1.1\r\n"), "{req}");
+            assert!(!req.contains("Authorization"), "no key from ferrosip");
+            let (head, body) = req.split_once("\r\n\r\n").unwrap();
+            assert_eq!(body, r#"{"agent":"","call":"oa@h","context":"t:7","provider":"openai"}"#);
+            let ts: u64 = head.lines().find_map(|l| l.strip_prefix("X-Hv-Timestamp: ")).unwrap().parse().unwrap();
+            let sig = head.lines().find_map(|l| l.strip_prefix("X-Hv-Signature: ")).unwrap();
+            assert_eq!(sig, tools::sign(b"hook-secret", ts, body), "HMAC-SHA256(secret, ts.body)");
+        });
+        assert_eq!(session_credential(&hook(u, Duration::from_secs(5)), Kind::OpenAi, "oa@h", "", "t:7").unwrap(), "ek_68a1b2c3");
+
+        let u = hook_once(json_200(r#"{"token":"auth_tokens/abc+/="}"#), |req| {
+            assert!(req.ends_with(r#"{"agent":"","call":"gm","context":"","provider":"gemini"}"#), "{req}");
+        });
+        assert_eq!(session_credential(&hook(u, Duration::from_secs(5)), Kind::Gemini, "gm", "", "").unwrap(), "auth_tokens/abc+/=");
+
+        for (answer, want) in [
+            (json_200(r#"{"signed_url":"wss://h/x"}"#), "session hook: HTTP 200, no token"),
+            (json_200(r#"{"token":""}"#), "session hook: HTTP 200, token is empty, too long or not printable ASCII"),
+            ("HTTP/1.1 500 Oops\r\nContent-Length: 16\r\n\r\n{\"token\":\"ek_x\"}".to_string(), "session hook: HTTP 500"),
+        ] {
+            let u = hook_once(answer, |_| {});
+            assert_eq!(session_credential(&hook(u, Duration::from_secs(5)), Kind::OpenAi, "c", "", "").unwrap_err(), want);
+        }
     }
 
     #[test]
@@ -795,16 +825,19 @@ mod tests {
         ];
         for (answer, want) in cases {
             let u = hook_once(answer, |_| {});
-            assert_eq!(elevenlabs_session_url(&hook(u, Duration::from_secs(5)), "c", "", "").unwrap_err(), want);
+            assert_eq!(session_credential(&hook(u, Duration::from_secs(5)), Kind::ElevenLabs, "c", "", "").unwrap_err(), want);
         }
         let started = Instant::now();
         let u = hook_once(String::new(), |_| {});
-        let e = elevenlabs_session_url(&hook(u, Duration::from_millis(300)), "c", "", "").unwrap_err();
+        let e = session_credential(&hook(u, Duration::from_millis(300)), Kind::OpenAi, "c", "", "").unwrap_err();
         assert_eq!(e, "session hook: timed out");
         assert!(started.elapsed() < Duration::from_secs(2));
         let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
         let u = crate::wsc::parse_http_url(&format!("http://127.0.0.1:{port}/s")).unwrap();
-        assert!(elevenlabs_session_url(&hook(u, Duration::from_secs(1)), "c", "", "").unwrap_err().starts_with("session hook: "), "nothing listening");
+        assert!(
+            session_credential(&hook(u, Duration::from_secs(1)), Kind::Gemini, "c", "", "").unwrap_err().starts_with("session hook: "),
+            "nothing listening"
+        );
     }
 
     #[test]
