@@ -118,6 +118,25 @@ pub fn signed_url_answer(status: u16, body: &[u8]) -> Result<String, String> {
     Ok(url.to_string())
 }
 
+/// The session hook's request body: `{"agent", "call", "context"}`
+/// (`agent`: the call's agent argument, "" when it gave none).
+pub fn session_body(agent: &str, call: &str, context: &str) -> String {
+    json!({"agent": agent, "call": call, "context": context}).to_string()
+}
+
+/// The session hook's answer: a 200 with `{"signed_url": "wss://…"}`.
+/// Errors name the status only: the body is the hook's, and a signed URL
+/// is never logged.
+pub fn session_answer(status: u16, body: &[u8]) -> Result<String, String> {
+    if status != 200 {
+        return Err(format!("HTTP {status}"));
+    }
+    let v: Value = serde_json::from_slice(body).map_err(|_| "HTTP 200, not JSON")?;
+    let url = v.get("signed_url").and_then(Value::as_str).ok_or("HTTP 200, no signed_url")?;
+    wsc::parse_url(url).map_err(|_| "HTTP 200, signed_url is not a ws:// or wss:// URL")?;
+    Ok(url.to_string())
+}
+
 /// An `ElevenLabs` audio format: µ-law at 8 kHz, or 16-bit PCM at a rate.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Format {
@@ -1092,6 +1111,29 @@ mod tests {
         );
         assert_eq!(feed(&mut s, &meta), [Action::Ready]);
         s
+    }
+
+    #[test]
+    fn elevenlabs_session_hook_body_and_answer() {
+        assert_eq!(session_body("", "c1@h", "t:42"), r#"{"agent":"","call":"c1@h","context":"t:42"}"#);
+        assert_eq!(session_body("agent_7", "a\"b", ""), r#"{"agent":"agent_7","call":"a\"b","context":""}"#);
+        let ok = br#"{"signed_url":"wss://api.elevenlabs.io/v1/convai/conversation?agent_id=a&conversation_signature=S"}"#;
+        assert!(session_answer(200, ok).unwrap().ends_with("conversation_signature=S"));
+        assert_eq!(session_answer(200, br#"{"signed_url":"ws://127.0.0.1:9/x"}"#).unwrap(), "ws://127.0.0.1:9/x");
+        let cases: &[(u16, &[u8], &str)] = &[
+            (500, br#"{"signed_url":"wss://h/x"}"#, "HTTP 500"),
+            (404, b"secret detail", "HTTP 404"),
+            (200, b"oops", "HTTP 200, not JSON"),
+            (200, b"{}", "HTTP 200, no signed_url"),
+            (200, br#"{"signed_url":42}"#, "HTTP 200, no signed_url"),
+            (200, br#"{"signed_url":"https://h/x?sig=S"}"#, "HTTP 200, signed_url is not a ws:// or wss:// URL"),
+            (200, br#"{"signed_url":""}"#, "HTTP 200, signed_url is not a ws:// or wss:// URL"),
+        ];
+        for &(status, body, want) in cases {
+            let e = session_answer(status, body).unwrap_err();
+            assert_eq!(e, want);
+            assert!(!e.contains("sig=S") && !e.contains("secret"), "never the body: {e}");
+        }
     }
 
     #[test]
