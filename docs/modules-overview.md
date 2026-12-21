@@ -468,7 +468,7 @@ route main(msg: Request) {
         exit
     }
     if msg.method == INVITE && msg.ruri.user == "ai" {
-        ai.answer("openai", msg.headers["X-AI-Prompt"])   // or "gemini"; optional voice
+        ai.answer("openai", msg.headers["X-AI-Prompt"])   // or "gemini"; optional voice, tools, context
     }
     …
 }

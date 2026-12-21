@@ -28,6 +28,7 @@ mod call;
 mod provider;
 mod rtp;
 mod sdp;
+mod tools;
 mod ua;
 mod wsc;
 
@@ -62,6 +63,8 @@ pub struct Config {
     pub end_call_tool: bool,
     pub rtp_latch: bool,
     pub tls: Arc<rustls::ClientConfig>,
+    /// Where calls to the company's tools go (None: `tools_url` unset).
+    pub tools: Option<Arc<tools::Callback>>,
 }
 
 pub struct Inner {
@@ -152,6 +155,10 @@ const PARAMS: &[&str] = &[
     "end_call_tool",
     "rtp_latch",
     "tls_ca_file",
+    "tools_url",
+    "tools_secret",
+    "tools_secret_file",
+    "tools_timeout",
 ];
 
 impl Module for Ai {
@@ -160,10 +167,16 @@ impl Module for Ai {
             ArgTy::{Enum, Str},
             Ret, arg, ctx, opt, sig,
         };
-        const ANSWER: &[Param] = &[arg("provider", Enum(&["openai", "gemini"])), arg("prompt", Str), opt("voice", Str)];
+        const ANSWER: &[Param] = &[arg("provider", Enum(&["openai", "gemini"])), arg("prompt", Str), opt("voice", Str), opt("tools", Str), opt("context", Str)];
         Some(vec![
-            sig("ai_answer", "answer", ANSWER, Ret::Action, "Answer the INVITE with a voice AI agent (prompt: instructions; \"b64:…\" for base64)")
-                .allowed(ctx::REQUEST),
+            sig(
+                "ai_answer",
+                "answer",
+                ANSWER,
+                Ret::Action,
+                "Answer the INVITE with a voice AI agent (prompt: instructions; \"b64:…\" for base64; tools: JSON functions answered by tools_url)",
+            )
+            .allowed(ctx::REQUEST),
             sig("ai_dialog", "dialog", &[], Ret::Bool, "Handle a request within a call the AI answered (true: handled, it's replied)").allowed(ctx::REQUEST),
         ])
     }
@@ -192,7 +205,11 @@ impl Module for Ai {
             p("prompt_max", UINT, "16384", "Longest prompt (bytes)"),
             p("end_call_tool", Ty::Bool, "true", "Offer the model an end_call function"),
             p("rtp_latch", Ty::Bool, "true", "Send RTP where the caller's comes from"),
-            p("tls_ca_file", Ty::Str, "", "PEM CAs for wss:// (default: Mozilla roots)"),
+            p("tls_ca_file", Ty::Str, "", "PEM CAs for wss:// and https:// (default: Mozilla roots)"),
+            p("tools_url", Ty::Str, "", "http(s) URL that answers the company's tool calls (empty: tools off)"),
+            p("tools_secret", Ty::Str, "$FERROSIP_AI_TOOLS_SECRET", "HMAC key for tool requests (prefer tools_secret_file)"),
+            p("tools_secret_file", Ty::Str, "", "File with the tools HMAC key"),
+            p("tools_timeout", Ty::Duration(Unit::Ms), "8s", "Time for one tool request (at most 30s)"),
         ])
     }
 
@@ -233,19 +250,19 @@ impl Module for Ai {
             "ai",
             "ai_answer",
             |a: &[Arg]| {
-                let (provider, prompt, voice) = match a {
-                    [p, q] => (p, q, None),
-                    [p, q, v] => (p, q, Some(v)),
-                    _ => return Err("ai_answer(provider, prompt [, voice])".into()),
+                let (provider, prompt, rest) = match a {
+                    [p, q, rest @ ..] if rest.len() <= 3 => (p, q, rest),
+                    _ => return Err("ai_answer(provider, prompt [, voice [, tools [, context]]])".into()),
                 };
-                let voice = voice.map(Arg::dyn_str).transpose()?;
-                Ok((provider.dyn_str()?, prompt.dyn_str()?, voice))
+                let rest = rest.iter().map(Arg::dyn_str).collect::<Result<Vec<_>, _>>()?;
+                Ok((provider.dyn_str()?, prompt.dyn_str()?, rest))
             },
-            move |ctx: &mut Ctx<'_, '_>, (p, prompt, voice): &(DynStr, DynStr, Option<DynStr>)| {
+            move |ctx: &mut Ctx<'_, '_>, (p, prompt, rest): &(DynStr, DynStr, Vec<DynStr>)| {
                 let p = p.eval(ctx).into_owned();
                 let prompt = prompt.eval(ctx).into_owned();
-                let voice = voice.as_ref().map_or_default(|v| v.eval(ctx).into_owned());
-                answer(&i, ctx, &p, &prompt, &voice)
+                let mut opt = rest.iter().map(|v| v.eval(ctx).into_owned());
+                let (voice, tools, context) = (opt.next().unwrap_or_default(), opt.next().unwrap_or_default(), opt.next().unwrap_or_default());
+                answer(&i, ctx, &p, &prompt, &voice, &tools, &context)
             },
         );
         let i = inner.clone();
@@ -350,6 +367,27 @@ fn config(p: &HashMap<String, String>) -> Result<Config, String> {
         (Ok(lo @ 1024..=65534), Ok(hi)) if hi >= lo => (lo, hi),
         _ => return Err("ai: rtp_port_min..rtp_port_max must be a range within 1024..65535".into()),
     };
+    let tools = match get("tools_url").map(|u| u.trim().to_string()).filter(|u| !u.is_empty()) {
+        None => None,
+        Some(u) => {
+            let url = wsc::parse_http_url(&u).map_err(|e| format!("ai: tools_url {e}"))?;
+            let secret = match get("tools_secret_file") {
+                Some(path) => std::fs::read_to_string(&path).map_err(|e| format!("ai: tools_secret_file {path}: {e}"))?,
+                None => get("tools_secret").or_else(|| std::env::var("FERROSIP_AI_TOOLS_SECRET").ok()).unwrap_or_default(),
+            };
+            let secret = secret.trim().as_bytes().to_vec();
+            if secret.is_empty() {
+                return Err("ai: tools_url needs tools_secret, tools_secret_file or FERROSIP_AI_TOOLS_SECRET (requests are signed)".into());
+            }
+            let ms = num("tools_timeout", u64::try_from(tools::DEFAULT_TIMEOUT.as_millis()).unwrap_or(8000))?;
+            let timeout = Duration::from_millis(ms.max(100));
+            if timeout > tools::MAX_TIMEOUT {
+                return Err("ai: tools_timeout must be at most 30s".into());
+            }
+            Some((url, secret, timeout))
+        }
+    };
+    let tls = wsc::tls_config(get("tls_ca_file").as_deref()).map_err(|e| format!("ai: tls_ca_file {e}"))?;
     let first_message = get("first_message").unwrap_or_else(|| "(The phone call has just been connected. Greet the caller.)".into());
     Ok(Config {
         openai,
@@ -367,7 +405,8 @@ fn config(p: &HashMap<String, String>) -> Result<Config, String> {
         prompt_max: usize::try_from(num("prompt_max", 16384)?).unwrap_or(usize::MAX),
         end_call_tool: num("end_call_tool", 1)? != 0,
         rtp_latch: num("rtp_latch", 1)? != 0,
-        tls: wsc::tls_config(get("tls_ca_file").as_deref()).map_err(|e| format!("ai: tls_ca_file {e}"))?,
+        tls: tls.clone(),
+        tools: tools.map(|(url, secret, timeout)| Arc::new(tools::Callback { url, secret, timeout, tls })),
     })
 }
 
@@ -431,7 +470,27 @@ fn bind_rtp(inner: &Inner, v6: bool) -> Option<UdpSocket> {
     None
 }
 
-fn answer(inner: &Arc<Inner>, ctx: &mut Ctx<'_, '_>, provider: &str, prompt: &str, voice: &str) -> i32 {
+/// The tools a call declared, or none (with a warning) when they can't be
+/// used: tools off, a bad list, or a context too long.
+fn call_tools(enabled: bool, callid: &str, tools: &str, context: &str) -> Vec<tools::Tool> {
+    if tools.trim().is_empty() {
+        return Vec::new();
+    }
+    let why = if !enabled {
+        "tools_url is not set".to_string()
+    } else if context.len() > tools::MAX_CONTEXT {
+        format!("context longer than {} bytes", tools::MAX_CONTEXT)
+    } else {
+        match tools::parse(tools) {
+            Ok(t) => return t,
+            Err(e) => e,
+        }
+    };
+    sip_core::elog!("ai: call {callid}: tools ignored ({why}); only end_call is offered");
+    Vec::new()
+}
+
+fn answer(inner: &Arc<Inner>, ctx: &mut Ctx<'_, '_>, provider: &str, prompt: &str, voice: &str, tools: &str, context: &str) -> i32 {
     if ctx.msg.method() != Some(Method::Invite) || ctx.msg.parse_headers(HdrFlags::EOH).is_err() {
         return -1;
     }
@@ -486,6 +545,7 @@ fn answer(inner: &Arc<Inner>, ctx: &mut Ctx<'_, '_>, provider: &str, prompt: &st
         let _ = ctx.reply_with(400, "Bad Request", &warn("prompt too long"));
         return -1;
     }
+    let tools = call_tools(inner.cfg.tools.is_some(), &callid, tools, context);
     let body = String::from_utf8_lossy(&ctx.body()).into_owned();
     let offer = match sdp::parse_offer(&body) {
         Ok(o) => o,
@@ -531,6 +591,8 @@ fn answer(inner: &Arc<Inner>, ctx: &mut Ctx<'_, '_>, provider: &str, prompt: &st
         local,
         prompt,
         voice: voice.to_string(),
+        tool_context: if tools.is_empty() { String::new() } else { context.to_string() },
+        tools,
         session_id: SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs()),
         started: Instant::now(),
         created: SystemTime::now(),
@@ -661,6 +723,50 @@ mod tests {
         }
         assert_eq!(warn("busy"), b"Warning: 399 ferrosip \"busy\"\r\n");
         assert_eq!(text(b"  a b \r\n"), "a b");
+    }
+
+    #[test]
+    fn tools_config() {
+        let cfg = |pairs: &[(&str, &str)]| config(&pairs.iter().map(|(k, v)| ((*k).to_string(), (*v).to_string())).collect());
+        assert!(cfg(&[]).unwrap().tools.is_none(), "off by default");
+        assert!(cfg(&[("tools_url", " ")]).unwrap().tools.is_none());
+        let c = cfg(&[("tools_url", "https://hv.example/internal/ai/tools"), ("tools_secret", " s3 ")]).unwrap();
+        let t = c.tools.unwrap();
+        assert_eq!((t.url.host.as_str(), t.url.port, t.url.tls, t.url.path.as_str()), ("hv.example", 443, true, "/internal/ai/tools"));
+        assert_eq!((t.secret.as_slice(), t.timeout), (&b"s3"[..], Duration::from_secs(8)));
+        let c = cfg(&[("tools_url", "http://127.0.0.1:8080/t"), ("tools_secret", "s"), ("tools_timeout", "30000")]).unwrap();
+        assert_eq!(c.tools.unwrap().timeout, Duration::from_secs(30));
+        let c = cfg(&[("tools_url", "http://h/"), ("tools_secret", "s"), ("tools_timeout", "1")]).unwrap();
+        assert_eq!(c.tools.unwrap().timeout, Duration::from_millis(100), "lower bound");
+        let dir = std::env::temp_dir().join(format!("ferrosip-ai-tools-{}", std::process::id()));
+        std::fs::write(&dir, "from-file\n").unwrap();
+        let c = cfg(&[("tools_url", "http://h/"), ("tools_secret", "ignored"), ("tools_secret_file", dir.to_str().unwrap())]).unwrap();
+        assert_eq!(c.tools.unwrap().secret, b"from-file");
+        let _ = std::fs::remove_file(&dir);
+        for bad in [
+            vec![("tools_url", "ftp://h/"), ("tools_secret", "s")],
+            vec![("tools_url", "wss://h/"), ("tools_secret", "s")],
+            vec![("tools_url", "http://h/"), ("tools_secret", "s"), ("tools_timeout", "30001")],
+            vec![("tools_url", "http://h/"), ("tools_secret", "s"), ("tools_timeout", "x")],
+            vec![("tools_url", "http://h/"), ("tools_secret_file", "/nonexistent/secret")],
+        ] {
+            assert!(cfg(&bad).is_err(), "{bad:?}");
+        }
+        if std::env::var_os("FERROSIP_AI_TOOLS_SECRET").is_none() {
+            assert!(cfg(&[("tools_url", "http://h/")]).is_err(), "unsigned requests are refused");
+        }
+    }
+
+    #[test]
+    fn declared_tools_or_none() {
+        let list = r#"[{"name":"find_order"}]"#;
+        assert_eq!(call_tools(true, "c", list, "ctx").len(), 1);
+        assert_eq!(call_tools(true, "c", list, &"x".repeat(512)).len(), 1);
+        assert!(call_tools(true, "c", "", "ctx").is_empty());
+        assert!(call_tools(false, "c", list, "ctx").is_empty(), "tools_url unset");
+        assert!(call_tools(true, "c", list, &"x".repeat(513)).is_empty(), "context too long");
+        assert!(call_tools(true, "c", "[{\"name\":\"end_call\"}]", "").is_empty(), "reserved name");
+        assert!(call_tools(true, "c", "{oops", "").is_empty());
     }
 
     #[test]

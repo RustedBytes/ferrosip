@@ -31,7 +31,7 @@ Each function is `namespace.name(…)`; the namespace is the module's ferrosip n
 
 | function | returns | where | calls | |
 |---|---|---|---|---|
-| `answer(provider: "openai"\|"gemini", prompt: Str, voice?: Str)` | Action | route | `ai_answer(…)` (ai) | Answer the INVITE with a voice AI agent (prompt: instructions; "b64:…" for base64) |
+| `answer(provider: "openai"\|"gemini", prompt: Str, voice?: Str, tools?: Str, context?: Str)` | Action | route | `ai_answer(…)` (ai) | Answer the INVITE with a voice AI agent (prompt: instructions; "b64:…" for base64; tools: JSON functions answered by tools_url) |
 | `dialog()` | Bool | route | `ai_dialog(…)` (ai) | Handle a request within a call the AI answered (true: handled, it's replied) |
 
 ## aliases

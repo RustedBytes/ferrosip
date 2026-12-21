@@ -25,12 +25,21 @@ pub struct Url {
 }
 
 pub fn parse_url(s: &str) -> Result<Url, String> {
-    let (tls, rest) = if let Some(r) = s.strip_prefix("wss://") {
+    parse_scheme(s, "wss://", "ws://")
+}
+
+/// An `http://` or `https://` URL (the tools callback), split the same way.
+pub fn parse_http_url(s: &str) -> Result<Url, String> {
+    parse_scheme(s, "https://", "http://")
+}
+
+fn parse_scheme(s: &str, secure: &str, plain: &str) -> Result<Url, String> {
+    let (tls, rest) = if let Some(r) = s.strip_prefix(secure) {
         (true, r)
-    } else if let Some(r) = s.strip_prefix("ws://") {
+    } else if let Some(r) = s.strip_prefix(plain) {
         (false, r)
     } else {
-        return Err(format!("{s:?}: not a ws:// or wss:// URL"));
+        return Err(format!("{s:?}: not a {plain} or {secure} URL"));
     };
     let (hostport, path) = match rest.find(['/', '?']).map(|i| rest.split_at(i)) {
         Some((hp, p)) if p.starts_with('/') => (hp, p.to_string()),
@@ -85,13 +94,14 @@ pub fn tls_config(ca_file: Option<&str>) -> Result<Arc<ClientConfig>, String> {
     ))
 }
 
-enum Stream {
+/// A TCP or TLS connection (the WebSocket's, or one tools callback's).
+pub enum Stream {
     Plain(TcpStream),
     Tls(Box<StreamOwned<ClientConnection, TcpStream>>),
 }
 
 impl Stream {
-    fn tcp(&self) -> &TcpStream {
+    pub fn tcp(&self) -> &TcpStream {
         match self {
             Stream::Plain(s) => s,
             Stream::Tls(s) => &s.sock,
@@ -139,8 +149,41 @@ pub struct Client {
     rng: SystemRandom,
 }
 
-fn would_block(e: &io::Error) -> bool {
+pub fn would_block(e: &io::Error) -> bool {
     matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut)
+}
+
+/// Open TCP to `u` (each resolved address in turn, all before `deadline`),
+/// with TLS on top for wss:// / https://. Reads time out after 50 ms so
+/// callers can check their deadline; the TLS handshake runs inside the
+/// first write.
+pub fn open(u: &Url, tls: &Arc<ClientConfig>, deadline: Instant) -> Result<Stream, String> {
+    let addrs: Vec<_> = (u.host.as_str(), u.port).to_socket_addrs().map_err(|e| format!("{}: {e}", u.host))?.collect();
+    let mut last = format!("{}: no address", u.host);
+    let mut tcp = None;
+    for a in addrs {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        match TcpStream::connect_timeout(&a, left) {
+            Ok(s) => {
+                tcp = Some(s);
+                break;
+            }
+            Err(e) => last = format!("{a}: {e}"),
+        }
+    }
+    let tcp = tcp.ok_or(last)?;
+    let _ = tcp.set_nodelay(true);
+    tcp.set_read_timeout(Some(Duration::from_millis(50))).map_err(|e| e.to_string())?;
+    if u.tls {
+        let name = ServerName::try_from(u.host.clone()).map_err(|e| format!("{}: {e}", u.host))?;
+        let conn = ClientConnection::new(tls.clone(), name).map_err(|e| e.to_string())?;
+        Ok(Stream::Tls(Box::new(StreamOwned::new(conn, tcp))))
+    } else {
+        Ok(Stream::Plain(tcp))
+    }
 }
 
 impl Client {
@@ -149,32 +192,7 @@ impl Client {
     pub fn connect(url: &str, headers: &[(&str, String)], tls: &Arc<ClientConfig>, timeout: Duration, cancelled: &dyn Fn() -> bool) -> Result<Self, String> {
         let u = parse_url(url)?;
         let deadline = Instant::now().checked_add(timeout).ok_or("connect timeout out of range")?;
-        let addrs: Vec<_> = (u.host.as_str(), u.port).to_socket_addrs().map_err(|e| format!("{}: {e}", u.host))?.collect();
-        let mut last = format!("{}: no address", u.host);
-        let mut tcp = None;
-        for a in addrs {
-            let left = deadline.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                break;
-            }
-            match TcpStream::connect_timeout(&a, left) {
-                Ok(s) => {
-                    tcp = Some(s);
-                    break;
-                }
-                Err(e) => last = format!("{a}: {e}"),
-            }
-        }
-        let tcp = tcp.ok_or(last)?;
-        let _ = tcp.set_nodelay(true);
-        tcp.set_read_timeout(Some(Duration::from_millis(50))).map_err(|e| e.to_string())?;
-        let mut s = if u.tls {
-            let name = ServerName::try_from(u.host.clone()).map_err(|e| format!("{}: {e}", u.host))?;
-            let conn = ClientConnection::new(tls.clone(), name).map_err(|e| e.to_string())?;
-            Stream::Tls(Box::new(StreamOwned::new(conn, tcp)))
-        } else {
-            Stream::Plain(tcp)
-        };
+        let mut s = open(&u, tls, deadline)?;
         let rng = SystemRandom::new();
         let mut nonce = [0u8; 16];
         rng.fill(&mut nonce).map_err(|_| "no randomness")?;
@@ -354,11 +372,17 @@ impl Client {
     }
 }
 
+/// The Host header's value: an IPv6 literal in brackets, the scheme's
+/// default port left out.
+pub fn host_header(u: &Url) -> String {
+    let host = if u.host.contains(':') { format!("[{}]", u.host) } else { u.host.clone() };
+    if (u.tls && u.port == 443) || (!u.tls && u.port == 80) { host } else { format!("{host}:{}", u.port) }
+}
+
 /// The upgrade request (RFC 6455 §4.1). The Host header brackets an IPv6
 /// literal and leaves out the scheme's default port.
 fn handshake(u: &Url, key: &str, headers: &[(&str, String)]) -> String {
-    let host = if u.host.contains(':') { format!("[{}]", u.host) } else { u.host.clone() };
-    let host = if (u.tls && u.port == 443) || (!u.tls && u.port == 80) { host } else { format!("{host}:{}", u.port) };
+    let host = host_header(u);
     let mut req = format!(
         "GET {} HTTP/1.1\r\nHost: {host}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\nUser-Agent: ferrosip\r\n",
         u.path

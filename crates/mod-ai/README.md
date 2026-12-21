@@ -51,11 +51,11 @@ An assistant that follows that prompt answers it.
 
 ## Functions
 
-In [`.fsr`](../../docs/glossary.md#fsr): `ai.answer(provider, prompt[, voice])`
-and `ai.dialog()`. In a Kamailio-style [`.cfg`](../../docs/glossary.md#cfg):
+In [`.fsr`](../../docs/glossary.md#fsr):
+`ai.answer(provider, prompt[, voice[, tools[, context]]])` and `ai.dialog()`. In a Kamailio-style [`.cfg`](../../docs/glossary.md#cfg):
 `ai_answer()` and `ai_dialog()`.
 
-**`ai_answer(provider, prompt [, voice])`**: answers an
+**`ai_answer(provider, prompt [, voice [, tools [, context]]])`**: answers an
 [initial](../../docs/glossary.md#initial-request)
 [INVITE](../../docs/glossary.md#invite) with the AI. Every argument may
 contain variables.
@@ -65,7 +65,14 @@ contain variables.
   - A header can't carry line breaks. So a value that starts with `b64:` is
     base64-decoded first: `X-AI-Prompt: b64:TGluZSBvbmUKTGluZSB0d28=`.
   - An empty prompt uses `default_prompt`.
-- `voice`: overrides the provider's default voice for this call.
+- `voice`: overrides the provider's default voice for this call (`""`:
+  the default).
+- `tools`: the company's own functions for this call, offered to the
+  model next to `end_call` (see [Tools](#tools)). `""` or a JSON array
+  `[{"name", "description", "parameters"}]`; `b64:…` is base64, as for the
+  prompt.
+- `context`: an opaque string (at most 512 bytes) sent back with each tool
+  call, so the system answering it knows the company and the call.
 
 The function sends `100 Trying` and opens the provider session. Then it
 answers `200 OK` with an [SDP](../../docs/glossary.md#sdp) answer. It
@@ -124,6 +131,8 @@ Via sent-by (`lenient_matching`). The module no longer needs `tm`.
   - The caller's BYE closes the provider session.
   - The model can hang up. It is given an `end_call` function, and ferrosip
     sends BYE once the goodbye has played.
+  - Other functions the routing declares are answered over HTTP (see
+    [Tools](#tools)).
   - ferrosip also sends BYE when:
     - the provider closes the session;
     - no RTP arrives for `rtp_timeout`;
@@ -131,6 +140,79 @@ Via sent-by (`lenient_matching`). The module no longer needs `tm`.
     - no ACK arrives for the 200 within 32 s;
     - ferrosip shuts down.
 - **One thread per call** runs the RTP and the WebSocket.
+
+## Tools
+
+The routing can give each call its own functions, on top of `end_call`:
+look up an order, book a visit, check a balance. ferrosip doesn't run them.
+It declares them to the model and, when the model calls one, asks
+`tools_url` for the result. The system behind `tools_url` (a PBX, an MCP
+client) holds any credentials the tools need. Both providers work the same
+way.
+
+```rust
+ai.answer("openai", prompt, "", tools_json, "tenant=42")
+```
+
+**Declaring.** `tools` is a JSON array, each entry:
+
+| Field | Required | |
+|---|---|---|
+| `name` | yes | `^[A-Za-z0-9_-]{1,64}$`; not `end_call` |
+| `description` | no | What it does and when to use it (the model reads it) |
+| `parameters` | no | A JSON Schema object; default `{"type":"object","properties":{}}`. Gemini takes an OpenAPI subset of JSON Schema: it gets the schema as given |
+
+The whole list is ignored, with a log line, and the call goes on with
+`end_call` only, when: it is not valid JSON, it has more than 32 tools or a
+duplicate or bad name, it is over 64 KiB, `context` is over 512 bytes, or
+`tools_url` is not set.
+
+**The callback.** When the model calls a declared tool, ferrosip sends:
+
+```http
+POST /your/path HTTP/1.1
+Content-Type: application/json
+X-Hv-Timestamp: 1766300000
+X-Hv-Signature: 3f1c…(64 hex digits)
+Connection: close
+
+{"arguments":{"order":"A-1"},"call":"07d52306a5a36edb","context":"tenant=42","name":"find_order"}
+```
+
+- `call`: the AI call's id as ferrosip logs it (the SIP Call-ID).
+- `arguments`: always an object. OpenAI sends them as a JSON string, which
+  is parsed; anything unparsable becomes `{}`.
+- `X-Hv-Signature`: lowercase hex HMAC-SHA256 with `tools_secret` over
+  `<X-Hv-Timestamp>.<body>` (the exact bytes sent).
+
+Answer `200` with `{"result": <any JSON>}`. The result goes to the model:
+OpenAI gets a `function_call_output` item and a `response.create`, so it
+speaks the answer (if a response is still running, the `response.create`
+waits for its `response.done`: OpenAI runs one at a time); Gemini a
+`toolResponse`. Anything else — another status,
+a body that is not JSON or has no `result`, more than 64 KiB, no answer
+within `tools_timeout`, no connection — gives the model
+`{"error": "the tool is unavailable"}`.
+
+- The call doesn't wait: audio flows both ways while a request runs (each
+  on its own thread). A result for a call that has ended is dropped.
+- At most 4 requests run per call. A fifth call gets the error at once.
+- Each function call id is answered once.
+- `end_call` works as before. A name that was not declared gets
+  `unknown function`.
+
+**Security.**
+
+- Check the signature, and that the timestamp is recent (say within 5
+  minutes), before running anything: the signed timestamp stops a captured
+  request being replayed later.
+- `tools_url` needs a secret: ferrosip refuses to start without one.
+- Prefer `https://`. Its certificate is checked against the Mozilla roots
+  or `tls_ca_file`.
+- Arguments and results can carry customer data, so ferrosip never logs
+  them: only the tool's name, the status and how long it took.
+- The model chooses the arguments, from what the caller says. Treat them as
+  untrusted input, like a form field.
 
 ## Parameters
 
@@ -155,7 +237,10 @@ Via sent-by (`lenient_matching`). The module no longer needs `tm`.
 | `prompt_max` | 16384 | Longest prompt accepted (bytes, after base64) |
 | `end_call_tool` | 1 | Offer the model the `end_call` function |
 | `rtp_latch` | 1 | Send RTP to where the caller's RTP comes from |
-| `tls_ca_file` | Mozilla roots | PEM CAs for `wss://` (a self-hosted gateway or a private CA) |
+| `tls_ca_file` | Mozilla roots | PEM CAs for `wss://` and `https://` (a self-hosted gateway or a private CA) |
+| `tools_url` | (empty: tools off) | `http://` or `https://` URL that answers tool calls ([Tools](#tools)) |
+| `tools_secret` / `tools_secret_file` | `$FERROSIP_AI_TOOLS_SECRET` | HMAC-SHA256 key for tool requests (the file is read at startup). Required with `tools_url` |
+| `tools_timeout` | 8000 | ms for one tool request: connection, TLS and the answer. At most 30000 |
 
 Model names and voices change often. They are parameters, so new ones need
 no rebuild.
@@ -174,7 +259,8 @@ no rebuild.
 
   Calls refused before ferrosip tries the provider (488, 486, 400, 500) are
   not listed. They keep their `Warning:` header and log line.
-- Both lists include each call's prompt (and voice override).
+- Both lists include each call's prompt (and voice override, and the names
+  of its tools).
 - The [web UI](../../docs/glossary.md#web-ui) (`[modules.webui]`) shows
   them under **Calls → AI calls**: tiles, calls in progress, and recently
   ended calls. The tables show a preview of the prompt. The call's details
@@ -218,6 +304,9 @@ with a private CA. It covers:
 - retransmissions and `ai.list`;
 - BYE in both directions;
 - `end_call`, a provider drop and the RTP timeout;
+- company tools: the declaration, the signed POST to a local `tools_url`,
+  audio flowing while it runs, the result and the error sent back, and a
+  log free of arguments and results;
 - CANCEL while connecting, a 401 from the provider, and the codec, SRTP and
   provider-name refusals.
 

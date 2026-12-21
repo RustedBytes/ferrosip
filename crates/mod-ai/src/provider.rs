@@ -9,6 +9,7 @@
 //!   24 kHz PCM down (the rate is read from each chunk's MIME type).
 
 use crate::audio::{self, Codec, Resampler};
+use crate::tools::{self, Tool};
 use serde_json::{Value, json};
 use sip_transport::ws::base64;
 
@@ -52,9 +53,11 @@ pub struct Setup<'a> {
     pub first_message: &'a str,
     /// Offer an `end_call` function the model can use to hang up.
     pub end_call_tool: bool,
+    /// The company's own functions (answered through `tools_url`).
+    pub tools: &'a [Tool],
 }
 
-const END_CALL: &str = "end_call";
+pub const END_CALL: &str = "end_call";
 const END_CALL_HELP: &str = "Hang up the phone call. Use it after saying goodbye, when the caller is done or asks to end the call.";
 
 /// The WebSocket URL and headers to open a session.
@@ -80,6 +83,8 @@ pub enum Action {
     Hangup,
     /// Send this to the provider.
     Send(String),
+    /// The model called a declared tool: run it, then `tool_output`.
+    Tool(tools::Request),
     /// Ready for audio (Gemini: after `setupComplete`).
     Ready,
     Log(String),
@@ -94,6 +99,12 @@ pub struct Session {
     up: Option<Resampler>,
     down: Option<(u32, Resampler)>,
     seen_calls: Vec<String>,
+    /// Names of the declared tools.
+    tools: Vec<String>,
+    /// `OpenAI`: a response is being generated (one at a time), and a
+    /// `response.create` waits for it to finish.
+    responding: bool,
+    create_pending: bool,
 }
 
 impl Session {
@@ -106,12 +117,16 @@ impl Session {
             up: (kind == Kind::Gemini).then(|| Resampler::new(8000, 16000)).flatten(),
             down: None,
             seen_calls: Vec::new(),
+            tools: Vec::new(),
+            responding: false,
+            create_pending: false,
         }
     }
 
     /// Messages to send right after the WebSocket opens.
     pub fn setup(&mut self, cfg: &Cfg, s: &Setup<'_>) -> Vec<String> {
         let voice = if s.voice.is_empty() { cfg.voice.as_str() } else { s.voice };
+        self.tools = s.tools.iter().map(|t| t.name.clone()).collect();
         match self.kind {
             Kind::OpenAi => {
                 let mut session = json!({
@@ -124,19 +139,23 @@ impl Session {
                         "output": {"format": {"type": "audio/pcmu"}, "voice": voice},
                     },
                 });
-                if s.end_call_tool
+                let mut functions = Vec::new();
+                if s.end_call_tool {
+                    functions
+                        .push(json!({"type": "function", "name": END_CALL, "description": END_CALL_HELP, "parameters": {"type": "object", "properties": {}}}));
+                }
+                functions.extend(s.tools.iter().map(|t| json!({"type": "function", "name": t.name, "description": t.description, "parameters": t.parameters})));
+                if !functions.is_empty()
                     && let Some(o) = session.as_object_mut()
                 {
-                    o.insert(
-                        "tools".into(),
-                        json!([{"type": "function", "name": END_CALL, "description": END_CALL_HELP, "parameters": {"type": "object", "properties": {}}}]),
-                    );
+                    o.insert("tools".into(), Value::Array(functions));
                     o.insert("tool_choice".into(), json!("auto"));
                 }
                 let mut v = vec![json!({"type": "session.update", "session": session}).to_string()];
                 if !s.first_message.is_empty() {
                     v.push(json!({"type": "conversation.item.create", "item": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": s.first_message}]}}).to_string());
                     v.push(json!({"type": "response.create"}).to_string());
+                    self.responding = true;
                 }
                 v
             }
@@ -150,10 +169,16 @@ impl Session {
                     },
                     "systemInstruction": {"parts": [{"text": s.prompt}]},
                 });
-                if s.end_call_tool
+                let mut functions = Vec::new();
+                if s.end_call_tool {
+                    functions.push(json!({"name": END_CALL, "description": END_CALL_HELP}));
+                }
+                // Gemini takes an OpenAPI subset of JSON Schema: passed as given.
+                functions.extend(s.tools.iter().map(|t| json!({"name": t.name, "description": t.description, "parameters": t.parameters})));
+                if !functions.is_empty()
                     && let Some(o) = setup.as_object_mut()
                 {
-                    o.insert("tools".into(), json!([{"functionDeclarations": [{"name": END_CALL, "description": END_CALL_HELP}]}]));
+                    o.insert("tools".into(), json!([{"functionDeclarations": functions}]));
                 }
                 // The greeting waits for setupComplete.
                 self.first_message = s.first_message.to_string();
@@ -202,11 +227,15 @@ impl Session {
         }
     }
 
-    fn function_call(&mut self, name: &str, id: &str, out: &mut Vec<Action>) {
+    fn function_call(&mut self, name: &str, id: &str, args: Option<&Value>, out: &mut Vec<Action>) {
         if self.seen_calls.iter().any(|c| c == id) {
             return;
         }
         self.seen_calls.push(id.to_string());
+        if name != END_CALL && self.tools.iter().any(|t| t == name) {
+            out.push(Action::Tool(tools::Request { id: id.to_string(), name: name.to_string(), arguments: tools::arguments(args) }));
+            return;
+        }
         let ok = name == END_CALL;
         let result = if ok { "the call will end after your last words" } else { "unknown function" };
         match self.kind {
@@ -222,6 +251,30 @@ impl Session {
         }
     }
 
+    /// The messages that give the model a tool's result (`Err`: the tool
+    /// failed), and make `OpenAI` go on speaking: `response.create` at once,
+    /// or after `response.done` if a response is still running (`OpenAI`
+    /// refuses a second one).
+    pub fn tool_output(&mut self, id: &str, name: &str, result: Result<&Value, ()>) -> Vec<String> {
+        let output = tools::output(result);
+        match self.kind {
+            Kind::OpenAi => {
+                let mut v = vec![
+                    json!({"type": "conversation.item.create", "item": {"type": "function_call_output", "call_id": id, "output": output.to_string()}})
+                        .to_string(),
+                ];
+                if self.responding {
+                    self.create_pending = true;
+                } else {
+                    self.responding = true;
+                    v.push(json!({"type": "response.create"}).to_string());
+                }
+                v
+            }
+            Kind::Gemini => vec![json!({"toolResponse": {"functionResponses": [{"id": id, "name": name, "response": output}]}}).to_string()],
+        }
+    }
+
     fn openai(&mut self, v: &Value, out: &mut Vec<Action>) {
         let s = |k: &str| v.get(k).and_then(Value::as_str);
         match s("type").unwrap_or("") {
@@ -231,15 +284,22 @@ impl Session {
                 }
             }
             "input_audio_buffer.speech_started" => out.push(Action::Interrupt),
+            "response.created" => self.responding = true,
+            "response.done" => {
+                self.responding = std::mem::take(&mut self.create_pending);
+                if self.responding {
+                    out.push(Action::Send(json!({"type": "response.create"}).to_string()));
+                }
+            }
             "response.output_item.done" => {
                 let item = &v["item"];
                 if item["type"] == "function_call" {
-                    self.function_call(item["name"].as_str().unwrap_or(""), item["call_id"].as_str().unwrap_or(""), out);
+                    self.function_call(item["name"].as_str().unwrap_or(""), item["call_id"].as_str().unwrap_or(""), item.get("arguments"), out);
                 }
             }
             "response.function_call_arguments.done" => {
                 if let (Some(name), Some(id)) = (s("name"), s("call_id")) {
-                    self.function_call(name, id, out);
+                    self.function_call(name, id, v.get("arguments"), out);
                 }
             }
             "error" => {
@@ -291,7 +351,7 @@ impl Session {
             }
         }
         for c in v.pointer("/toolCall/functionCalls").and_then(Value::as_array).into_iter().flatten() {
-            self.function_call(c["name"].as_str().unwrap_or(""), c["id"].as_str().unwrap_or(""), out);
+            self.function_call(c["name"].as_str().unwrap_or(""), c["id"].as_str().unwrap_or(""), c.get("args"), out);
         }
         if v.get("goAway").is_some() {
             out.push(Action::Log(format!("gemini goAway: {}", v["goAway"])));
@@ -364,7 +424,7 @@ mod tests {
         assert_eq!(target(Kind::OpenAi, &cfg()).1[0].1, "Bearer k/1");
         assert_eq!(target(Kind::Gemini, &cfg()).0, "wss://example/x?key=k%2F1");
         let mut s = Session::new(Kind::OpenAi, Codec::Pcma);
-        let m = s.setup(&cfg(), &Setup { prompt: "Be brief.", voice: "", first_message: "Hi", end_call_tool: true });
+        let m = s.setup(&cfg(), &Setup { prompt: "Be brief.", voice: "", first_message: "Hi", end_call_tool: true, tools: &[] });
         assert_eq!(m.len(), 3);
         let u: Value = serde_json::from_str(&m[0]).unwrap();
         assert_eq!(u["session"]["instructions"], "Be brief.");
@@ -391,7 +451,7 @@ mod tests {
     #[test]
     fn gemini_flow() {
         let mut s = Session::new(Kind::Gemini, Codec::Pcmu);
-        let m = s.setup(&cfg(), &Setup { prompt: "P", voice: "Kore", first_message: "Hello?", end_call_tool: false });
+        let m = s.setup(&cfg(), &Setup { prompt: "P", voice: "Kore", first_message: "Hello?", end_call_tool: false, tools: &[] });
         assert_eq!(m.len(), 1);
         let u: Value = serde_json::from_str(&m[0]).unwrap();
         assert_eq!(u["setup"]["model"], "models/m1");
@@ -485,7 +545,7 @@ mod tests {
     #[test]
     fn openai_session_update_is_exact() {
         let mut s = Session::new(Kind::OpenAi, Codec::Pcmu);
-        let m = s.setup(&cfg(), &Setup { prompt: "P", voice: "alloy", first_message: "", end_call_tool: false });
+        let m = s.setup(&cfg(), &Setup { prompt: "P", voice: "alloy", first_message: "", end_call_tool: false, tools: &[] });
         assert_eq!(m.len(), 1, "no greeting: wait for the caller");
         assert_eq!(
             parse(&m[0]),
@@ -497,7 +557,7 @@ mod tests {
                 },
             }})
         );
-        let m = s.setup(&cfg(), &Setup { prompt: "P", voice: "", first_message: "Hi \"there\"", end_call_tool: true });
+        let m = s.setup(&cfg(), &Setup { prompt: "P", voice: "", first_message: "Hi \"there\"", end_call_tool: true, tools: &[] });
         let u = parse(&m[0]);
         assert_eq!(
             u["session"]["tools"],
@@ -516,7 +576,7 @@ mod tests {
         let mut s = Session::new(Kind::Gemini, Codec::Pcma);
         let mut c = cfg();
         c.model = "models/gemini-x".into();
-        let m = s.setup(&c, &Setup { prompt: "P", voice: "", first_message: "", end_call_tool: true });
+        let m = s.setup(&c, &Setup { prompt: "P", voice: "", first_message: "", end_call_tool: true, tools: &[] });
         assert_eq!(
             parse(&m[0]),
             json!({"setup": {
@@ -532,7 +592,7 @@ mod tests {
     #[test]
     fn gemini_greets_once_after_setup_complete() {
         let mut s = Session::new(Kind::Gemini, Codec::Pcmu);
-        s.setup(&cfg(), &Setup { prompt: "P", voice: "", first_message: "Hello", end_call_tool: false });
+        s.setup(&cfg(), &Setup { prompt: "P", voice: "", first_message: "Hello", end_call_tool: false, tools: &[] });
         let out = feed(&mut s, r#"{"setupComplete":{}}"#);
         let Some(Action::Send(m)) = out.get(1) else { panic!("{out:?}") };
         assert_eq!(parse(m), json!({"clientContent": {"turns": [{"role": "user", "parts": [{"text": "Hello"}]}], "turnComplete": true}}));
@@ -623,6 +683,138 @@ mod tests {
         assert_eq!(out[1], Action::Hangup);
         assert!(matches!(&out[2], Action::Send(m) if parse(m)["toolResponse"]["functionResponses"][0]["response"]["result"] == "unknown function"));
         assert!(matches!(&out[3], Action::Log(_)));
+    }
+
+    fn company_tools() -> Vec<Tool> {
+        tools::parse(
+            r#"[{"name":"find_order","description":"Find an order","parameters":{"type":"object","properties":{"n":{"type":"string"}}}},{"name":"ping"}]"#,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn setup_declares_company_tools() {
+        let t = company_tools();
+        let mut s = Session::new(Kind::OpenAi, Codec::Pcmu);
+        let m = s.setup(&cfg(), &Setup { prompt: "P", voice: "", first_message: "", end_call_tool: true, tools: &t });
+        let u = parse(&m[0]);
+        assert_eq!(
+            u["session"]["tools"],
+            json!([
+                {"type": "function", "name": "end_call", "description": END_CALL_HELP, "parameters": {"type": "object", "properties": {}}},
+                {"type": "function", "name": "find_order", "description": "Find an order", "parameters": {"type": "object", "properties": {"n": {"type": "string"}}}},
+                {"type": "function", "name": "ping", "description": "", "parameters": {"type": "object", "properties": {}}},
+            ])
+        );
+        assert_eq!(u["session"]["tool_choice"], "auto");
+        // Without end_call the company's tools are still offered.
+        let m = s.setup(&cfg(), &Setup { prompt: "P", voice: "", first_message: "", end_call_tool: false, tools: &t });
+        assert_eq!(parse(&m[0])["session"]["tools"].as_array().map(Vec::len), Some(2));
+
+        let mut g = Session::new(Kind::Gemini, Codec::Pcmu);
+        let m = g.setup(&cfg(), &Setup { prompt: "P", voice: "", first_message: "", end_call_tool: true, tools: &t });
+        assert_eq!(
+            parse(&m[0])["setup"]["tools"],
+            json!([{"functionDeclarations": [
+                {"name": "end_call", "description": END_CALL_HELP},
+                {"name": "find_order", "description": "Find an order", "parameters": {"type": "object", "properties": {"n": {"type": "string"}}}},
+                {"name": "ping", "description": "", "parameters": {"type": "object", "properties": {}}},
+            ]}])
+        );
+    }
+
+    #[test]
+    fn a_declared_tool_call_becomes_a_request() {
+        let t = company_tools();
+        let mut s = Session::new(Kind::OpenAi, Codec::Pcmu);
+        s.setup(&cfg(), &Setup { prompt: "P", voice: "", first_message: "", end_call_tool: true, tools: &t });
+        let want = Action::Tool(tools::Request { id: "c1".into(), name: "find_order".into(), arguments: json!({"n": "A-1"}) });
+        assert_eq!(
+            feed(&mut s, r#"{"type":"response.function_call_arguments.done","name":"find_order","call_id":"c1","arguments":"{\"n\":\"A-1\"}"}"#),
+            [want]
+        );
+        assert_eq!(
+            feed(&mut s, r#"{"type":"response.output_item.done","item":{"type":"function_call","name":"find_order","call_id":"c1","arguments":"{}"}}"#),
+            [],
+            "the same call id is answered once"
+        );
+        // From the item when it comes first; unparsable arguments are {}.
+        assert_eq!(
+            feed(&mut s, r#"{"type":"response.output_item.done","item":{"type":"function_call","name":"ping","call_id":"c2","arguments":"{oops"}}"#),
+            [Action::Tool(tools::Request { id: "c2".into(), name: "ping".into(), arguments: json!({}) })]
+        );
+        // Undeclared stays unknown; end_call still hangs up.
+        assert!(matches!(
+            &feed(&mut s, r#"{"type":"response.function_call_arguments.done","name":"other","call_id":"c3"}"#)[..],
+            [Action::Send(_), Action::Log(_)]
+        ));
+        assert!(matches!(
+            &feed(&mut s, r#"{"type":"response.function_call_arguments.done","name":"end_call","call_id":"c4"}"#)[..],
+            [Action::Send(_), Action::Hangup]
+        ));
+
+        let mut g = Session::new(Kind::Gemini, Codec::Pcmu);
+        g.setup(&cfg(), &Setup { prompt: "P", voice: "", first_message: "", end_call_tool: true, tools: &t });
+        assert_eq!(
+            feed(&mut g, r#"{"toolCall":{"functionCalls":[{"id":"f1","name":"find_order","args":{"n":"B-2"}},{"id":"f2","name":"ping"}]}}"#),
+            [
+                Action::Tool(tools::Request { id: "f1".into(), name: "find_order".into(), arguments: json!({"n": "B-2"}) }),
+                Action::Tool(tools::Request { id: "f2".into(), name: "ping".into(), arguments: json!({}) }),
+            ]
+        );
+        // Not declared on this call: unknown.
+        let mut bare = Session::new(Kind::Gemini, Codec::Pcmu);
+        assert!(matches!(&feed(&mut bare, r#"{"toolCall":{"functionCalls":[{"id":"f1","name":"find_order"}]}}"#)[..], [Action::Send(_), Action::Log(_)]));
+    }
+
+    #[test]
+    fn openai_waits_for_the_running_response() {
+        let mut s = Session::new(Kind::OpenAi, Codec::Pcmu);
+        // The function call arrives inside a response that is still open.
+        assert_eq!(feed(&mut s, r#"{"type":"response.created"}"#), []);
+        let m = s.tool_output("c1", "t", Ok(&json!(1)));
+        assert_eq!(m.len(), 1, "the result only: a response is running");
+        let m = s.tool_output("c2", "t", Ok(&json!(2)));
+        assert_eq!(m.len(), 1);
+        assert_eq!(feed(&mut s, r#"{"type":"response.done"}"#), [Action::Send(json!({"type": "response.create"}).to_string())], "one, for both results");
+        // That response is now running: the next result waits for it too.
+        assert_eq!(s.tool_output("c3", "t", Ok(&json!(3))).len(), 1);
+        assert_eq!(feed(&mut s, r#"{"type":"response.done"}"#).len(), 1);
+        assert_eq!(feed(&mut s, r#"{"type":"response.done"}"#), [], "nothing pending");
+        assert_eq!(s.tool_output("c4", "t", Ok(&json!(4))).len(), 2, "idle: at once");
+        // The greeting's response.create counts as running.
+        let mut g = Session::new(Kind::OpenAi, Codec::Pcmu);
+        g.setup(&cfg(), &Setup { prompt: "P", voice: "", first_message: "Hi", end_call_tool: true, tools: &[] });
+        assert_eq!(g.tool_output("c1", "t", Err(())).len(), 1);
+    }
+
+    #[test]
+    fn tool_results_go_back_to_the_model() {
+        let mut s = Session::new(Kind::OpenAi, Codec::Pcmu);
+        let m = s.tool_output("c1", "find_order", Ok(&json!({"status": "shipped"})));
+        assert_eq!(m.len(), 2);
+        assert_eq!(
+            parse(&m[0]),
+            json!({"type": "conversation.item.create", "item": {"type": "function_call_output", "call_id": "c1", "output": "{\"result\":{\"status\":\"shipped\"}}"}})
+        );
+        assert_eq!(parse(&m[1]), json!({"type": "response.create"}));
+        assert_eq!(feed(&mut s, r#"{"type":"response.done"}"#), []);
+        let m = s.tool_output("c2", "find_order", Err(()));
+        assert_eq!(
+            parse(&m[0]),
+            json!({"type": "conversation.item.create", "item": {"type": "function_call_output", "call_id": "c2", "output": "{\"error\":\"the tool is unavailable\"}"}})
+        );
+        assert_eq!(parse(&m[1]), json!({"type": "response.create"}));
+
+        let mut g = Session::new(Kind::Gemini, Codec::Pcmu);
+        let m = g.tool_output("f1", "find_order", Ok(&json!([1, 2])));
+        assert_eq!(m.len(), 1);
+        assert_eq!(parse(&m[0]), json!({"toolResponse": {"functionResponses": [{"id": "f1", "name": "find_order", "response": {"result": [1, 2]}}]}}));
+        let m = g.tool_output("f2", "ping", Err(()));
+        assert_eq!(
+            parse(&m[0]),
+            json!({"toolResponse": {"functionResponses": [{"id": "f2", "name": "ping", "response": {"error": "the tool is unavailable"}}]}})
+        );
     }
 
     #[test]

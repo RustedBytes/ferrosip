@@ -4,6 +4,7 @@
 
 use crate::audio::Codec;
 use crate::provider::{self, Action, Kind, Session, Setup};
+use crate::tools::{self, Tool};
 use crate::wsc::{self, Event};
 use crate::{Config, Inner};
 use sip_core::sync::lock;
@@ -76,6 +77,10 @@ pub struct Call {
     /// The system prompt and voice override this call was answered with.
     pub prompt: String,
     pub voice: String,
+    /// The company's tools for this call, and the context sent back with
+    /// each of their calls.
+    pub tools: Vec<Tool>,
+    pub tool_context: String,
     pub session_id: u64,
     pub started: Instant,
     pub created: SystemTime,
@@ -116,10 +121,13 @@ impl Call {
             "rtp_out": self.rtp_out.load(Ordering::Relaxed),
             "prompt": self.prompt,
         });
-        if !self.voice.is_empty()
-            && let Some(o) = v.as_object_mut()
-        {
-            o.insert("voice".into(), serde_json::json!(self.voice));
+        if let Some(o) = v.as_object_mut() {
+            if !self.voice.is_empty() {
+                o.insert("voice".into(), serde_json::json!(self.voice));
+            }
+            if !self.tools.is_empty() {
+                o.insert("tools".into(), serde_json::json!(self.tools.iter().map(|t| t.name.as_str()).collect::<Vec<_>>()));
+            }
         }
         v
     }
@@ -284,7 +292,7 @@ fn session(inner: &Inner, call: &Call, rx: &Receiver<Ev>, sock: &UdpSocket, prom
         }
     };
     let mut sess = Session::new(call.kind, call.codec);
-    for m in sess.setup(pcfg, &Setup { prompt, voice, first_message: &cfg.first_message, end_call_tool: cfg.end_call_tool }) {
+    for m in sess.setup(pcfg, &Setup { prompt, voice, first_message: &cfg.first_message, end_call_tool: cfg.end_call_tool, tools: &call.tools }) {
         if let Err(e) = ws.send_text(&m) {
             return fail(inner, call, 503, "Service Unavailable", &format!("provider session: {e}"));
         }
@@ -320,6 +328,9 @@ fn session(inner: &Inner, call: &Call, rx: &Receiver<Ev>, sock: &UdpSocket, prom
     let mut next_tick = Instant::now();
     let (mut buf, mut pkt, mut events, mut actions) = (vec![0u8; 2048], Vec::with_capacity(200), Vec::new(), Vec::new());
     let mut frame = [0i16; FRAME];
+    // Tool calls run on their own threads; results come back here.
+    let (tool_tx, tool_rx) = std::sync::mpsc::channel::<tools::Done>();
+    let mut tools_running = 0usize;
 
     loop {
         let now = Instant::now();
@@ -338,6 +349,15 @@ fn session(inner: &Inner, call: &Call, rx: &Receiver<Ev>, sock: &UdpSocket, prom
                 }
                 Ev::Stop => return End::Bye("shutting down".into()),
                 Ev::Ended(why) => return End::Gone(why),
+            }
+        }
+        while let Ok(done) = tool_rx.try_recv() {
+            tools_running = tools_running.saturating_sub(1);
+            sip_core::elog!("ai: call {}: tool {}: {}", call.callid, done.name, done.log);
+            for m in sess.tool_output(&done.id, &done.name, done.result.as_ref().map_err(|_| ())) {
+                if let Err(e) = ws.send_text(&m) {
+                    return End::Bye(format!("AI session: {e}"));
+                }
             }
         }
         if now.duration_since(answered) > cfg.max_duration {
@@ -372,6 +392,28 @@ fn session(inner: &Inner, call: &Call, rx: &Receiver<Ev>, sock: &UdpSocket, prom
                             Action::Send(m) => {
                                 if let Err(e) = ws.send_text(&m) {
                                     return End::Bye(format!("AI session: {e}"));
+                                }
+                            }
+                            Action::Tool(req) => {
+                                let refused = match &cfg.tools {
+                                    None => Some("tools_url is not set"),
+                                    Some(_) if tools_running >= tools::MAX_IN_FLIGHT => Some("too many tool calls running"),
+                                    Some(cb) => {
+                                        if tools::spawn(cb.clone(), call.callid.clone(), call.tool_context.clone(), req.clone(), tool_tx.clone()) {
+                                            tools_running = tools_running.saturating_add(1);
+                                            None
+                                        } else {
+                                            Some("cannot start a thread")
+                                        }
+                                    }
+                                };
+                                if let Some(why) = refused {
+                                    sip_core::elog!("ai: call {}: tool {}: {why}", call.callid, req.name);
+                                    for m in sess.tool_output(&req.id, &req.name, Err(())) {
+                                        if let Err(e) = ws.send_text(&m) {
+                                            return End::Bye(format!("AI session: {e}"));
+                                        }
+                                    }
                                 }
                             }
                             Action::Ready => {}
@@ -538,6 +580,8 @@ mod tests {
             local: "192.0.2.1:30000".parse().unwrap(),
             prompt: "P".into(),
             voice: String::new(),
+            tools: Vec::new(),
+            tool_context: String::new(),
             session_id: 42,
             started: Instant::now(),
             created: SystemTime::UNIX_EPOCH,
