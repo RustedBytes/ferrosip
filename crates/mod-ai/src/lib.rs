@@ -79,10 +79,10 @@ impl Config {
     }
 
     /// The provider has what it needs to open a session (a key; for
-    /// `ElevenLabs` an agent too).
-    pub fn configured(&self, kind: Kind) -> bool {
+    /// `ElevenLabs` an agent too, from the call or `elevenlabs_agent`).
+    pub fn configured(&self, kind: Kind, call_agent: bool) -> bool {
         let p = self.provider(kind);
-        !p.key.is_empty() && (kind != Kind::ElevenLabs || !p.model.is_empty())
+        !p.key.is_empty() && (kind != Kind::ElevenLabs || call_agent || !p.model.is_empty())
     }
 }
 
@@ -197,6 +197,7 @@ impl Module for Ai {
             opt("tools", Str),
             opt("context", Str),
             opt("language", Str),
+            opt("agent", Str),
         ];
         Some(vec![
             sig(
@@ -204,7 +205,7 @@ impl Module for Ai {
                 "answer",
                 ANSWER,
                 Ret::Action,
-                "Answer the INVITE with a voice AI agent (prompt: instructions; \"b64:…\" for base64; tools: JSON functions answered by tools_url; language: e.g. \"uk\", ElevenLabs only)",
+                "Answer the INVITE with a voice AI agent (prompt: instructions; \"b64:…\" for base64; tools: JSON functions answered by tools_url; language: e.g. \"uk\", and agent: an agent id, ElevenLabs only)",
             )
             .allowed(ctx::REQUEST),
             sig("ai_dialog", "dialog", &[], Ret::Bool, "Handle a request within a call the AI answered (true: handled, it's replied)").allowed(ctx::REQUEST),
@@ -285,8 +286,8 @@ impl Module for Ai {
             "ai_answer",
             |a: &[Arg]| {
                 let (provider, prompt, rest) = match a {
-                    [p, q, rest @ ..] if rest.len() <= 4 => (p, q, rest),
-                    _ => return Err("ai_answer(provider, prompt [, voice [, tools [, context [, language]]]])".into()),
+                    [p, q, rest @ ..] if rest.len() <= 5 => (p, q, rest),
+                    _ => return Err("ai_answer(provider, prompt [, voice [, tools [, context [, language [, agent]]]]])".into()),
                 };
                 let rest = rest.iter().map(Arg::dyn_str).collect::<Result<Vec<_>, _>>()?;
                 Ok((provider.dyn_str()?, prompt.dyn_str()?, rest))
@@ -295,9 +296,9 @@ impl Module for Ai {
                 let p = p.eval(ctx).into_owned();
                 let prompt = prompt.eval(ctx).into_owned();
                 let mut opt = rest.iter().map(|v| v.eval(ctx).into_owned());
-                let (voice, tools, context, language) =
-                    (opt.next().unwrap_or_default(), opt.next().unwrap_or_default(), opt.next().unwrap_or_default(), opt.next().unwrap_or_default());
-                answer(&i, ctx, &p, &prompt, &Extra { voice: &voice, tools: &tools, context: &context, language: &language })
+                let mut next = || opt.next().unwrap_or_default();
+                let (voice, tools, context, language, agent) = (next(), next(), next(), next(), next());
+                answer(&i, ctx, &p, &prompt, &Extra { voice: &voice, tools: &tools, context: &context, language: &language, agent: &agent })
             },
         );
         let i = inner.clone();
@@ -539,16 +540,32 @@ fn valid_language(l: &str) -> bool {
     (1..=16).contains(&l.len()) && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
 
+/// The agent a call asks for: `ElevenLabs` only, a valid id, or "" (the
+/// configured `elevenlabs_agent`; a bad id is logged and falls back to it).
+fn call_agent(kind: Kind, callid: &str, agent: &str) -> String {
+    let agent = agent.trim();
+    if kind != Kind::ElevenLabs || agent.is_empty() {
+        return String::new();
+    }
+    if tools::valid_name(agent) {
+        return agent.to_string();
+    }
+    sip_core::elog!("ai: call {callid}: agent ignored (want 1-64 of A-Z a-z 0-9 _ -); using elevenlabs_agent");
+    String::new()
+}
+
 /// `ai_answer`'s optional arguments.
 struct Extra<'a> {
     voice: &'a str,
     tools: &'a str,
     context: &'a str,
     language: &'a str,
+    /// `ElevenLabs`: this call's agent ("" = `elevenlabs_agent`).
+    agent: &'a str,
 }
 
 fn answer(inner: &Arc<Inner>, ctx: &mut Ctx<'_, '_>, provider: &str, prompt: &str, extra: &Extra<'_>) -> i32 {
-    let Extra { voice, tools, context, language } = *extra;
+    let Extra { voice, tools, context, language, agent } = *extra;
     if ctx.msg.method() != Some(Method::Invite) || ctx.msg.parse_headers(HdrFlags::EOH).is_err() {
         return -1;
     }
@@ -572,7 +589,8 @@ fn answer(inner: &Arc<Inner>, ctx: &mut Ctx<'_, '_>, provider: &str, prompt: &st
         let _ = ctx.reply_with(500, "Server Internal Error", &warn("unknown AI provider"));
         return -1;
     };
-    if !inner.cfg.configured(kind) {
+    let agent = call_agent(kind, &callid, agent);
+    if !inner.cfg.configured(kind, !agent.is_empty()) {
         if kind == Kind::ElevenLabs {
             sip_core::elog!("ai: elevenlabs is not configured (set elevenlabs_key or elevenlabs_key_file, and elevenlabs_agent, or the environment)");
         } else {
@@ -652,6 +670,7 @@ fn answer(inner: &Arc<Inner>, ctx: &mut Ctx<'_, '_>, provider: &str, prompt: &st
     let call = Arc::new(Call {
         leg: OnceLock::new(),
         kind,
+        agent,
         from_hdr,
         to_hdr,
         codec,
@@ -844,12 +863,15 @@ mod tests {
         let c = cfg(&[]).unwrap();
         assert_eq!(c.elevenlabs.url, "https://api.elevenlabs.io");
         if !env_set {
-            assert!(!c.configured(Kind::ElevenLabs), "no key, no agent");
-            assert!(!cfg(&[("elevenlabs_key", "k")]).unwrap().configured(Kind::ElevenLabs), "a key without an agent");
-            assert!(!cfg(&[("elevenlabs_agent", "a")]).unwrap().configured(Kind::ElevenLabs), "an agent without a key");
+            assert!(!c.configured(Kind::ElevenLabs, false), "no key, no agent");
+            assert!(!c.configured(Kind::ElevenLabs, true), "an agent in the call, no key");
+            let key_only = cfg(&[("elevenlabs_key", "k")]).unwrap();
+            assert!(!key_only.configured(Kind::ElevenLabs, false), "a key without an agent");
+            assert!(key_only.configured(Kind::ElevenLabs, true), "a key, and the agent from the call");
+            assert!(!cfg(&[("elevenlabs_agent", "a")]).unwrap().configured(Kind::ElevenLabs, false), "an agent without a key");
         }
         let c = cfg(&[("elevenlabs_key", " xi "), ("elevenlabs_agent", " agent_1 "), ("elevenlabs_url", "http://127.0.0.1:8099/")]).unwrap();
-        assert!(c.configured(Kind::ElevenLabs));
+        assert!(c.configured(Kind::ElevenLabs, false) && c.configured(Kind::ElevenLabs, true));
         let e = c.provider(Kind::ElevenLabs);
         assert_eq!((e.key.as_str(), e.model.as_str(), e.url.as_str(), e.voice.as_str()), ("xi", "agent_1", "http://127.0.0.1:8099/", ""));
         assert_eq!((c.provider(Kind::OpenAi).url.as_str(), c.provider(Kind::Gemini).voice.as_str()), (c.openai.url.as_str(), "Puck"));
@@ -861,6 +883,24 @@ mod tests {
         for bad in [("elevenlabs_url", "wss://api.elevenlabs.io"), ("elevenlabs_url", "api.elevenlabs.io"), ("elevenlabs_key_file", "/nonexistent/key")] {
             assert!(cfg(&[bad]).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn call_agents() {
+        // (kind, agent argument, the agent used)
+        let cases: &[(Kind, &str, &str)] = &[
+            (Kind::ElevenLabs, "", ""),
+            (Kind::ElevenLabs, " agent_01jx-AB ", "agent_01jx-AB"),
+            (Kind::ElevenLabs, "a/b", ""),
+            (Kind::ElevenLabs, "a b", ""),
+            (Kind::OpenAi, "agent_1", ""),
+            (Kind::Gemini, "agent_1", ""),
+        ];
+        for &(kind, arg, want) in cases {
+            assert_eq!(call_agent(kind, "c", arg), want, "{kind:?} {arg:?}");
+        }
+        assert_eq!(call_agent(Kind::ElevenLabs, "c", &"a".repeat(64)), "a".repeat(64));
+        assert_eq!(call_agent(Kind::ElevenLabs, "c", &"a".repeat(65)), "", "too long");
     }
 
     #[test]

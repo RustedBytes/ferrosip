@@ -109,7 +109,7 @@ pub fn parse(s: &str) -> Result<Vec<Tool>, String> {
 }
 
 /// `^[A-Za-z0-9_-]{1,64}$`
-fn valid_name(n: &str) -> bool {
+pub fn valid_name(n: &str) -> bool {
     (1..=64).contains(&n.len()) && n.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 

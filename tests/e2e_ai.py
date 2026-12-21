@@ -28,7 +28,9 @@ just enough of each, and an HTTPS server for ElevenLabs' signed URLs).
   comes back byte for byte, 16 kHz PCM audibly; pings are answered; a
   client_tool_call goes through tools_url and back as client_tool_result
   (is_error for a failing tool); end_call plus a normal close plays what is
-  queued, then BYE; a 401 from get-signed-url is a 503. The key, the signed
+  queued, then BYE; a 401 from get-signed-url is a 503; the agent argument
+  picks the call's agent, a bad id falls back to elevenlabs_agent; an .fsr
+  routing may pass the language and agent in variables. The key, the signed
   URL's signature and the transcripts never reach the log.
 - CANCEL while the provider is still connecting: 200, then 487.
 - Provider refusing the session (401): 503 with a Warning. No PCMU/PCMA,
@@ -38,7 +40,7 @@ just enough of each, and an HTTPS server for ElevenLabs' signed URLs).
   with outcome and reason.
 Run from the repo root after `cargo build --release`.
 """
-import base64, hashlib, hmac, http.client, json, math, os, random, socket, ssl, struct, subprocess, sys, threading, time
+import base64, hashlib, hmac, http.client, itertools, json, math, os, random, socket, ssl, struct, subprocess, sys, threading, time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from harness import wait_listening  # noqa: E402
@@ -47,7 +49,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PROXY, UAC, WS, WSS, WEB, TOOLS, ELAPI = 7600, 7602, 7690, 7691, 7695, 7696, 7697
 EL_SIG = "sig-NEVER-LOGGED"
 TOOL_SECRET = b"tool-secret"
-RTP_PORTS = iter(range(7650, 7680, 2))
+RTP_PORTS = iter(itertools.chain(range(7650, 7680, 2), range(7700, 7720, 2)))
 failures = 0
 
 
@@ -494,7 +496,9 @@ modparam("ai", "elevenlabs_agent", "agent-e2e")
 request_route {{
     if (ai_dialog()) exit;
     if (is_method("INVITE")) {{
-        if (is_present_hf("X-AI-Language")) {{
+        if (is_present_hf("X-AI-Agent")) {{
+            ai_answer("$hdr(X-AI-Provider)", "$hdr(X-AI-Prompt)", "", "", "", "", "$hdr(X-AI-Agent)");
+        }} else if (is_present_hf("X-AI-Language")) {{
             ai_answer("$hdr(X-AI-Provider)", "$hdr(X-AI-Prompt)", "$hdr(X-AI-Voice)", "$hdr(X-AI-Tools)", "$hdr(X-AI-Context)", "$hdr(X-AI-Language)");
         }} else if (is_present_hf("X-AI-Tools")) {{
             ai_answer("$hdr(X-AI-Provider)", "$hdr(X-AI-Prompt)", "", "$hdr(X-AI-Tools)", "$hdr(X-AI-Context)");
@@ -738,6 +742,39 @@ try:
         answer_bye(bye)
     rtp.close()
 
+    # A per-call agent (the company's own): the agent argument.
+    before = len(elapi.reqs)
+    ok, rtp = call_up("el-agent", "elevenlabs", "Company agent.", "X-AI-Agent: agent_company-7\r\n")
+    check("elevenlabs: a per-call agent answers", ok is not None)
+    reqs = elapi.reqs[before:]
+    check("elevenlabs: the signed URL is asked for the call's agent",
+          len(reqs) == 1 and reqs[0][0] == "GET /v1/convai/conversation/get-signed-url?agent_id=agent_company-7 HTTP/1.1", reqs)
+    time.sleep(0.2)
+    ac = [c for c in mock.conns if getattr(c, "prompt", "") == "Company agent."]
+    check("elevenlabs: the WebSocket is the call's agent", len(ac) == 1 and "agent_id=agent_company-7&" in ac[0].path, [c.path for c in ac])
+    lst = json.loads(ferroctl("ai.list") or "[]")
+    check("elevenlabs: ai.list still says elevenlabs", any(c.get("call_id") == "el-agent" and c.get("provider") == "elevenlabs" for c in lst), lst)
+    if ok:
+        request("BYE", "el-agent", 2, to_tag=hdr(ok, "To").split("tag=")[1])
+    recv_sip(resp("el-agent", 200, "BYE"))
+    rtp.close()
+    before = len(elapi.reqs)
+    ok, rtp = call_up("el-badagent", "elevenlabs", "Bad agent.", "X-AI-Agent: no/such agent\r\n")
+    reqs = elapi.reqs[before:]
+    check("elevenlabs: a bad agent id falls back to elevenlabs_agent",
+          ok is not None and len(reqs) == 1 and "agent_id=agent-e2e " in reqs[0][0], reqs)
+    if ok:
+        request("BYE", "el-badagent", 2, to_tag=hdr(ok, "To").split("tag=")[1])
+        recv_sip(resp("el-badagent", 200, "BYE"))
+    rtp.close()
+    invite("el-openai-agent", "openai", "x", next(RTP_PORTS), "X-AI-Agent: agent_1\r\n")
+    r = recv_sip(resp("el-openai-agent", 200), 5)
+    check("openai: the agent argument is ignored", r is not None, r)
+    if r:
+        request("ACK", "el-openai-agent", 1, to_tag=hdr(r, "To").split("tag=")[1])
+        request("BYE", "el-openai-agent", 2, to_tag=hdr(r, "To").split("tag=")[1])
+        recv_sip(resp("el-openai-agent", 200, "BYE"))
+
     elapi.refuse_next = True
     invite("el-401", "elevenlabs", "x", next(RTP_PORTS))
     r = recv_sip(resp("el-401", 503), 5)
@@ -803,6 +840,8 @@ try:
         "hang-1": ("answered", "the AI ended the call"),
         "drop-1": ("answered", "AI session closed"),
         "el-1": ("answered", "caller hung up"),
+        "el-agent": ("answered", "caller hung up"),
+        "el-badagent": ("answered", "caller hung up"),
         "el-hang": ("answered", "the AI ended the call"),
         "el-401": ("failed", "provider unavailable: HTTP 401 (invalid_api_key)"),
         "quiet-1": ("answered", "no RTP from the caller"),
@@ -816,6 +855,21 @@ try:
     code, page = web("ai-calls/recent?q=gemini")
     check("webui: recent calls searchable", code == 200 and page["total"] == 1, page)
     check("ai.recent over RPC matches", [r["call_id"] for r in json.loads(ferroctl("ai.recent") or "[]")] == [r["call_id"] for r in rows])
+
+    # .fsr: the optional arguments (language, agent) may come from
+    # variables, e.g. a lookup; the provider is a literal.
+    fsr = f"{ROOT}/target/e2e_ai_vars.fsr"
+    open(fsr, "w").write('''import ai
+
+route main(msg: Request) {
+    if ai.dialog() { exit }
+    let language = msg.headers["X-AI-Language"]
+    let agent = msg.headers["X-AI-Agent"]
+    ai.answer("elevenlabs", msg.headers["X-AI-Prompt"], "", "", "", language, agent)
+}
+''')
+    r = subprocess.run([f"{ROOT}/target/release/ferrosip", "check", "-f", fsr], capture_output=True, text=True)
+    check("fsr: ai.answer takes the language and agent from variables", r.returncode == 0, r.stderr[-400:])
 
     stats = ferroctl("stats.get_statistics", "ai:")
     check("stats: ai counters", "ai:calls" in stats and "ai:failed_calls" in stats, stats)
