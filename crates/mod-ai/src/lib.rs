@@ -67,6 +67,10 @@ pub struct Config {
     pub tls: Arc<rustls::ClientConfig>,
     /// Where calls to the company's tools go (None: `tools_url` unset).
     pub tools: Option<Arc<tools::Callback>>,
+    /// `ElevenLabs`: where a conversation's signed URL comes from instead
+    /// of `get-signed-url` (None: `elevenlabs_session_url` unset). Signed
+    /// like tool calls; its timeout is `connect_timeout`.
+    pub elevenlabs_session: Option<Arc<tools::Callback>>,
 }
 
 impl Config {
@@ -79,8 +83,12 @@ impl Config {
     }
 
     /// The provider has what it needs to open a session (a key; for
-    /// `ElevenLabs` an agent too, from the call or `elevenlabs_agent`).
+    /// `ElevenLabs` an agent too, from the call or `elevenlabs_agent`, or
+    /// else the session hook, which decides both).
     pub fn configured(&self, kind: Kind, call_agent: bool) -> bool {
+        if kind == Kind::ElevenLabs && self.elevenlabs_session.is_some() {
+            return true;
+        }
         let p = self.provider(kind);
         !p.key.is_empty() && (kind != Kind::ElevenLabs || call_agent || !p.model.is_empty())
     }
@@ -165,6 +173,7 @@ const PARAMS: &[&str] = &[
     "elevenlabs_agent",
     "elevenlabs_key",
     "elevenlabs_key_file",
+    "elevenlabs_session_url",
     "media_ip",
     "rtp_port_min",
     "rtp_port_max",
@@ -228,6 +237,12 @@ impl Module for Ai {
             p("elevenlabs_key_file", Ty::Str, "", "File with the ElevenLabs API key"),
             p("elevenlabs_agent", Ty::Str, "$ELEVENLABS_AGENT_ID", "ElevenLabs agent id"),
             p("elevenlabs_url", Ty::Str, "https://api.elevenlabs.io", "ElevenLabs API base (signed URLs come from here)"),
+            p(
+                "elevenlabs_session_url",
+                Ty::Str,
+                "",
+                "http(s) URL that hands out each ElevenLabs conversation's signed URL, signed with tools_secret (empty: get-signed-url with elevenlabs_key)",
+            ),
             p("media_ip", Ty::Str, "", "IP in the SDP answer (default: the SIP address)"),
             p("rtp_port_min", Ty::Int { min: 1024, max: 65534 }, "30000", "Lowest RTP port"),
             p("rtp_port_max", Ty::Int { min: 1024, max: 65535 }, "30999", "Highest RTP port"),
@@ -410,18 +425,29 @@ fn config(p: &HashMap<String, String>) -> Result<Config, String> {
         (Ok(lo @ 1024..=65534), Ok(hi)) if hi >= lo => (lo, hi),
         _ => return Err("ai: rtp_port_min..rtp_port_max must be a range within 1024..65535".into()),
     };
+    // The HMAC key for everything ferrosip asks of the system behind it:
+    // tool calls and ElevenLabs session URLs. Read only when one is used.
+    let secret = |what: &str| -> Result<Vec<u8>, String> {
+        let secret = match get("tools_secret_file") {
+            Some(path) => std::fs::read_to_string(&path).map_err(|e| format!("ai: tools_secret_file {path}: {e}"))?,
+            None => get("tools_secret").or_else(|| std::env::var("FERROSIP_AI_TOOLS_SECRET").ok()).unwrap_or_default(),
+        };
+        let secret = secret.trim().as_bytes().to_vec();
+        if secret.is_empty() {
+            return Err(format!("ai: {what} needs tools_secret, tools_secret_file or FERROSIP_AI_TOOLS_SECRET (requests are signed)"));
+        }
+        Ok(secret)
+    };
+    let connect_timeout = Duration::from_millis(num("connect_timeout", 5000)?.max(100));
+    let session = match get("elevenlabs_session_url").map(|u| u.trim().to_string()).filter(|u| !u.is_empty()) {
+        None => None,
+        Some(u) => Some((wsc::parse_http_url(&u).map_err(|e| format!("ai: elevenlabs_session_url {e}"))?, secret("elevenlabs_session_url")?)),
+    };
     let tools = match get("tools_url").map(|u| u.trim().to_string()).filter(|u| !u.is_empty()) {
         None => None,
         Some(u) => {
             let url = wsc::parse_http_url(&u).map_err(|e| format!("ai: tools_url {e}"))?;
-            let secret = match get("tools_secret_file") {
-                Some(path) => std::fs::read_to_string(&path).map_err(|e| format!("ai: tools_secret_file {path}: {e}"))?,
-                None => get("tools_secret").or_else(|| std::env::var("FERROSIP_AI_TOOLS_SECRET").ok()).unwrap_or_default(),
-            };
-            let secret = secret.trim().as_bytes().to_vec();
-            if secret.is_empty() {
-                return Err("ai: tools_url needs tools_secret, tools_secret_file or FERROSIP_AI_TOOLS_SECRET (requests are signed)".into());
-            }
+            let secret = secret("tools_url")?;
             let ms = num("tools_timeout", u64::try_from(tools::DEFAULT_TIMEOUT.as_millis()).unwrap_or(8000))?;
             let timeout = Duration::from_millis(ms.max(100));
             if timeout > tools::MAX_TIMEOUT {
@@ -442,7 +468,7 @@ fn config(p: &HashMap<String, String>) -> Result<Config, String> {
         max_calls: usize::try_from(num("max_calls", 100)?).unwrap_or(usize::MAX),
         max_duration: Duration::from_secs(num("max_duration", 1800)?.max(1)),
         rtp_timeout: Duration::from_secs(num("rtp_timeout", 30)?.max(1)),
-        connect_timeout: Duration::from_millis(num("connect_timeout", 5000)?.max(100)),
+        connect_timeout,
         first_message,
         default_prompt: get("default_prompt")
             .unwrap_or_else(|| "You are a helpful voice assistant answering a phone call. Keep your answers short and conversational.".into()),
@@ -450,7 +476,8 @@ fn config(p: &HashMap<String, String>) -> Result<Config, String> {
         end_call_tool: num("end_call_tool", 1)? != 0,
         rtp_latch: num("rtp_latch", 1)? != 0,
         tls: tls.clone(),
-        tools: tools.map(|(url, secret, timeout)| Arc::new(tools::Callback { url, secret, timeout, tls })),
+        tools: tools.map(|(url, secret, timeout)| Arc::new(tools::Callback { url, secret, timeout, tls: tls.clone() })),
+        elevenlabs_session: session.map(|(url, secret)| Arc::new(tools::Callback { url, secret, timeout: connect_timeout, tls })),
     })
 }
 
@@ -592,7 +619,9 @@ fn answer(inner: &Arc<Inner>, ctx: &mut Ctx<'_, '_>, provider: &str, prompt: &st
     let agent = call_agent(kind, &callid, agent);
     if !inner.cfg.configured(kind, !agent.is_empty()) {
         if kind == Kind::ElevenLabs {
-            sip_core::elog!("ai: elevenlabs is not configured (set elevenlabs_key or elevenlabs_key_file, and elevenlabs_agent, or the environment)");
+            sip_core::elog!(
+                "ai: elevenlabs is not configured (set elevenlabs_session_url, or elevenlabs_key or elevenlabs_key_file and elevenlabs_agent, or the environment)"
+            );
         } else {
             sip_core::elog!("ai: no API key for {} (set {}_key, {}_key_file or the environment)", kind.name(), kind.name(), kind.name());
         }
@@ -622,6 +651,9 @@ fn answer(inner: &Arc<Inner>, ctx: &mut Ctx<'_, '_>, provider: &str, prompt: &st
         return -1;
     }
     let tools = call_tools(inner.cfg.tools.is_some(), &callid, tools, context);
+    if kind == Kind::ElevenLabs && inner.cfg.elevenlabs_session.is_some() && context.len() > tools::MAX_CONTEXT {
+        sip_core::elog!("ai: call {callid}: context longer than {} bytes; the session hook gets \"\"", tools::MAX_CONTEXT);
+    }
     let language = language.trim();
     let language = if language.is_empty() || kind != Kind::ElevenLabs {
         ""
@@ -678,7 +710,8 @@ fn answer(inner: &Arc<Inner>, ctx: &mut Ctx<'_, '_>, provider: &str, prompt: &st
         prompt,
         voice: voice.to_string(),
         language: language.to_string(),
-        tool_context: if tools.is_empty() { String::new() } else { context.to_string() },
+        // Sent with tool calls and to the ElevenLabs session hook.
+        context: if context.len() <= tools::MAX_CONTEXT { context.to_string() } else { String::new() },
         tools,
         session_id: SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs()),
         started: Instant::now(),
@@ -841,6 +874,38 @@ mod tests {
         }
         if std::env::var_os("FERROSIP_AI_TOOLS_SECRET").is_none() {
             assert!(cfg(&[("tools_url", "http://h/")]).is_err(), "unsigned requests are refused");
+        }
+    }
+
+    #[test]
+    fn elevenlabs_session_config() {
+        let cfg = |pairs: &[(&str, &str)]| config(&pairs.iter().map(|(k, v)| ((*k).to_string(), (*v).to_string())).collect());
+        assert!(cfg(&[]).unwrap().elevenlabs_session.is_none(), "off by default");
+        assert!(cfg(&[("elevenlabs_session_url", " ")]).unwrap().elevenlabs_session.is_none());
+        let c =
+            cfg(&[("elevenlabs_session_url", " https://hv.example/internal/ai/elevenlabs "), ("tools_secret", " s3 "), ("connect_timeout", "3000")]).unwrap();
+        assert!(c.tools.is_none(), "the session hook doesn't turn tools on");
+        let h = c.elevenlabs_session.as_ref().unwrap();
+        assert_eq!((h.url.host.as_str(), h.url.port, h.url.tls, h.url.path.as_str()), ("hv.example", 443, true, "/internal/ai/elevenlabs"));
+        assert_eq!((h.secret.as_slice(), h.timeout), (&b"s3"[..], Duration::from_secs(3)), "tools_secret, connect_timeout");
+        // The hook picks the key and the agent: neither is needed here.
+        if std::env::var_os("ELEVENLABS_API_KEY").is_none() {
+            assert!(c.elevenlabs.key.is_empty());
+        }
+        assert!(c.configured(Kind::ElevenLabs, false) && c.configured(Kind::ElevenLabs, true));
+        let both = cfg(&[("elevenlabs_session_url", "http://127.0.0.1:8080/s"), ("tools_url", "http://127.0.0.1:8080/t"), ("tools_secret", "k")]).unwrap();
+        assert_eq!(both.elevenlabs_session.unwrap().secret, both.tools.unwrap().secret, "one secret for both");
+        for bad in [
+            vec![("elevenlabs_session_url", "ftp://h/"), ("tools_secret", "s")],
+            vec![("elevenlabs_session_url", "wss://h/"), ("tools_secret", "s")],
+            vec![("elevenlabs_session_url", "h/path"), ("tools_secret", "s")],
+            vec![("elevenlabs_session_url", "http://h/"), ("tools_secret_file", "/nonexistent/secret")],
+        ] {
+            assert!(cfg(&bad).is_err(), "{bad:?}");
+        }
+        if std::env::var_os("FERROSIP_AI_TOOLS_SECRET").is_none() {
+            let e = cfg(&[("elevenlabs_session_url", "http://h/")]).err().unwrap();
+            assert!(e.contains("elevenlabs_session_url needs tools_secret"), "{e}");
         }
     }
 

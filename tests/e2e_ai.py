@@ -32,6 +32,13 @@ just enough of each, and an HTTPS server for ElevenLabs' signed URLs).
   picks the call's agent, a bad id falls back to elevenlabs_agent; an .fsr
   routing may pass the language and agent in variables. The key, the signed
   URL's signature and the transcripts never reach the log.
+- ElevenLabs with elevenlabs_session_url (a second ferrosip, no ElevenLabs
+  key or agent configured): the signed URL comes from the session hook — a
+  POST of {agent, call, context} signed like tool calls — and
+  get-signed-url is never called; the call's agent, or "" (the hook picks),
+  reaches the hook and the WebSocket is the URL it returned; a 500 or a
+  non-ws:// URL from the hook is a 503; the log names the hook's host and
+  status, never the signed URL or the hook's body.
 - CANCEL while the provider is still connecting: 200, then 487.
 - Provider refusing the session (401): 503 with a Warning. No PCMU/PCMA,
   or SRTP: 488.
@@ -46,8 +53,9 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from harness import wait_listening  # noqa: E402
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-PROXY, UAC, WS, WSS, WEB, TOOLS, ELAPI = 7600, 7602, 7690, 7691, 7695, 7696, 7697
+PROXY, UAC, WS, WSS, WEB, TOOLS, ELAPI, HOOK = 7600, 7602, 7690, 7691, 7695, 7696, 7697, 7698
 EL_SIG = "sig-NEVER-LOGGED"
+HOOK_SIG = "hooksig-NEVER-LOGGED"
 TOOL_SECRET = b"tool-secret"
 RTP_PORTS = iter(itertools.chain(range(7650, 7680, 2), range(7700, 7720, 2)))
 failures = 0
@@ -332,6 +340,46 @@ class ElevenApi:
             agent = lines[0].split("agent_id=")[1].split()[0]
             out, status = json.dumps({"signed_url": f"wss://localhost:{WSS}/v1/convai/conversation?agent_id={agent}&conversation_signature={EL_SIG}"}).encode(), b"200 OK"
         s.sendall(b"HTTP/1.1 %s\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s" % (status, len(out), out))
+        s.close()
+
+
+class SessionHook:
+    """elevenlabs_session_url: records each request and whether its signature
+    is valid; the context picks the answer: "fail" a 500, "bad" an https://
+    URL, anything else the mock agent's wss:// URL for the requested agent
+    (or agent-platform when the call named none)."""
+
+    def __init__(self):
+        self.reqs = []
+        ls = socket.socket()
+        ls.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        ls.bind(("127.0.0.1", HOOK))
+        ls.listen(8)
+        threading.Thread(target=lambda: [threading.Thread(target=self.serve, args=(ls.accept()[0],), daemon=True).start() for _ in iter(int, 1)], daemon=True).start()
+
+    def serve(self, s):
+        buf = b""
+        while b"\r\n\r\n" not in buf:
+            buf += s.recv(4096)
+        head, body = buf.split(b"\r\n\r\n", 1)
+        lines = head.decode().split("\r\n")
+        headers = {k.strip().lower(): v.strip() for k, v in (l.split(":", 1) for l in lines[1:] if ":" in l)}
+        while len(body) < int(headers["content-length"]):
+            body += s.recv(4096)
+        ts = headers.get("x-hv-timestamp", "")
+        good = hmac.compare_digest(hmac.new(TOOL_SECRET, ts.encode() + b"." + body, hashlib.sha256).hexdigest(), headers.get("x-hv-signature", ""))
+        fresh = ts.isdigit() and abs(time.time() - int(ts)) < 60
+        self.reqs.append((lines[0], headers, body, good and fresh))
+        req = json.loads(body)
+        if not (good and fresh):
+            s.sendall(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n")
+        elif req["context"] == "fail":
+            s.sendall(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 16\r\n\r\nHOOK-BODY-SECRET")
+        else:
+            agent = req["agent"] or "agent-platform"
+            scheme = "https" if req["context"] == "bad" else "wss"
+            out = json.dumps({"signed_url": f"{scheme}://localhost:{WSS}/v1/convai/conversation?agent_id={agent}&conversation_signature={HOOK_SIG}"}).encode()
+            s.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s" % (len(out), out))
         s.close()
 
 
@@ -885,5 +933,97 @@ check("proxy: tool arguments, results and context are never logged", not any(x i
 check("proxy: the ElevenLabs key, the URL's signature and transcripts never appear in the log",
       not any(x in text for x in ("xi-test-key", EL_SIG, "SECRET-TRANSCRIPT", "conversation_signature")), text[-800:])
 check("proxy: ElevenLabs tool calls are logged by name and status", text.count("tool find_order: 200 in") >= 2, text[-800:])
+
+# ------------------------------------------ ElevenLabs session hook ---
+# A second ferrosip: no ElevenLabs key or agent, the session hook instead.
+HOOK_CFG = f"""loadmodule "sl"
+loadmodule "textops"
+loadmodule "ai"
+modparam("ai", "tls_ca_file", "{CA}")
+modparam("ai", "media_ip", "127.0.0.1")
+modparam("ai", "rtp_port_min", 7620)
+modparam("ai", "rtp_port_max", 7639)
+modparam("ai", "connect_timeout", 5000)
+modparam("ai", "elevenlabs_url", "https://localhost:{ELAPI}")
+modparam("ai", "elevenlabs_session_url", "http://127.0.0.1:{HOOK}/internal/ai/elevenlabs")
+modparam("ai", "tools_secret", "{TOOL_SECRET.decode()}")
+
+request_route {{
+    if (ai_dialog()) exit;
+    if (is_method("INVITE")) {{
+        ai_answer("elevenlabs", "$hdr(X-AI-Prompt)", "", "", "$hdr(X-AI-Context)", "", "$hdr(X-AI-Agent)");
+        exit;
+    }}
+    sl_send_reply(404, "Not Here");
+}}
+"""
+hook = SessionHook()
+hcfg = f"{ROOT}/target/e2e_ai_hook.cfg"
+open(hcfg, "w").write(HOOK_CFG)
+env = {k: v for k, v in os.environ.items() if not k.startswith("ELEVENLABS_")}
+proxy = subprocess.Popen([f"{ROOT}/target/release/ferrosip", "-f", hcfg, "-l", f"udp:127.0.0.1:{PROXY}", "--rpc-socket", f"{ROOT}/target/e2e_ai_hook.sock"],
+                         stderr=subprocess.PIPE, text=True, env=env)
+hlog = wait_listening(proxy)
+threading.Thread(target=lambda: [hlog.append(l) for l in proxy.stderr], daemon=True).start()
+try:
+    el_before, conns_before = len(elapi.reqs), len(mock.conns)
+    ok, rtp = call_up("hook-1", "elevenlabs", "Hooked agent.", "X-AI-Context: t:42\r\nX-AI-Agent: agent_company-7\r\n")
+    check("hook: an ElevenLabs call without a key or agent configured answers", ok is not None)
+    line, h, body, good = hook.reqs[0] if hook.reqs else ("", {}, b"", False)
+    check("hook: one signed POST (HMAC-SHA256 over timestamp.body with tools_secret, timestamp now)",
+          len(hook.reqs) == 1 and line == "POST /internal/ai/elevenlabs HTTP/1.1" and good and h.get("content-type") == "application/json", hook.reqs)
+    check("hook: the body is the call's agent, Call-ID and context",
+          json.loads(body or b"null") == {"agent": "agent_company-7", "call": "hook-1", "context": "t:42"}, body)
+    check("hook: no xi-api-key from ferrosip", "xi-api-key" not in h, h)
+    check("hook: get-signed-url is never called", len(elapi.reqs) == el_before, elapi.reqs[el_before:])
+    time.sleep(0.2)
+    hc = [c for c in mock.conns[conns_before:] if c.path.startswith("/v1/convai/")]
+    check("hook: the WebSocket is the URL the hook returned, over TLS",
+          len(hc) == 1 and hc[0].path == f"/v1/convai/conversation?agent_id=agent_company-7&conversation_signature={HOOK_SIG}" and isinstance(hc[0].sock, ssl.SSLSocket),
+          [c.path for c in hc])
+    check("hook: the initiation carries the prompt", bool(hc) and hc[0].msgs[:1] == [{
+        "type": "conversation_initiation_client_data", "conversation_config_override": {"agent": {"prompt": {"prompt": "Hooked agent."}}}}],
+        hc[0].msgs[:1] if hc else None)
+    if ok:
+        port_ai, _ = media(ok)
+        got = converse(rtp, ("127.0.0.1", port_ai), 0, 50, lin2ulaw, 0.5)
+        sent = {bytes(lin2ulaw(v) for v in tone(440, 8000, 160, i * 160)) for i in range(50)}
+        check("hook: the echoed µ-law arrives byte for byte", sum(p[12:] in sent for p in got) >= 40, sum(p[12:] in sent for p in got))
+        request("BYE", "hook-1", 2, to_tag=hdr(ok, "To").split("tag=")[1])
+        check("hook: BYE answered", recv_sip(resp("hook-1", 200, "BYE")) is not None)
+    rtp.close()
+
+    conns_before = len(mock.conns)
+    ok, rtp = call_up("hook-2", "elevenlabs", "Platform agent.", "X-AI-Context: t:43\r\nX-AI-Agent: \r\n")
+    check("hook: an empty agent argument reaches the hook as \"\"",
+          ok is not None and len(hook.reqs) == 2 and json.loads(hook.reqs[1][2]) == {"agent": "", "call": "hook-2", "context": "t:43"}, hook.reqs[1:])
+    time.sleep(0.2)
+    hc = [c for c in mock.conns[conns_before:] if c.path.startswith("/v1/convai/")]
+    check("hook: ...and the hook's choice of agent is used", len(hc) == 1 and "agent_id=agent-platform&" in hc[0].path, [c.path for c in hc])
+    if ok:
+        request("BYE", "hook-2", 2, to_tag=hdr(ok, "To").split("tag=")[1])
+        recv_sip(resp("hook-2", 200, "BYE"))
+    rtp.close()
+
+    invite("hook-fail", "elevenlabs", "x", next(RTP_PORTS), "X-AI-Context: fail\r\nX-AI-Agent: \r\n")
+    r = recv_sip(resp("hook-fail", 503), 5)
+    check("hook: a 500 from the hook is a 503 with the status", r is not None and "session hook: HTTP 500" in hdr(r, "Warning") and "HOOK-BODY" not in r, r)
+    invite("hook-bad", "elevenlabs", "x", next(RTP_PORTS), "X-AI-Context: bad\r\nX-AI-Agent: \r\n")
+    r = recv_sip(resp("hook-bad", 503), 5)
+    check("hook: a URL that is not ws:// or wss:// is a 503", r is not None and "not a ws:// or wss:// URL" in hdr(r, "Warning") and HOOK_SIG not in r, r)
+    check("hook: get-signed-url is never called", len(elapi.reqs) == el_before, elapi.reqs[el_before:])
+    recent = {c["call_id"]: c for c in json.loads(subprocess.run([f"{ROOT}/target/release/ferroctl", "-s", f"{ROOT}/target/e2e_ai_hook.sock", "ai.recent"],
+                                                                 capture_output=True, text=True).stdout or "[]")}
+    check("hook: ai.recent says why the hooked calls failed",
+          recent.get("hook-fail", {}).get("reason") == "provider unavailable: session hook: HTTP 500" and recent.get("hook-1", {}).get("outcome") == "answered", recent)
+finally:
+    proxy.terminate()
+    proxy.wait(5)
+
+text = "".join(hlog)
+check("hook proxy: no panics", "panicked" not in text, text[-600:])
+check("hook proxy: the failure is logged with the hook's host and status", "(127.0.0.1): session hook: HTTP 500" in text, text[-800:])
+check("hook proxy: the signed URL, its signature and the hook's body never appear in the log",
+      not any(x in text for x in (HOOK_SIG, "conversation_signature", "HOOK-BODY-SECRET", "t:42")), text[-800:])
 print(f"\n{failures} FAILED" if failures else "\nall passed")
 sys.exit(1 if failures else 0)

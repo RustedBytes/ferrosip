@@ -82,9 +82,9 @@ pub struct Call {
     /// The conversation's language code ("" = the provider's default).
     pub language: String,
     /// The company's tools for this call, and the context sent back with
-    /// each of their calls.
+    /// each of their calls (and to the `ElevenLabs` session hook).
     pub tools: Vec<Tool>,
-    pub tool_context: String,
+    pub context: String,
     pub session_id: u64,
     pub started: Instant,
     pub created: SystemTime,
@@ -280,9 +280,21 @@ pub fn elevenlabs_signed_url(pcfg: &provider::Cfg, tls: &Arc<rustls::ClientConfi
     provider::signed_url_answer(status, &body)
 }
 
+/// `ElevenLabs` with `elevenlabs_session_url`: the system behind ferrosip
+/// (which holds the API key and picks the agent) hands out the signed URL.
+/// Neither the URL nor the answer's body is ever logged.
+pub fn elevenlabs_session_url(cb: &tools::Callback, callid: &str, agent: &str, context: &str) -> Result<String, String> {
+    let ts = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let body = provider::session_body(agent, callid, context);
+    let http = tools::http_request(&cb.url, &cb.secret, ts, &body);
+    let (status, body) = tools::post(&cb.url, &cb.tls, cb.timeout, http.as_bytes()).map_err(|e| format!("session hook: {e}"))?;
+    provider::session_answer(status, &body).map_err(|e| format!("session hook: {e}"))
+}
+
 /// Open the provider's WebSocket within `connect_timeout` (`ElevenLabs`:
-/// the signed URL first). Err: why, and the host to log (never a URL: they
-/// carry Gemini's key and `ElevenLabs`' signature).
+/// the signed URL first, from `get-signed-url` or the session hook). Err:
+/// why, and the host to log (never a URL: they carry Gemini's key and
+/// `ElevenLabs`' signature).
 fn open_session(call: &Call, cfg: &Config, pcfg: &provider::Cfg, cancelled: &dyn Fn() -> bool) -> Result<wsc::Client, (String, String)> {
     let started = Instant::now();
     let per_call;
@@ -293,6 +305,9 @@ fn open_session(call: &Call, cfg: &Config, pcfg: &provider::Cfg, cancelled: &dyn
         &per_call
     };
     let url = match call.kind {
+        Kind::ElevenLabs if let Some(cb) = &cfg.elevenlabs_session => {
+            elevenlabs_session_url(cb, &call.callid, &call.agent, &call.context).map_err(|e| (e, cb.url.host.clone()))?
+        }
         Kind::ElevenLabs => {
             let host = wsc::parse_http_url(&pcfg.url).map_or_default(|u| u.host);
             elevenlabs_signed_url(pcfg, &cfg.tls, cfg.connect_timeout).map_err(|e| (e, host))?
@@ -448,7 +463,7 @@ fn session(inner: &Inner, call: &Call, rx: &Receiver<Ev>, sock: &UdpSocket, prom
                                     None => Some("tools_url is not set"),
                                     Some(_) if tools_running >= tools::MAX_IN_FLIGHT => Some("too many tool calls running"),
                                     Some(cb) => {
-                                        if tools::spawn(cb.clone(), call.callid.clone(), call.tool_context.clone(), req.clone(), tool_tx.clone()) {
+                                        if tools::spawn(cb.clone(), call.callid.clone(), call.context.clone(), req.clone(), tool_tx.clone()) {
                                             tools_running = tools_running.saturating_add(1);
                                             None
                                         } else {
@@ -640,7 +655,7 @@ mod tests {
             voice: String::new(),
             language: String::new(),
             tools: Vec::new(),
-            tool_context: String::new(),
+            context: String::new(),
             session_id: 42,
             started: Instant::now(),
             created: SystemTime::UNIX_EPOCH,
@@ -701,6 +716,95 @@ mod tests {
         assert_eq!(elevenlabs_signed_url(&el(base), &tls, Duration::from_secs(5)), Err("HTTP 401 (invalid_api_key)".into()));
         let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
         assert!(elevenlabs_signed_url(&el(format!("http://127.0.0.1:{port}")), &tls, Duration::from_secs(1)).is_err(), "nothing listening");
+    }
+
+    /// A one-shot HTTP server that reads the whole request (headers and
+    /// `Content-Length` body), hands it to `check`, and answers `answer`
+    /// ("": never answers).
+    fn hook_once(answer: String, check: fn(&str)) -> crate::wsc::Url {
+        use std::io::{Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let u = crate::wsc::parse_http_url(&format!("http://{}/internal/ai/elevenlabs", l.local_addr().unwrap())).unwrap();
+        std::thread::spawn(move || {
+            let (mut s, _) = l.accept().unwrap();
+            let mut buf = Vec::new();
+            let mut b = [0u8; 1024];
+            loop {
+                let text = String::from_utf8_lossy(&buf).into_owned();
+                if let Some(end) = text.find("\r\n\r\n") {
+                    let len = text.lines().find_map(|l| l.strip_prefix("Content-Length: ")).and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(0);
+                    if buf.len() >= end.saturating_add(4).saturating_add(len) {
+                        break;
+                    }
+                }
+                let n = s.read(&mut b).unwrap();
+                if n == 0 {
+                    return;
+                }
+                buf.extend_from_slice(&b[..n]);
+            }
+            check(&String::from_utf8_lossy(&buf));
+            if answer.is_empty() {
+                std::thread::sleep(Duration::from_secs(3));
+            } else {
+                s.write_all(answer.as_bytes()).unwrap();
+            }
+        });
+        u
+    }
+
+    fn hook(url: crate::wsc::Url, timeout: Duration) -> tools::Callback {
+        tools::Callback { url, secret: b"hook-secret".to_vec(), timeout, tls: crate::wsc::tls_config(None).unwrap() }
+    }
+
+    fn json_200(body: &str) -> String {
+        format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len())
+    }
+
+    #[test]
+    fn elevenlabs_session_hook_over_http() {
+        let u = hook_once(json_200(r#"{"signed_url":"wss://api.elevenlabs.io/v1/convai/conversation?agent_id=a&conversation_signature=S"}"#), |req| {
+            assert!(req.starts_with("POST /internal/ai/elevenlabs HTTP/1.1\r\n"), "{req}");
+            assert!(req.contains("\r\nContent-Type: application/json\r\n"), "{req}");
+            assert!(!req.to_ascii_lowercase().contains("xi-api-key"), "no key from ferrosip");
+            let (head, body) = req.split_once("\r\n\r\n").unwrap();
+            assert_eq!(body, r#"{"agent":"agent_7","call":"c1@h","context":"t:42"}"#);
+            let ts: u64 = head.lines().find_map(|l| l.strip_prefix("X-Hv-Timestamp: ")).unwrap().parse().unwrap();
+            let sig = head.lines().find_map(|l| l.strip_prefix("X-Hv-Signature: ")).unwrap();
+            assert_eq!(sig, tools::sign(b"hook-secret", ts, body), "HMAC-SHA256(secret, ts.body)");
+            let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_secs();
+            assert!(now.abs_diff(ts) < 60);
+        });
+        let url = elevenlabs_session_url(&hook(u, Duration::from_secs(5)), "c1@h", "agent_7", "t:42").unwrap();
+        assert!(url.ends_with("conversation_signature=S"));
+
+        let u = hook_once(json_200(r#"{"signed_url":"ws://127.0.0.1:9/x"}"#), |req| {
+            assert!(req.ends_with(r#"{"agent":"","call":"c2","context":""}"#), "{req}");
+        });
+        assert_eq!(elevenlabs_session_url(&hook(u, Duration::from_secs(5)), "c2", "", "").unwrap(), "ws://127.0.0.1:9/x");
+    }
+
+    #[test]
+    fn elevenlabs_session_hook_failures() {
+        let refused = "HTTP/1.1 403 Forbidden\r\nContent-Length: 18\r\n\r\n{\"error\":\"secret\"}".to_string();
+        let cases: Vec<(String, &str)> = vec![
+            (refused, "session hook: HTTP 403"),
+            (json_200("not json"), "session hook: HTTP 200, not JSON"),
+            (json_200("{}"), "session hook: HTTP 200, no signed_url"),
+            (json_200(r#"{"signed_url":"https://h/?conversation_signature=S"}"#), "session hook: HTTP 200, signed_url is not a ws:// or wss:// URL"),
+        ];
+        for (answer, want) in cases {
+            let u = hook_once(answer, |_| {});
+            assert_eq!(elevenlabs_session_url(&hook(u, Duration::from_secs(5)), "c", "", "").unwrap_err(), want);
+        }
+        let started = Instant::now();
+        let u = hook_once(String::new(), |_| {});
+        let e = elevenlabs_session_url(&hook(u, Duration::from_millis(300)), "c", "", "").unwrap_err();
+        assert_eq!(e, "session hook: timed out");
+        assert!(started.elapsed() < Duration::from_secs(2));
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let u = crate::wsc::parse_http_url(&format!("http://127.0.0.1:{port}/s")).unwrap();
+        assert!(elevenlabs_session_url(&hook(u, Duration::from_secs(1)), "c", "", "").unwrap_err().starts_with("session hook: "), "nothing listening");
     }
 
     #[test]
