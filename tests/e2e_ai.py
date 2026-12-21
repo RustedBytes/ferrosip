@@ -14,6 +14,12 @@ Live servers (a local WebSocket server that speaks just enough of each).
 - The model's end_call function makes ferrosip send BYE (after answering
   the function call); a provider that drops the session gets the caller a
   BYE too; so does a caller who stops sending RTP.
+- Company tools (tools_url): the declared functions reach the session next
+  to end_call; the model's call becomes a signed POST (HMAC over
+  timestamp.body) with the call id, context and parsed arguments; RTP keeps
+  flowing while the slow callback runs; the result goes back as
+  function_call_output + response.create, a failing tool as "the tool is
+  unavailable"; the log names the tool but never its arguments or result.
 - CANCEL while the provider is still connecting: 200, then 487.
 - Provider refusing the session (401): 503 with a Warning. No PCMU/PCMA,
   or SRTP: 488.
@@ -22,13 +28,14 @@ Live servers (a local WebSocket server that speaks just enough of each).
   with outcome and reason.
 Run from the repo root after `cargo build --release`.
 """
-import base64, hashlib, http.client, json, math, os, random, socket, ssl, struct, subprocess, sys, threading, time
+import base64, hashlib, hmac, http.client, json, math, os, random, socket, ssl, struct, subprocess, sys, threading, time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from harness import wait_listening  # noqa: E402
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-PROXY, UAC, WS, WSS, WEB = 7600, 7602, 7690, 7691, 7695
+PROXY, UAC, WS, WSS, WEB, TOOLS = 7600, 7602, 7690, 7691, 7695, 7696
+TOOL_SECRET = b"tool-secret"
 RTP_PORTS = iter(range(7650, 7680, 2))
 failures = 0
 
@@ -183,8 +190,17 @@ class Mock:
                 instr = m["session"]["instructions"]
                 if "HANGUP" in instr:
                     threading.Timer(1.0, lambda: c.send({"type": "response.output_item.done", "item": {"type": "function_call", "name": "end_call", "call_id": "call_9", "arguments": "{}"}})).start()
+                if "TOOLS" in instr:
+                    threading.Timer(0.5, lambda: (
+                        c.send({"type": "response.function_call_arguments.done", "name": "find_order", "call_id": "call_t1", "arguments": '{"order":"A-1"}'}),
+                        c.send({"type": "response.output_item.done", "item": {"type": "function_call", "name": "broken", "call_id": "call_t2", "arguments": "{}"}}),
+                    )).start()
                 if "CLOSE" in instr:
                     threading.Timer(1.0, lambda: (c.sock.shutdown(socket.SHUT_RDWR))).start()
+            elif t == "response.create":
+                # One response at a time, as OpenAI runs them.
+                c.send({"type": "response.created"})
+                threading.Timer(0.1, lambda: c.send({"type": "response.done"})).start()
             elif t == "input_audio_buffer.append":
                 c.send({"type": "response.output_audio.delta", "item_id": "item_1", "delta": m["audio"]})
         else:
@@ -196,6 +212,37 @@ class Mock:
                 c.send({"serverContent": {"modelTurn": {"parts": [{"inlineData": {"mimeType": "audio/pcm;rate=24000", "data": base64.b64encode(struct.pack("<%dh" % len(out), *out)).decode()}}]}}}, binary=True)
                 return phase + len(out)
         return phase
+
+
+class ToolServer:
+    """tools_url: records each request; find_order answers after 1 s, anything else 500."""
+
+    def __init__(self):
+        self.reqs = []
+        ls = socket.socket()
+        ls.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        ls.bind(("127.0.0.1", TOOLS))
+        ls.listen(8)
+        threading.Thread(target=lambda: [threading.Thread(target=self.serve, args=(ls.accept()[0],), daemon=True).start() for _ in iter(int, 1)], daemon=True).start()
+
+    def serve(self, s):
+        buf = b""
+        while b"\r\n\r\n" not in buf:
+            buf += s.recv(4096)
+        head, body = buf.split(b"\r\n\r\n", 1)
+        lines = head.decode().split("\r\n")
+        headers = {k.strip().lower(): v.strip() for k, v in (l.split(":", 1) for l in lines[1:] if ":" in l)}
+        while len(body) < int(headers["content-length"]):
+            body += s.recv(4096)
+        self.reqs.append((lines[0], headers, body, time.time()))
+        req = json.loads(body)
+        if req["name"] == "find_order":
+            time.sleep(1.0)
+            out = json.dumps({"result": {"status": "shipped", "order": req["arguments"].get("order")}}).encode()
+            s.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s" % (len(out), out))
+        else:
+            s.sendall(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n")
+        s.close()
 
 
 # --------------------------------------------------------------- SIP UAC ---
@@ -350,11 +397,15 @@ modparam("ai", "rtp_port_min", 7620)
 modparam("ai", "rtp_port_max", 7639)
 modparam("ai", "rtp_timeout", 3)
 modparam("ai", "connect_timeout", 5000)
+modparam("ai", "tools_url", "http://127.0.0.1:{TOOLS}/hooks/ai-tools")
+modparam("ai", "tools_secret", "{TOOL_SECRET.decode()}")
 
 request_route {{
     if (ai_dialog()) exit;
     if (is_method("INVITE")) {{
-        if (is_present_hf("X-AI-Voice")) {{
+        if (is_present_hf("X-AI-Tools")) {{
+            ai_answer("$hdr(X-AI-Provider)", "$hdr(X-AI-Prompt)", "", "$hdr(X-AI-Tools)", "$hdr(X-AI-Context)");
+        }} else if (is_present_hf("X-AI-Voice")) {{
             ai_answer("$hdr(X-AI-Provider)", "$hdr(X-AI-Prompt)", "$hdr(X-AI-Voice)");
         }} else {{
             ai_answer("$hdr(X-AI-Provider)", "$hdr(X-AI-Prompt)");
@@ -366,6 +417,7 @@ request_route {{
 """
 
 mock = Mock()
+tools = ToolServer()
 cfg = f"{ROOT}/target/e2e_ai.cfg"
 open(cfg, "w").write(CFG)
 proxy = subprocess.Popen([f"{ROOT}/target/release/ferrosip", "-f", cfg, "-l", f"udp:127.0.0.1:{PROXY}", "--rpc-socket", f"{ROOT}/target/e2e_ai.sock"],
@@ -465,6 +517,52 @@ try:
     check("end_call: the function call is answered", len(hc.of(lambda m: m.get("item", {}).get("type") == "function_call_output")) == 1)
     rtp.close()
 
+    # ------------------------------------------------- company tools ---
+    TOOLS_JSON = json.dumps([
+        {"name": "find_order", "description": "Find an order by its number",
+         "parameters": {"type": "object", "properties": {"order": {"type": "string"}}, "required": ["order"]}},
+        {"name": "broken"},
+    ])
+    th = "X-AI-Tools: b64:" + base64.b64encode(TOOLS_JSON.encode()).decode() + "\r\nX-AI-Context: tenant=42\r\n"
+    ok, rtp = call_up("tool-1", "openai", "TOOLS: look the order up", th)
+    check("tools: 200 OK", ok is not None)
+    port_ai, _ = media(ok)
+    t0 = time.time()
+    got = converse(rtp, ("127.0.0.1", port_ai), 0, 100, lin2ulaw, 0.5)
+    tc = [c for c in mock.conns if any("TOOLS" in m.get("session", {}).get("instructions", "") for m in c.msgs)][0]
+    st = tc.of(lambda m: m.get("type") == "session.update")[0]["session"]
+    check("tools: declared next to end_call, schema as given",
+          [t["name"] for t in st.get("tools", [])] == ["end_call", "find_order", "broken"]
+          and st["tools"][1]["parameters"]["required"] == ["order"] and st["tools"][2]["parameters"] == {"type": "object", "properties": {}}, st.get("tools"))
+    for _ in range(40):
+        if len(tc.of(lambda m: m.get("item", {}).get("type") == "function_call_output")) >= 2:
+            break
+        time.sleep(0.05)
+    by_name = {json.loads(b)["name"]: (line, h, b, at) for line, h, b, at in tools.reqs}
+    check("tools: one POST per call to tools_url", sorted(by_name) == ["broken", "find_order"] and len(tools.reqs) == 2, tools.reqs)
+    line, h, b, at = by_name.get("find_order", ("", {}, b"{}", 0))
+    check("tools: the body carries the call id, context, name and parsed arguments",
+          line == "POST /hooks/ai-tools HTTP/1.1" and json.loads(b) == {"call": "tool-1", "context": "tenant=42", "name": "find_order", "arguments": {"order": "A-1"}},
+          (line, b))
+    want = hmac.new(TOOL_SECRET, h.get("x-hv-timestamp", "").encode() + b"." + b, hashlib.sha256).hexdigest()
+    check("tools: signed (X-Hv-Signature = HMAC-SHA256 over timestamp.body), timestamp now",
+          h.get("x-hv-signature") == want and abs(int(h.get("x-hv-timestamp", "0")) - at) <= 2 and h.get("content-type") == "application/json", h)
+    check("tools: RTP keeps flowing while the tool runs (1 s)", len(got) >= 100, len(got))
+    outs = tc.of(lambda m: m.get("item", {}).get("type") == "function_call_output")
+    o1 = [m for m in outs if m["item"]["call_id"] == "call_t1"]
+    o2 = [m for m in outs if m["item"]["call_id"] == "call_t2"]
+    check("tools: the result goes back to the model",
+          len(o1) == 1 and json.loads(o1[0]["item"]["output"]) == {"result": {"status": "shipped", "order": "A-1"}}, outs)
+    check("tools: a failing tool is 'unavailable'", len(o2) == 1 and json.loads(o2[0]["item"]["output"]) == {"error": "the tool is unavailable"}, outs)
+    after = [m.get("type") for m in tc.msgs[tc.msgs.index(o1[0]):] if m.get("type") != "input_audio_buffer.append"] if o1 else []
+    check("tools: response.create after the result, so the model speaks", after[1:2] == ["response.create"], after[:4])
+    check("tools: the result came after the slow tool, not before", o1 and time.time() - t0 >= 1.0)
+    lst = json.loads(ferroctl("ai.list") or "[]")
+    check("tools: ai.list names the call's tools", any(c.get("tools") == ["find_order", "broken"] for c in lst), lst)
+    request("BYE", "tool-1", 2, to_tag=hdr(ok, "To").split("tag=")[1])
+    check("tools: BYE answered", recv_sip(resp("tool-1", 200, "BYE")) is not None)
+    rtp.close()
+
     ok, rtp = call_up("drop-1", "openai", "CLOSE after one second")
     port_ai, _ = media(ok)
     converse(rtp, ("127.0.0.1", port_ai), 0, 10, lin2ulaw, 0)
@@ -545,5 +643,7 @@ finally:
 text = "".join(log)
 check("proxy: no panics", "panicked" not in text, text[-600:])
 check("proxy: the Gemini key never appears in the log", "gk-test" not in text)
+check("proxy: tool calls are logged by name and status", "tool find_order: 200 in" in text and "tool broken: failed" in text, text[-800:])
+check("proxy: tool arguments, results and context are never logged", not any(x in text for x in ("A-1", "shipped", "tenant=42")))
 print(f"\n{failures} FAILED" if failures else "\nall passed")
 sys.exit(1 if failures else 0)
