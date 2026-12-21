@@ -59,15 +59,15 @@ An assistant that follows that prompt answers it.
 ## Functions
 
 In [`.fsr`](../../docs/glossary.md#fsr):
-`ai.answer(provider, prompt[, voice[, tools[, context[, language]]]])` and `ai.dialog()`. In a Kamailio-style [`.cfg`](../../docs/glossary.md#cfg):
+`ai.answer(provider, prompt[, voice[, tools[, context[, language[, agent]]]]])` and `ai.dialog()`. In a Kamailio-style [`.cfg`](../../docs/glossary.md#cfg):
 `ai_answer()` and `ai_dialog()`.
 
-**`ai_answer(provider, prompt [, voice [, tools [, context [, language]]]])`**: answers an
+**`ai_answer(provider, prompt [, voice [, tools [, context [, language [, agent]]]]])`**: answers an
 [initial](../../docs/glossary.md#initial-request)
 [INVITE](../../docs/glossary.md#invite) with the AI. Every argument may
 contain variables.
 
-- `provider`: `openai`, `gemini` or `elevenlabs`.
+- `provider`: `openai`, `gemini` or `elevenlabs` (in `.fsr`, a literal).
 - `prompt`: the system prompt / instructions.
   - A header can't carry line breaks. So a value that starts with `b64:` is
     base64-decoded first: `X-AI-Prompt: b64:TGluZSBvbmUKTGluZSB0d28=`.
@@ -86,6 +86,12 @@ contain variables.
   ignore it: they follow the caller and the prompt (Gemini's native-audio
   models take no language code). A value that isn't letters, digits and
   `-` (at most 16) is ignored with a log line.
+- `agent`: ElevenLabs only, the agent to talk to on this call instead of
+  `elevenlabs_agent` (same key and URL), e.g. a company's own agent with
+  its tools attached. 1-64 of `A-Z a-z 0-9 _ -`; `""` is the configured
+  agent, and so is an invalid id (with a log line). With an agent here,
+  `elevenlabs_agent` may be unset. `ai.list` and `ai.recent` still say
+  `elevenlabs`; the agent id isn't logged.
 
 The function sends `100 Trying` and opens the provider session. Then it
 answers `200 OK` with an [SDP](../../docs/glossary.md#sdp) answer. It
@@ -268,7 +274,7 @@ within `tools_timeout`, no connection — gives the model
 | `gemini_voice` | `Puck` | Default voice |
 | `gemini_url` | `wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent` | Endpoint (`?key=` is appended) |
 | `elevenlabs_key` / `elevenlabs_key_file` | `$ELEVENLABS_API_KEY` | ElevenLabs API key, sent as `xi-api-key` to fetch the signed URL |
-| `elevenlabs_agent` | `$ELEVENLABS_AGENT_ID` | The agent's id. ElevenLabs is configured only with both a key and an agent |
+| `elevenlabs_agent` | `$ELEVENLABS_AGENT_ID` | The default agent's id. ElevenLabs is configured only with a key and an agent (this one, or one in the provider argument) |
 | `elevenlabs_url` | `https://api.elevenlabs.io` | API base (a regional host, a proxy or a mock); `/v1/convai/conversation/get-signed-url` is appended |
 | `media_ip` | the SIP address | IP put in the SDP answer. Set it when listening on 0.0.0.0 or behind NAT |
 | `rtp_port_min`, `rtp_port_max` | 30000, 30999 | RTP ports (even ones are used) |
@@ -314,7 +320,16 @@ What the agent must allow and have, set where it is created:
   input format), which saves resampling on phone calls;
 - an empty first message (ferrosip greets with `first_message`);
 - the `end_call` system tool, so it can hang up;
-- the company's client tools, if any (see [Tools](#tools)).
+- the company's client tools, if any (see [Tools](#tools)). ElevenLabs
+  refuses a `tool_ids` override naming tools that are not attached to the
+  agent (it closes with 1008 "Tool IDs not attached to this agent"). So a
+  company with its own tools needs its own agent with them attached,
+  passed as the `agent` argument; companies without tools can share the
+  default `elevenlabs_agent`.
+
+Checked against the live API: an agent set to `ulaw_8000` reports it both
+ways in `conversation_initiation_metadata`; the `user_message` greeting
+works; a `client_tool_call` → `client_tool_result` round trip works.
 
 Messages handled: `conversation_initiation_metadata`, `audio`,
 `interruption`, `ping` (answered with `pong` at once), `client_tool_call`,
@@ -392,12 +407,14 @@ ElevenLabs signed-URL endpoint. It covers:
   else is set), the greeting after the metadata, µ-law audio byte for byte
   and 16 kHz PCM audibly, ping/pong, a tool call round trip and a failing
   tool, `end_call` with a normal close (the goodbye plays, then BYE), a 401
-  from get-signed-url, and a log free of the key, the signature and
-  transcripts;
+  from get-signed-url, a per-call agent (the `agent` argument) and a bad
+  agent id (the configured agent instead), and a log free of the key, the
+  signature and transcripts;
+- an `.fsr` routing that passes the language and agent in variables compiles;
 - CANCEL while connecting, a 401 from the provider, and the codec, SRTP and
   provider-name refusals.
 
 The wire formats follow the providers' published realtime protocols: OpenAI
 GA events, also accepting the beta `response.audio.delta`; the ElevenLabs
-Agents WebSocket API. They are tested against the mocks, not against the
-live services.
+Agents WebSocket API. They are tested against the mocks; the ElevenLabs
+points listed above were also checked live.

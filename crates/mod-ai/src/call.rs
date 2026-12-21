@@ -68,6 +68,8 @@ pub struct Call {
     /// The call's leg in the UA engine (set when the engine takes the INVITE).
     pub leg: OnceLock<UaLegId>,
     pub kind: Kind,
+    /// `ElevenLabs`: this call's agent ("" = `elevenlabs_agent`).
+    pub agent: String,
     /// The caller's From (with its tag) and our To (without ours).
     pub from_hdr: String,
     pub to_hdr: String,
@@ -283,6 +285,13 @@ pub fn elevenlabs_signed_url(pcfg: &provider::Cfg, tls: &Arc<rustls::ClientConfi
 /// carry Gemini's key and `ElevenLabs`' signature).
 fn open_session(call: &Call, cfg: &Config, pcfg: &provider::Cfg, cancelled: &dyn Fn() -> bool) -> Result<wsc::Client, (String, String)> {
     let started = Instant::now();
+    let per_call;
+    let pcfg = if call.agent.is_empty() {
+        pcfg
+    } else {
+        per_call = provider::Cfg { model: call.agent.clone(), ..pcfg.clone() };
+        &per_call
+    };
     let url = match call.kind {
         Kind::ElevenLabs => {
             let host = wsc::parse_http_url(&pcfg.url).map_or_default(|u| u.host);
@@ -622,6 +631,7 @@ mod tests {
             callid: "abc@h".into(),
             leg: OnceLock::new(),
             kind: Kind::OpenAi,
+            agent: String::new(),
             from_hdr: "<sip:a@x>;tag=f1".into(),
             to_hdr: "<sip:ai@x>".into(),
             codec: Codec::Pcma,
