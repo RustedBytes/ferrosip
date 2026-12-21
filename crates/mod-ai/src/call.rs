@@ -77,6 +77,8 @@ pub struct Call {
     /// The system prompt and voice override this call was answered with.
     pub prompt: String,
     pub voice: String,
+    /// The conversation's language code ("" = the provider's default).
+    pub language: String,
     /// The company's tools for this call, and the context sent back with
     /// each of their calls.
     pub tools: Vec<Tool>,
@@ -124,6 +126,9 @@ impl Call {
         if let Some(o) = v.as_object_mut() {
             if !self.voice.is_empty() {
                 o.insert("voice".into(), serde_json::json!(self.voice));
+            }
+            if !self.language.is_empty() {
+                o.insert("language".into(), serde_json::json!(self.language));
             }
             if !self.tools.is_empty() {
                 o.insert("tools".into(), serde_json::json!(self.tools.iter().map(|t| t.name.as_str()).collect::<Vec<_>>()));
@@ -265,16 +270,37 @@ fn fail(inner: &Inner, call: &Call, code: u16, reason: &str, why: &str) -> End {
     End::Failed("failed", why.to_string())
 }
 
+/// `ElevenLabs`: a signed WebSocket URL for the agent (valid for 15
+/// minutes to start a conversation). Never logged: it holds a signature.
+pub fn elevenlabs_signed_url(pcfg: &provider::Cfg, tls: &Arc<rustls::ClientConfig>, timeout: Duration) -> Result<String, String> {
+    let (u, req) = provider::signed_url_request(pcfg)?;
+    let (status, body) = tools::post(&u, tls, timeout, req.as_bytes())?;
+    provider::signed_url_answer(status, &body)
+}
+
+/// Open the provider's WebSocket within `connect_timeout` (`ElevenLabs`:
+/// the signed URL first). Err: why, and the host to log (never a URL: they
+/// carry Gemini's key and `ElevenLabs`' signature).
+fn open_session(call: &Call, cfg: &Config, pcfg: &provider::Cfg, cancelled: &dyn Fn() -> bool) -> Result<wsc::Client, (String, String)> {
+    let started = Instant::now();
+    let url = match call.kind {
+        Kind::ElevenLabs => {
+            let host = wsc::parse_http_url(&pcfg.url).map_or_default(|u| u.host);
+            elevenlabs_signed_url(pcfg, &cfg.tls, cfg.connect_timeout).map_err(|e| (e, host))?
+        }
+        _ => provider::target(call.kind, pcfg).0,
+    };
+    let headers = provider::target(call.kind, pcfg).1;
+    let left = cfg.connect_timeout.saturating_sub(started.elapsed()).max(Duration::from_millis(100));
+    wsc::Client::connect(&url, &headers, &cfg.tls, left, cancelled).map_err(|e| (e, wsc::parse_url(&url).map_or_default(|u| u.host)))
+}
+
 fn session(inner: &Inner, call: &Call, rx: &Receiver<Ev>, sock: &UdpSocket, prompt: &str, voice: &str) -> End {
     let cfg: &Config = &inner.cfg;
-    let pcfg = match call.kind {
-        Kind::OpenAi => &cfg.openai,
-        Kind::Gemini => &cfg.gemini,
-    };
-    let (url, headers) = provider::target(call.kind, pcfg);
+    let pcfg = cfg.provider(call.kind);
     let cancelled = || call.lock().cancelled || call.stopping.load(Ordering::Relaxed);
     let connecting = Instant::now();
-    let mut ws = match wsc::Client::connect(&url, &headers, &cfg.tls, cfg.connect_timeout, &cancelled) {
+    let mut ws = match open_session(call, cfg, pcfg, &cancelled) {
         Ok(ws) => {
             connect_hist(call.kind).observe(connecting.elapsed());
             ws
@@ -283,16 +309,17 @@ fn session(inner: &Inner, call: &Call, rx: &Receiver<Ev>, sock: &UdpSocket, prom
             let _ = e;
             return fail_487();
         }
-        Err(e) => {
-            // The URL carries Gemini's key: log the host only.
-            let host = wsc::parse_url(&url).map_or_default(|u| u.host);
+        Err((e, host)) => {
             sip_core::elog!("ai: call {}: cannot reach {} ({host}): {e}", call.callid, call.kind.name());
             inner.failed.fetch_add(1, Ordering::Relaxed);
             return fail(inner, call, 503, "Service Unavailable", &format!("provider unavailable: {}", e.chars().take(120).collect::<String>()));
         }
     };
     let mut sess = Session::new(call.kind, call.codec);
-    for m in sess.setup(pcfg, &Setup { prompt, voice, first_message: &cfg.first_message, end_call_tool: cfg.end_call_tool, tools: &call.tools }) {
+    for m in sess.setup(
+        pcfg,
+        &Setup { prompt, voice, first_message: &cfg.first_message, end_call_tool: cfg.end_call_tool, tools: &call.tools, language: &call.language },
+    ) {
         if let Err(e) = ws.send_text(&m) {
             return fail(inner, call, 503, "Service Unavailable", &format!("provider session: {e}"));
         }
@@ -331,6 +358,9 @@ fn session(inner: &Inner, call: &Call, rx: &Receiver<Ev>, sock: &UdpSocket, prom
     // Tool calls run on their own threads; results come back here.
     let (tool_tx, tool_rx) = std::sync::mpsc::channel::<tools::Done>();
     let mut tools_running = 0usize;
+    // `ElevenLabs` ends a conversation by closing the socket: what is
+    // queued for the caller still plays, then BYE.
+    let mut ws_open = true;
 
     loop {
         let now = Instant::now();
@@ -354,6 +384,9 @@ fn session(inner: &Inner, call: &Call, rx: &Receiver<Ev>, sock: &UdpSocket, prom
         while let Ok(done) = tool_rx.try_recv() {
             tools_running = tools_running.saturating_sub(1);
             sip_core::elog!("ai: call {}: tool {}: {}", call.callid, done.name, done.log);
+            if !ws_open {
+                continue;
+            }
             for m in sess.tool_output(&done.id, &done.name, done.result.as_ref().map_err(|_| ())) {
                 if let Err(e) = ws.send_text(&m) {
                     return End::Bye(format!("AI session: {e}"));
@@ -372,7 +405,14 @@ fn session(inner: &Inner, call: &Call, rx: &Receiver<Ev>, sock: &UdpSocket, prom
         ws.poll(&mut events);
         for e in events.drain(..) {
             match e {
-                Event::Closed(why) => return End::Bye(format!("AI session closed: {why}")),
+                Event::Closed(why) => {
+                    // `ElevenLabs` closes normally once its end_call has run.
+                    if call.kind != Kind::ElevenLabs || !(hangup_at.is_some() || why.starts_with("closed (1000)")) {
+                        return End::Bye(format!("AI session closed: {why}"));
+                    }
+                    ws_open = false;
+                    hangup_at.get_or_insert(now);
+                }
                 Event::Message(m) => {
                     actions.clear();
                     sess.on_message(&m, &mut actions);
@@ -409,6 +449,9 @@ fn session(inner: &Inner, call: &Call, rx: &Receiver<Ev>, sock: &UdpSocket, prom
                                 };
                                 if let Some(why) = refused {
                                     sip_core::elog!("ai: call {}: tool {}: {why}", call.callid, req.name);
+                                    if !ws_open {
+                                        continue;
+                                    }
                                     for m in sess.tool_output(&req.id, &req.name, Err(())) {
                                         if let Err(e) = ws.send_text(&m) {
                                             return End::Bye(format!("AI session: {e}"));
@@ -417,6 +460,10 @@ fn session(inner: &Inner, call: &Call, rx: &Receiver<Ev>, sock: &UdpSocket, prom
                                 }
                             }
                             Action::Ready => {}
+                            Action::End(why) => {
+                                sip_core::elog!("ai: call {}: {why}", call.callid);
+                                return End::Bye(why);
+                            }
                             Action::Log(l) => sip_core::elog!("ai: call {}: {l}", call.callid),
                         }
                     }
@@ -443,7 +490,8 @@ fn session(inner: &Inner, call: &Call, rx: &Receiver<Ev>, sock: &UdpSocket, prom
                     }
                     last_rtp = Instant::now();
                     call.rtp_in.fetch_add(1, Ordering::Relaxed);
-                    if let Some(m) = sess.audio(payload)
+                    if ws_open
+                        && let Some(m) = sess.audio(payload)
                         && let Err(e) = ws.send_text(&m)
                     {
                         return End::Bye(format!("AI session: {e}"));
@@ -580,6 +628,7 @@ mod tests {
             local: "192.0.2.1:30000".parse().unwrap(),
             prompt: "P".into(),
             voice: String::new(),
+            language: String::new(),
             tools: Vec::new(),
             tool_context: String::new(),
             session_id: 42,
@@ -598,6 +647,50 @@ mod tests {
             rtp_out: AtomicU64::new(0),
             stopping: AtomicBool::new(false),
         }
+    }
+
+    /// A one-shot HTTP server: checks the request with `check`, answers `answer`.
+    fn http_once(answer: &'static str, check: fn(&str)) -> String {
+        use std::io::{Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", l.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let (mut s, _) = l.accept().unwrap();
+            let mut buf = Vec::new();
+            let mut b = [0u8; 1024];
+            while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = s.read(&mut b).unwrap();
+                if n == 0 {
+                    return;
+                }
+                buf.extend_from_slice(&b[..n]);
+            }
+            check(&String::from_utf8_lossy(&buf));
+            s.write_all(answer.as_bytes()).unwrap();
+        });
+        base
+    }
+
+    fn el(url: String) -> provider::Cfg {
+        provider::Cfg { url, model: "agent_9".into(), key: "xi-key".into(), voice: String::new() }
+    }
+
+    #[test]
+    fn elevenlabs_signed_url_over_http() {
+        let tls = crate::wsc::tls_config(None).unwrap();
+        let body = r#"{"signed_url":"ws://127.0.0.1:9/v1/convai/conversation?agent_id=agent_9&conversation_signature=S"}"#;
+        let answer: &'static str =
+            Box::leak(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len()).into_boxed_str());
+        let base = http_once(answer, |req| {
+            assert!(req.starts_with("GET /v1/convai/conversation/get-signed-url?agent_id=agent_9 HTTP/1.1\r\n"), "{req}");
+            assert!(req.contains("\r\nxi-api-key: xi-key\r\n"), "{req}");
+        });
+        let url = elevenlabs_signed_url(&el(base), &tls, Duration::from_secs(5)).unwrap();
+        assert!(url.ends_with("conversation_signature=S"));
+        let base = http_once("HTTP/1.1 401 Unauthorized\r\nContent-Length: 39\r\n\r\n{\"detail\":{\"status\":\"invalid_api_key\"}}", |_| {});
+        assert_eq!(elevenlabs_signed_url(&el(base), &tls, Duration::from_secs(5)), Err("HTTP 401 (invalid_api_key)".into()));
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        assert!(elevenlabs_signed_url(&el(format!("http://127.0.0.1:{port}")), &tls, Duration::from_secs(1)).is_err(), "nothing listening");
     }
 
     #[test]

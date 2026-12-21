@@ -1,6 +1,6 @@
 [package]
 name = "mod-ai"
-description = "Answer SIP calls with a realtime voice AI (OpenAI Realtime, Gemini Live)"
+description = "Answer SIP calls with a realtime voice AI (OpenAI Realtime, Gemini Live, ElevenLabs Agents)"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true

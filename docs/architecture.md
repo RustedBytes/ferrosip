@@ -59,7 +59,7 @@ ferrosip/
 │   ├── mod-ops/               keepalive, sipdump (text + pcap), evapi
 │   ├── mod-lua/               app_lua (Lua 5.4 via mlua, KEMI-style KSR API)
 │   ├── mod-webui/             webui: read-only admin UI (Preact + TypeScript SPA, embedded)
-│   ├── mod-ai/                ai: answer calls with OpenAI Realtime / Gemini Live
+│   ├── mod-ai/                ai: answer calls with OpenAI Realtime / Gemini Live / ElevenLabs
 │   ├── mod-b2bua/             b2bua: third-party call control on sip-ua (connect, move, hang up)
 │   ├── sip-ua/                sans-IO SIP UA engine (UAC/UAS dialogs) for B2BUAs (docs/sip-ua.md)
 │   ├── mod-prometheus/        prometheus: exporter with labels, latency histograms

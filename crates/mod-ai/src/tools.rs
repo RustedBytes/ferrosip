@@ -40,9 +40,13 @@ pub struct Tool {
     pub description: String,
     /// A JSON Schema object (passed to the provider as given).
     pub parameters: Value,
+    /// The provider's own id for this tool ("" = none). `ElevenLabs` can't
+    /// take tool declarations per conversation: its tools live in the
+    /// workspace and the conversation selects them by id.
+    pub id: String,
 }
 
-/// `[{"name", "description", "parameters"}]` → the tools; "" → none. Any
+/// `[{"name", "description", "parameters", "id"}]` → the tools; "" → none. Any
 /// problem refuses the whole list (the caller then offers `end_call` only).
 /// Like the prompt, a value that starts with `b64:` is base64 (a header
 /// can carry it).
@@ -94,7 +98,12 @@ pub fn parse(s: &str) -> Result<Vec<Tool>, String> {
             Some(p @ Value::Object(_)) => p.clone(),
             Some(_) => return Err(format!("tool {name}: parameters is not an object")),
         };
-        tools.push(Tool { name: name.to_string(), description, parameters });
+        let id = match o.get("id") {
+            None | Some(Value::Null) => String::new(),
+            Some(Value::String(d)) if valid_name(d) => d.clone(),
+            Some(_) => return Err(format!("tool {name}: bad id (want 1-64 of A-Z a-z 0-9 _ -)")),
+        };
+        tools.push(Tool { name: name.to_string(), description, parameters, id });
     }
     Ok(tools)
 }
@@ -371,7 +380,13 @@ mod tests {
         assert_eq!(t.len(), 2);
         assert_eq!((t[0].name.as_str(), t[0].description.as_str()), ("find_order", "Look up an order"));
         assert_eq!(t[0].parameters["required"], json!(["n"]));
-        assert_eq!(t[1], Tool { name: "a-B_9".into(), description: String::new(), parameters: json!({"type": "object", "properties": {}}) });
+        assert_eq!(t[1], Tool { name: "a-B_9".into(), description: String::new(), parameters: json!({"type": "object", "properties": {}}), id: String::new() });
+        let t = parse(r#"[{"name":"find_order","id":"tool_01jx-AB"},{"name":"b","id":null}]"#).unwrap();
+        assert_eq!((t[0].id.as_str(), t[1].id.as_str()), ("tool_01jx-AB", ""));
+        let long_id = format!(r#"[{{"name":"x","id":"{}"}}]"#, "i".repeat(65));
+        for bad in [r#"[{"name":"x","id":""}]"#, r#"[{"name":"x","id":"a/b"}]"#, r#"[{"name":"x","id":7}]"#, long_id.as_str()] {
+            assert!(parse(bad).is_err(), "{bad}");
+        }
         let too_many = format!("[{}]", (0..33).map(|i| format!(r#"{{"name":"t{i}"}}"#)).collect::<Vec<_>>().join(","));
         let max = format!("[{}]", (0..32).map(|i| format!(r#"{{"name":"t{i}"}}"#)).collect::<Vec<_>>().join(","));
         assert_eq!(parse(&max).unwrap().len(), 32);

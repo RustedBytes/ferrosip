@@ -146,7 +146,7 @@ The overviews are in [docs/modules-overview.md](docs/modules-overview.md).
 | [`mod-webui`](crates/mod-webui/README.md) | webui: read-only admin web UI (Preact + TypeScript, embedded) and its JSON API |
 | [`mod-prometheus`](crates/mod-prometheus/README.md) | prometheus: Prometheus exporter (native names, labels, latency histograms, process metrics); Grafana dashboard in `examples/monitoring` |
 | [`mod-b2bua`](crates/mod-b2bua/README.md) | b2bua: third-party call control: ferrosip calls both parties and stays in the call (connect, move, hang up) |
-| [`mod-ai`](crates/mod-ai/README.md) | ai: answer SIP calls with a realtime voice AI (OpenAI Realtime, Gemini Live), prompt from the call |
+| [`mod-ai`](crates/mod-ai/README.md) | ai: answer SIP calls with a realtime voice AI (OpenAI Realtime, Gemini Live, ElevenLabs Agents), prompt from the call |
 
 ## License
 

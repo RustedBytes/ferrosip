@@ -457,8 +457,8 @@ password_hash = "sha256:…"   # ferroctl webui-hash
 
 > Full reference: [`mod-ai`](../crates/mod-ai/README.md).
 
-The `ai` module answers a call with OpenAI Realtime or Gemini Live,
-using a system prompt taken from the call (for example a header):
+The `ai` module answers a call with OpenAI Realtime, Gemini Live or an
+ElevenLabs agent, using a system prompt taken from the call (for example a header):
 
 ```rust
 import ai
@@ -468,7 +468,7 @@ route main(msg: Request) {
         exit
     }
     if msg.method == INVITE && msg.ruri.user == "ai" {
-        ai.answer("openai", msg.headers["X-AI-Prompt"])   // or "gemini"; optional voice, tools, context
+        ai.answer("openai", msg.headers["X-AI-Prompt"])   // or "gemini", "elevenlabs"; optional voice, tools, context, language
     }
     …
 }
@@ -479,6 +479,7 @@ route main(msg: Request) {
   WebSocket.
   - OpenAI: µ-law passthrough.
   - Gemini: 16/24 kHz PCM, resampled.
+  - ElevenLabs: µ-law 8 kHz or PCM, as the agent is configured.
   - Barge-in, a greeting, and an `end_call` function the model uses to
     hang up.
 - **Limits:** `max_calls`, `max_duration`, an RTP timeout.

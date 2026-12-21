@@ -2,7 +2,8 @@
 
 Answer SIP calls with a realtime voice AI. Use it when you want a phone
 number that a caller can talk to, such as an automated front desk. The `ai`
-module lets a caller talk to **OpenAI Realtime** or **Gemini Live**.
+module lets a caller talk to **OpenAI Realtime**, **Gemini Live** or an
+**ElevenLabs agent** (Agents Platform).
 
 ferrosip answers the call itself. It bridges the caller's audio to the
 provider's voice model. The system prompt comes from the call, for example
@@ -10,12 +11,18 @@ from a header that the calling system sets.
 
 | Module | Kamailio module (`loadmodule`) | Purpose |
 |---|---|---|
-| `ai` | none (ferrosip's own) | Answer calls with OpenAI Realtime or Gemini Live |
+| `ai` | none (ferrosip's own) | Answer calls with OpenAI Realtime, Gemini Live or ElevenLabs |
 
 ```
-caller ──SIP──▶ ferrosip ──WebSocket (TLS)──▶ OpenAI Realtime / Gemini Live
+caller ──SIP──▶ ferrosip ──WebSocket (TLS)──▶ OpenAI Realtime / Gemini Live / ElevenLabs
        ◀─RTP──▶ (G.711 ⇄ provider audio)
 ```
+
+| Provider | `provider` | Connects with | Audio to and from the provider |
+|---|---|---|---|
+| OpenAI Realtime | `openai` | `openai_url?model=…`, `Authorization: Bearer` | G.711 µ-law both ways |
+| Gemini Live | `gemini` (or `google`) | `gemini_url?key=…` | 16 kHz PCM up, 24 kHz PCM down |
+| ElevenLabs Agents | `elevenlabs` | a signed URL from `elevenlabs_url` (`xi-api-key`), then its WebSocket | what the agent is set to: `ulaw_8000` or `pcm_*` |
 
 The caller's audio arrives as [RTP](../../docs/glossary.md#rtp). ferrosip
 talks to the provider over a [WebSocket](../../docs/glossary.md#websocket).
@@ -52,27 +59,33 @@ An assistant that follows that prompt answers it.
 ## Functions
 
 In [`.fsr`](../../docs/glossary.md#fsr):
-`ai.answer(provider, prompt[, voice[, tools[, context]]])` and `ai.dialog()`. In a Kamailio-style [`.cfg`](../../docs/glossary.md#cfg):
+`ai.answer(provider, prompt[, voice[, tools[, context[, language]]]])` and `ai.dialog()`. In a Kamailio-style [`.cfg`](../../docs/glossary.md#cfg):
 `ai_answer()` and `ai_dialog()`.
 
-**`ai_answer(provider, prompt [, voice [, tools [, context]]])`**: answers an
+**`ai_answer(provider, prompt [, voice [, tools [, context [, language]]]])`**: answers an
 [initial](../../docs/glossary.md#initial-request)
 [INVITE](../../docs/glossary.md#invite) with the AI. Every argument may
 contain variables.
 
-- `provider`: `openai` or `gemini`.
+- `provider`: `openai`, `gemini` or `elevenlabs`.
 - `prompt`: the system prompt / instructions.
   - A header can't carry line breaks. So a value that starts with `b64:` is
     base64-decoded first: `X-AI-Prompt: b64:TGluZSBvbmUKTGluZSB0d28=`.
   - An empty prompt uses `default_prompt`.
 - `voice`: overrides the provider's default voice for this call (`""`:
-  the default).
+  the default). For ElevenLabs, a voice id (the agent's own voice when
+  empty).
 - `tools`: the company's own functions for this call, offered to the
   model next to `end_call` (see [Tools](#tools)). `""` or a JSON array
   `[{"name", "description", "parameters"}]`; `b64:…` is base64, as for the
   prompt.
 - `context`: an opaque string (at most 512 bytes) sent back with each tool
   call, so the system answering it knows the company and the call.
+- `language`: the conversation's language for ElevenLabs, a code such as
+  `uk`, `en`, `tr` or `pt-br` (`""`: the agent's own). OpenAI and Gemini
+  ignore it: they follow the caller and the prompt (Gemini's native-audio
+  models take no language code). A value that isn't letters, digits and
+  `-` (at most 16) is ignored with a log line.
 
 The function sends `100 Trying` and opens the provider session. Then it
 answers `200 OK` with an [SDP](../../docs/glossary.md#sdp) answer. It
@@ -85,7 +98,7 @@ says why:
 |---|---|
 | 488 | No PCMU/PCMA in the offer, SRTP, or no SDP |
 | 486 | `max_calls` reached |
-| 503 | The provider is unreachable or refused the session (e.g. a bad key: `Warning: 399 ferrosip "AI provider unavailable: HTTP/1.1 401 …"`), no key is configured, or no RTP port is free |
+| 503 | The provider is unreachable or refused the session (e.g. a bad key: `Warning: 399 ferrosip "AI provider unavailable: HTTP/1.1 401 …"`; ElevenLabs: `… HTTP 401 (invalid_api_key)`), no key (ElevenLabs: no key or no agent) is configured, or no RTP port is free |
 | 400 | Prompt too long, bad base64, no Contact |
 | 500 | Unknown provider name |
 
@@ -121,20 +134,34 @@ Via sent-by (`lenient_matching`). The module no longer needs `tm`.
   turn-taking.
 - **Gemini:** caller audio is resampled to 16 kHz PCM. The answer (24 kHz
   PCM) is resampled to 8 kHz with a windowed-sinc filter.
+- **ElevenLabs:** the formats come from the agent's configuration, in
+  `conversation_initiation_metadata`. `ulaw_8000` passes through like
+  OpenAI's (set it both ways on the agent for telephony); `pcm_8000` …
+  `pcm_48000` (the default is `pcm_16000`) is resampled. Any other format
+  (MP3, Opus) ends the call with a log line saying which. Caller audio
+  before the metadata is dropped.
 - **Barge-in:** the caller may talk over the AI. OpenAI signals this with
-  `input_audio_buffer.speech_started`, Gemini with `interrupted`. Queued
-  audio is then dropped at once. OpenAI is told how much was heard
+  `input_audio_buffer.speech_started`, Gemini with `interrupted`,
+  ElevenLabs with `interruption`. Queued audio is then dropped at once
+  (ElevenLabs: so are late chunks of the interrupted answer, by event id). OpenAI is told how much was heard
   (`conversation.item.truncate`), so its transcript matches.
 - **Greeting:** once connected, the AI gets `first_message` as a user turn,
-  so it speaks first. Set it to `""` to let the caller speak first.
+  so it speaks first (ElevenLabs: a `user_message` after the metadata).
+  Set it to `""` to let the caller speak first. For ElevenLabs, leave the
+  agent's own first message empty, or the agent greets twice.
 - **Ending:**
   - The caller's BYE closes the provider session.
   - The model can hang up. It is given an `end_call` function, and ferrosip
-    sends BYE once the goodbye has played.
+    sends BYE once the goodbye has played. An ElevenLabs agent uses its
+    own `end_call` system tool (enable it on the agent): ferrosip sees the
+    `agent_tool_response` and the normal close that follows, plays what is
+    queued, then sends BYE.
   - Other functions the routing declares are answered over HTTP (see
     [Tools](#tools)).
   - ferrosip also sends BYE when:
-    - the provider closes the session;
+    - the provider closes the session (for ElevenLabs a normal close is
+      the agent ending the call, as above);
+    - ElevenLabs reports a `client_error` (logged with its code and name);
     - no RTP arrives for `rtp_timeout`;
     - `max_duration` passes;
     - no ACK arrives for the 200 within 32 s;
@@ -147,8 +174,8 @@ The routing can give each call its own functions, on top of `end_call`:
 look up an order, book a visit, check a balance. ferrosip doesn't run them.
 It declares them to the model and, when the model calls one, asks
 `tools_url` for the result. The system behind `tools_url` (a PBX, an MCP
-client) holds any credentials the tools need. Both providers work the same
-way.
+client) holds any credentials the tools need. All providers work the same
+way; ElevenLabs needs its tools created in advance (see below).
 
 ```rust
 ai.answer("openai", prompt, "", tools_json, "tenant=42")
@@ -161,6 +188,19 @@ ai.answer("openai", prompt, "", tools_json, "tenant=42")
 | `name` | yes | `^[A-Za-z0-9_-]{1,64}$`; not `end_call` |
 | `description` | no | What it does and when to use it (the model reads it) |
 | `parameters` | no | A JSON Schema object; default `{"type":"object","properties":{}}`. Gemini takes an OpenAPI subset of JSON Schema: it gets the schema as given |
+| `id` | no | ElevenLabs only: the tool's id in the ElevenLabs workspace, `^[A-Za-z0-9_-]{1,64}$`. Ignored by the others |
+
+**ElevenLabs tools.** An ElevenLabs conversation can't declare tools
+inline. Tools are created in the workspace as *client* tools (the name
+matching `name` here, the parameters, and "wait for response" on), and
+the call picks them with `conversation_config_override.agent.prompt.tool_ids`:
+ferrosip sends the `id`s of this call's tools. A `client_tool_call` is
+then answered through `tools_url` like the other providers' calls, and
+goes back as `client_tool_result` with `result` the JSON text of the
+result (`is_error: false`), or `{"error":"the tool is unavailable"}` with
+`is_error: true`. A call that says `expects_response: false` still runs,
+but nothing is sent back (the agent isn't waiting for it). A name not
+declared on this call gets `unknown function` with `is_error: true`.
 
 The whole list is ignored, with a log line, and the call goes on with
 `end_call` only, when: it is not valid JSON, it has more than 32 tools or a
@@ -181,7 +221,8 @@ Connection: close
 
 - `call`: the AI call's id as ferrosip logs it (the SIP Call-ID).
 - `arguments`: always an object. OpenAI sends them as a JSON string, which
-  is parsed; anything unparsable becomes `{}`.
+  is parsed; anything unparsable becomes `{}`. ElevenLabs' `parameters`
+  are passed as they come.
 - `X-Hv-Signature`: lowercase hex HMAC-SHA256 with `tools_secret` over
   `<X-Hv-Timestamp>.<body>` (the exact bytes sent).
 
@@ -189,7 +230,7 @@ Answer `200` with `{"result": <any JSON>}`. The result goes to the model:
 OpenAI gets a `function_call_output` item and a `response.create`, so it
 speaks the answer (if a response is still running, the `response.create`
 waits for its `response.done`: OpenAI runs one at a time); Gemini a
-`toolResponse`. Anything else — another status,
+`toolResponse`; ElevenLabs a `client_tool_result`. Anything else — another status,
 a body that is not JSON or has no `result`, more than 64 KiB, no answer
 within `tools_timeout`, no connection — gives the model
 `{"error": "the tool is unavailable"}`.
@@ -226,12 +267,15 @@ within `tools_timeout`, no connection — gives the model
 | `gemini_model` | `gemini-2.5-flash-native-audio-preview-09-2025` | Live model (`models/` is added) |
 | `gemini_voice` | `Puck` | Default voice |
 | `gemini_url` | `wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent` | Endpoint (`?key=` is appended) |
+| `elevenlabs_key` / `elevenlabs_key_file` | `$ELEVENLABS_API_KEY` | ElevenLabs API key, sent as `xi-api-key` to fetch the signed URL |
+| `elevenlabs_agent` | `$ELEVENLABS_AGENT_ID` | The agent's id. ElevenLabs is configured only with both a key and an agent |
+| `elevenlabs_url` | `https://api.elevenlabs.io` | API base (a regional host, a proxy or a mock); `/v1/convai/conversation/get-signed-url` is appended |
 | `media_ip` | the SIP address | IP put in the SDP answer. Set it when listening on 0.0.0.0 or behind NAT |
 | `rtp_port_min`, `rtp_port_max` | 30000, 30999 | RTP ports (even ones are used) |
 | `max_calls` | 100 | Concurrent AI calls. Beyond that: 486 |
 | `max_duration` | 1800 | Seconds before ferrosip hangs up |
 | `rtp_timeout` | 30 | Seconds without RTP from the caller before hanging up |
-| `connect_timeout` | 5000 | ms to open the provider session. The caller hears ringing silence meanwhile |
+| `connect_timeout` | 5000 | ms to open the provider session (ElevenLabs: the signed URL and the WebSocket together). The caller hears ringing silence meanwhile |
 | `first_message` | "(The phone call has just been connected. Greet the caller.)" | Sent as the first user turn. `""`: the AI waits |
 | `default_prompt` | a short generic assistant prompt | Used when the prompt argument is empty |
 | `prompt_max` | 16384 | Longest prompt accepted (bytes, after base64) |
@@ -244,6 +288,39 @@ within `tools_timeout`, no connection — gives the model
 
 Model names and voices change often. They are parameters, so new ones need
 no rebuild.
+
+## ElevenLabs
+
+Each call opens a conversation with one agent:
+
+1. `GET {elevenlabs_url}/v1/convai/conversation/get-signed-url?agent_id=…`
+   with `xi-api-key`, on the call's thread, gives a `wss://` URL (valid for
+   15 minutes to start a conversation).
+2. ferrosip opens that WebSocket and sends
+   `conversation_initiation_client_data` with
+   `conversation_config_override`: `agent.prompt.prompt` (the call's
+   prompt), `agent.prompt.tool_ids` (when tools carry ids),
+   `agent.language` and `tts.voice_id` (when set). Nothing else: the LLM,
+   the voice settings and the turn-taking are the agent's.
+3. On `conversation_initiation_metadata` it reads the audio formats, sends
+   the greeting, and starts sending `{"user_audio_chunk": …}`.
+
+What the agent must allow and have, set where it is created:
+
+- overrides of the prompt, and of the language, voice and tool ids when
+  the routing passes them (the agent's security settings); without them
+  ElevenLabs refuses the conversation;
+- `ulaw_8000` for input and output (the TTS output format and the ASR
+  input format), which saves resampling on phone calls;
+- an empty first message (ferrosip greets with `first_message`);
+- the `end_call` system tool, so it can hang up;
+- the company's client tools, if any (see [Tools](#tools)).
+
+Messages handled: `conversation_initiation_metadata`, `audio`,
+`interruption`, `ping` (answered with `pong` at once), `client_tool_call`,
+`agent_tool_response` (`end_call` only), `client_error`. Others
+(`agent_response`, `user_transcript`, `vad_score`, …) are ignored, and
+their text is never logged.
 
 ## Management
 
@@ -259,8 +336,8 @@ no rebuild.
 
   Calls refused before ferrosip tries the provider (488, 486, 400, 500) are
   not listed. They keep their `Warning:` header and log line.
-- Both lists include each call's prompt (and voice override, and the names
-  of its tools).
+- Both lists include each call's prompt (and voice override, language,
+  and the names of its tools).
 - The [web UI](../../docs/glossary.md#web-ui) (`[modules.webui]`) shows
   them under **Calls → AI calls**: tiles, calls in progress, and recently
   ended calls. The tables show a preview of the prompt. The call's details
@@ -288,14 +365,17 @@ no rebuild.
   - Keep them in files or the environment, not in the config.
   - The Gemini key travels in the URL query, as that API requires. Error
     logs name only the provider's host.
+  - The ElevenLabs signed URL carries a signature: it is never logged
+    either, nor is the `xi-api-key`.
 - **Unencrypted media.** Audio between the caller and ferrosip is plain RTP,
   not [SRTP](../../docs/glossary.md#srtp). The provider leg is TLS.
 
 ## Testing
 
-`tests/e2e_ai.py` runs real SIP calls against a mock OpenAI and a mock
-Gemini. Each mock is a local WebSocket server. The Gemini one runs over TLS
-with a private CA. It covers:
+`tests/e2e_ai.py` runs real SIP calls against a mock OpenAI, a mock
+Gemini and a mock ElevenLabs. Each mock is a local WebSocket server. The
+Gemini and ElevenLabs ones run over TLS with a private CA, as does the
+ElevenLabs signed-URL endpoint. It covers:
 
 - prompt, model, key and voice delivery;
 - audio both ways: byte-exact for the OpenAI echo, audible after Gemini's
@@ -307,9 +387,17 @@ with a private CA. It covers:
 - company tools: the declaration, the signed POST to a local `tools_url`,
   audio flowing while it runs, the result and the error sent back, and a
   log free of arguments and results;
+- ElevenLabs: the signed-URL request (key, agent), the initiation message
+  (prompt, tool ids, language, voice — and only the prompt when nothing
+  else is set), the greeting after the metadata, µ-law audio byte for byte
+  and 16 kHz PCM audibly, ping/pong, a tool call round trip and a failing
+  tool, `end_call` with a normal close (the goodbye plays, then BYE), a 401
+  from get-signed-url, and a log free of the key, the signature and
+  transcripts;
 - CANCEL while connecting, a 401 from the provider, and the codec, SRTP and
   provider-name refusals.
 
 The wire formats follow the providers' published realtime protocols: OpenAI
-GA events, also accepting the beta `response.audio.delta`. They are tested
-against the mocks, not against the live services.
+GA events, also accepting the beta `response.audio.delta`; the ElevenLabs
+Agents WebSocket API. They are tested against the mocks, not against the
+live services.
