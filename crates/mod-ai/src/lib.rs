@@ -32,7 +32,7 @@ mod tools;
 mod ua;
 mod wsc;
 
-use call::{Call, Ev, Phase, St};
+use call::{Call, Ev, Hold, Phase, St};
 use provider::Kind;
 use sip_core::module::DynStr;
 use sip_core::schema::{ParamSpec, Ty, UINT, Unit, p};
@@ -57,6 +57,8 @@ pub struct Config {
     pub port_max: u16,
     pub max_calls: usize,
     pub max_duration: Duration,
+    /// A held call (`hold`) not released within this long ends.
+    pub hold_timeout: Duration,
     pub rtp_timeout: Duration,
     pub connect_timeout: Duration,
     pub first_message: String,
@@ -203,6 +205,7 @@ const PARAMS: &[&str] = &[
     "rtp_port_max",
     "max_calls",
     "max_duration",
+    "hold_timeout",
     "rtp_timeout",
     "connect_timeout",
     "first_message",
@@ -220,7 +223,7 @@ const PARAMS: &[&str] = &[
 impl Module for Ai {
     fn functions(&self) -> Option<Vec<FnSig>> {
         use sip_core::sig::{
-            ArgTy::{Enum, Str},
+            ArgTy::{Bool, Enum, Str},
             Ret, arg, ctx, opt, sig,
         };
         const ANSWER: &[Param] = &[
@@ -231,6 +234,7 @@ impl Module for Ai {
             opt("context", Str),
             opt("language", Str),
             opt("agent", Str),
+            opt("hold", Bool),
         ];
         Some(vec![
             sig(
@@ -238,7 +242,7 @@ impl Module for Ai {
                 "answer",
                 ANSWER,
                 Ret::Action,
-                "Answer the INVITE with a voice AI agent (prompt: instructions; \"b64:…\" for base64; tools: JSON functions answered by tools_url; language: e.g. \"uk\", and agent: an agent id, ElevenLabs only)",
+                "Answer the INVITE with a voice AI agent (prompt: instructions; \"b64:…\" for base64; tools: JSON functions answered by tools_url; language: e.g. \"uk\", and agent: an agent id, ElevenLabs only; hold: answer, prepare the greeting and wait for ai.release)",
             )
             .allowed(ctx::REQUEST),
             sig("ai_dialog", "dialog", &[], Ret::Bool, "Handle a request within a call the AI answered (true: handled, it's replied)").allowed(ctx::REQUEST),
@@ -313,7 +317,8 @@ impl Module for Ai {
             p("rtp_port_min", Ty::Int { min: 1024, max: 65534 }, "30000", "Lowest RTP port"),
             p("rtp_port_max", Ty::Int { min: 1024, max: 65535 }, "30999", "Highest RTP port"),
             p("max_calls", UINT, "100", "Concurrent AI calls (beyond: 486)"),
-            p("max_duration", Ty::Duration(Unit::Sec), "30m", "Longest call"),
+            p("max_duration", Ty::Duration(Unit::Sec), "30m", "Longest call (a held call: from its release)"),
+            p("hold_timeout", Ty::Duration(Unit::Sec), "120s", "A held call (ai.answer's hold) not released by ai.release within this long ends"),
             p("rtp_timeout", Ty::Duration(Unit::Sec), "30s", "Hang up after this long without RTP from the caller"),
             p("connect_timeout", Ty::Duration(Unit::Ms), "5s", "Time to open the provider session"),
             p(
@@ -372,8 +377,8 @@ impl Module for Ai {
             "ai_answer",
             |a: &[Arg]| {
                 let (provider, prompt, rest) = match a {
-                    [p, q, rest @ ..] if rest.len() <= 5 => (p, q, rest),
-                    _ => return Err("ai_answer(provider, prompt [, voice [, tools [, context [, language [, agent]]]]])".into()),
+                    [p, q, rest @ ..] if rest.len() <= 6 => (p, q, rest),
+                    _ => return Err("ai_answer(provider, prompt [, voice [, tools [, context [, language [, agent [, hold]]]]]])".into()),
                 };
                 let rest = rest.iter().map(Arg::dyn_str).collect::<Result<Vec<_>, _>>()?;
                 Ok((provider.dyn_str()?, prompt.dyn_str()?, rest))
@@ -383,8 +388,9 @@ impl Module for Ai {
                 let prompt = prompt.eval(ctx).into_owned();
                 let mut opt = rest.iter().map(|v| v.eval(ctx).into_owned());
                 let mut next = || opt.next().unwrap_or_default();
-                let (voice, tools, context, language, agent) = (next(), next(), next(), next(), next());
-                answer(&i, ctx, &p, &prompt, &Extra { voice: &voice, tools: &tools, context: &context, language: &language, agent: &agent })
+                let (voice, tools, context, language, agent, hold) = (next(), next(), next(), next(), next(), next());
+                let hold = truthy(&hold);
+                answer(&i, ctx, &p, &prompt, &Extra { voice: &voice, tools: &tools, context: &context, language: &language, agent: &agent, hold })
             },
         );
         let i = inner.clone();
@@ -396,6 +402,18 @@ impl Module for Ai {
         });
         let i = inner.clone();
         reg.rpc.add("ai.recent", "The last 100 finished AI calls, newest first, with why each ended", move |_| Ok(serde_json::json!(i.recent.list())));
+        let i = inner.clone();
+        reg.rpc.add(
+            "ai.release",
+            "ai.release <call_id> (or {\"call_id\"}): a held call (hold) plays its prepared greeting and starts the conversation",
+            move |p| {
+                let id = release_call_id(p);
+                if id.is_empty() {
+                    return Err("ai.release: call_id is required".into());
+                }
+                Ok(release(&i, id))
+            },
+        );
         let i = inner.clone();
         sip_core::stats::gauge("ai", "active_calls", move || i64::try_from(i.active.load(Ordering::Relaxed)).unwrap_or(i64::MAX));
         let i = inner.clone();
@@ -567,6 +585,7 @@ fn config(p: &HashMap<String, String>) -> Result<Config, String> {
         port_max,
         max_calls: usize::try_from(num("max_calls", 100)?).unwrap_or(usize::MAX),
         max_duration: Duration::from_secs(num("max_duration", 1800)?.max(1)),
+        hold_timeout: Duration::from_secs(num("hold_timeout", 120)?.max(1)),
         rtp_timeout: Duration::from_secs(num("rtp_timeout", 30)?.max(1)),
         connect_timeout,
         first_message,
@@ -691,10 +710,48 @@ struct Extra<'a> {
     language: &'a str,
     /// `ElevenLabs`: this call's agent ("" = `elevenlabs_agent`).
     agent: &'a str,
+    /// Answer and prepare the greeting, but play nothing (and hear
+    /// nothing) until `ai.release`.
+    hold: bool,
+}
+
+/// A Bool argument as it arrives: `1` from `.fsr` (or a variable's value),
+/// or a Kamailio-style yes/no.
+fn truthy(v: &str) -> bool {
+    matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on")
+}
+
+/// `ai.release`'s Call-ID: positional (`["<Call-ID>"]`, as `ferroctl`
+/// and most clients send it) or named (`{"call_id": …}`). "" if neither.
+fn release_call_id(p: &[serde_json::Value]) -> &str {
+    match p.first() {
+        Some(serde_json::Value::String(s)) => s.trim(),
+        Some(serde_json::Value::Object(o)) => o.get("call_id").and_then(serde_json::Value::as_str).unwrap_or_default().trim(),
+        _ => "",
+    }
+}
+
+/// `ai.release`: a held call starts the conversation (its thread notices
+/// within a few ms and plays what the provider has already said).
+fn release(inner: &Inner, callid: &str) -> serde_json::Value {
+    let refused = |why: &str| serde_json::json!({"released": false, "reason": why});
+    let Some(c) = lock(&inner.calls).get(callid).cloned() else { return refused("unknown call") };
+    let mut st = c.lock();
+    if st.phase == Phase::Done {
+        return refused("unknown call");
+    }
+    match st.hold {
+        Hold::Off => refused("not held"),
+        Hold::Released(..) => refused("already released"),
+        Hold::Held => {
+            st.hold = Hold::Released(Instant::now(), SystemTime::now());
+            serde_json::json!({"released": true})
+        }
+    }
 }
 
 fn answer(inner: &Arc<Inner>, ctx: &mut Ctx<'_, '_>, provider: &str, prompt: &str, extra: &Extra<'_>) -> i32 {
-    let Extra { voice, tools, context, language, agent } = *extra;
+    let Extra { voice, tools, context, language, agent, hold } = *extra;
     if ctx.msg.method() != Some(Method::Invite) || ctx.msg.parse_headers(HdrFlags::EOH).is_err() {
         return -1;
     }
@@ -818,7 +875,15 @@ fn answer(inner: &Arc<Inner>, ctx: &mut Ctx<'_, '_>, provider: &str, prompt: &st
         session_id: SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs()),
         started: Instant::now(),
         created: SystemTime::now(),
-        st: Mutex::new(St { phase: Phase::Connecting, remote: offer.addr, ended: None, cancelled: false, sdp_version: 1, reason: String::new() }),
+        st: Mutex::new(St {
+            phase: Phase::Connecting,
+            remote: offer.addr,
+            ended: None,
+            cancelled: false,
+            sdp_version: 1,
+            reason: String::new(),
+            hold: if hold { Hold::Held } else { Hold::Off },
+        }),
         tx: Mutex::new(tx),
         rtp_in: AtomicU64::new(0),
         rtp_out: AtomicU64::new(0),
@@ -1114,6 +1179,71 @@ mod tests {
         }
         assert_eq!(call_agent(Kind::ElevenLabs, "c", &"a".repeat(64)), "a".repeat(64));
         assert_eq!(call_agent(Kind::ElevenLabs, "c", &"a".repeat(65)), "", "too long");
+    }
+
+    fn inner() -> Inner {
+        Inner {
+            next_slot: AtomicUsize::new(0),
+            cfg: config(&HashMap::new()).unwrap(),
+            net: OnceLock::new(),
+            ua: OnceLock::new(),
+            calls: Mutex::new(HashMap::new()),
+            active: AtomicUsize::new(0),
+            total: AtomicU64::new(0),
+            failed: AtomicU64::new(0),
+            any: AtomicBool::new(false),
+            recent: Recent::new(10),
+        }
+    }
+
+    #[test]
+    fn release_params() {
+        use serde_json::json;
+        assert_eq!(release_call_id(&[json!("abc@h")]), "abc@h", "positional, as sent by the application");
+        assert_eq!(release_call_id(&[json!(" abc@h "), json!("extra")]), "abc@h");
+        assert_eq!(release_call_id(&[json!({"call_id": "abc@h"})]), "abc@h", "named");
+        for bad in [vec![], vec![json!(42)], vec![json!({"id": "x"})], vec![json!("")]] {
+            assert_eq!(release_call_id(&bad), "", "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn release_states() {
+        let i = inner();
+        let refused = |why: &str| serde_json::json!({"released": false, "reason": why});
+        assert_eq!(release(&i, "nope"), refused("unknown call"));
+        let held = Arc::new(call::test_call());
+        held.lock().hold = Hold::Held;
+        let plain = Arc::new(call::test_call());
+        lock(&i.calls).insert("held".into(), held.clone());
+        lock(&i.calls).insert("plain".into(), plain);
+        assert_eq!(release(&i, "plain"), refused("not held"));
+        assert_eq!(release(&i, "held"), serde_json::json!({"released": true}));
+        assert!(matches!(held.lock().hold, Hold::Released(..)), "the call thread sees it");
+        assert_eq!(release(&i, "held"), refused("already released"));
+        let over = Arc::new(call::test_call());
+        {
+            let mut st = over.lock();
+            st.hold = Hold::Held;
+            st.phase = Phase::Done;
+        }
+        lock(&i.calls).insert("over".into(), over);
+        assert_eq!(release(&i, "over"), refused("unknown call"), "ended: too late");
+    }
+
+    #[test]
+    fn hold_argument_and_timeout() {
+        for yes in ["1", " true ", "yes", "ON"] {
+            assert!(truthy(yes), "{yes}");
+        }
+        for no in ["", "0", "false", "no", "off", "2"] {
+            assert!(!truthy(no), "{no}");
+        }
+        let cfg = |pairs: &[(&str, &str)]| config(&pairs.iter().map(|(k, v)| ((*k).to_string(), (*v).to_string())).collect());
+        assert_eq!(cfg(&[]).unwrap().hold_timeout, Duration::from_secs(120));
+        assert_eq!(cfg(&[("hold_timeout", "30")]).unwrap().hold_timeout, Duration::from_secs(30));
+        assert_eq!(cfg(&[("hold_timeout", "0")]).unwrap().hold_timeout, Duration::from_secs(1), "lower bound");
+        assert!(cfg(&[("hold_timeout", "soon")]).is_err());
     }
 
     #[test]
