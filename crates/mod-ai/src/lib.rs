@@ -67,10 +67,17 @@ pub struct Config {
     pub tls: Arc<rustls::ClientConfig>,
     /// Where calls to the company's tools go (None: `tools_url` unset).
     pub tools: Option<Arc<tools::Callback>>,
-    /// `ElevenLabs`: where a conversation's signed URL comes from instead
-    /// of `get-signed-url` (None: `elevenlabs_session_url` unset). Signed
-    /// like tool calls; its timeout is `connect_timeout`.
-    pub elevenlabs_session: Option<Arc<tools::Callback>>,
+    /// The session hook: where each call's credential comes from instead
+    /// of a configured key (None: neither `session_url` nor
+    /// `elevenlabs_session_url` is set). Signed like tool calls; its
+    /// timeout is `connect_timeout`.
+    pub session: Option<Arc<tools::Callback>>,
+    /// The hook serves every provider (`session_url`), not only
+    /// `ElevenLabs` (`elevenlabs_session_url`).
+    pub session_all: bool,
+    /// Gemini with a token from the session hook: the endpoint that takes
+    /// ephemeral tokens (`?access_token=` is appended).
+    pub gemini_token_url: String,
 }
 
 impl Config {
@@ -82,11 +89,16 @@ impl Config {
         }
     }
 
+    /// The session hook, if it serves this provider.
+    pub fn session_hook(&self, kind: Kind) -> Option<&Arc<tools::Callback>> {
+        self.session.as_ref().filter(|_| self.session_all || kind == Kind::ElevenLabs)
+    }
+
     /// The provider has what it needs to open a session (a key; for
-    /// `ElevenLabs` an agent too, from the call or `elevenlabs_agent`, or
-    /// else the session hook, which decides both).
+    /// `ElevenLabs` an agent too, from the call or `elevenlabs_agent`), or
+    /// else the session hook serves it and decides both.
     pub fn configured(&self, kind: Kind, call_agent: bool) -> bool {
-        if kind == Kind::ElevenLabs && self.elevenlabs_session.is_some() {
+        if self.session_hook(kind).is_some() {
             return true;
         }
         let p = self.provider(kind);
@@ -174,6 +186,8 @@ const PARAMS: &[&str] = &[
     "elevenlabs_key",
     "elevenlabs_key_file",
     "elevenlabs_session_url",
+    "session_url",
+    "gemini_token_url",
     "media_ip",
     "rtp_port_min",
     "rtp_port_max",
@@ -233,6 +247,7 @@ impl Module for Ai {
             p("gemini_model", Ty::Str, "gemini-2.5-flash-native-audio-preview-09-2025", "Live model"),
             p("gemini_voice", Ty::Str, "Puck", "Default voice"),
             p("gemini_url", Ty::Str, "wss://generativelanguage.googleapis.com/…/BidiGenerateContent", "Endpoint"),
+            p("gemini_token_url", Ty::Str, "wss://generativelanguage.googleapis.com/…/BidiGenerateContentConstrained", "Endpoint for a token from session_url"),
             p("elevenlabs_key", Ty::Str, "$ELEVENLABS_API_KEY", "ElevenLabs API key (prefer elevenlabs_key_file)"),
             p("elevenlabs_key_file", Ty::Str, "", "File with the ElevenLabs API key"),
             p("elevenlabs_agent", Ty::Str, "$ELEVENLABS_AGENT_ID", "ElevenLabs agent id"),
@@ -241,7 +256,13 @@ impl Module for Ai {
                 "elevenlabs_session_url",
                 Ty::Str,
                 "",
-                "http(s) URL that hands out each ElevenLabs conversation's signed URL, signed with tools_secret (empty: get-signed-url with elevenlabs_key)",
+                "http(s) URL that hands out each ElevenLabs conversation's signed URL, signed with tools_secret (ElevenLabs only; session_url serves every provider)",
+            ),
+            p(
+                "session_url",
+                Ty::Str,
+                "",
+                "http(s) URL that hands out each call's credential for every provider (an OpenAI or Gemini token, an ElevenLabs signed URL), signed with tools_secret; the keys are then unused (empty: off)",
             ),
             p("media_ip", Ty::Str, "", "IP in the SDP answer (default: the SIP address)"),
             p("rtp_port_min", Ty::Int { min: 1024, max: 65534 }, "30000", "Lowest RTP port"),
@@ -415,8 +436,11 @@ fn config(p: &HashMap<String, String>) -> Result<Config, String> {
         voice: String::new(),
         key: key("elevenlabs", "ELEVENLABS_API_KEY")?,
     };
-    for c in [&openai, &gemini] {
-        wsc::parse_url(&c.url).map_err(|e| format!("ai: {e}"))?;
+    let gemini_token_url = get("gemini_token_url").map(|u| u.trim().to_string()).filter(|u| !u.is_empty()).unwrap_or_else(|| {
+        "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContentConstrained".into()
+    });
+    for c in [&openai.url, &gemini.url, &gemini_token_url] {
+        wsc::parse_url(c).map_err(|e| format!("ai: {e}"))?;
     }
     wsc::parse_http_url(&elevenlabs.url).map_err(|e| format!("ai: elevenlabs_url {e}"))?;
     let media_ip = get("media_ip").map(|s| s.trim().parse::<IpAddr>().map_err(|_| format!("ai: media_ip {s:?} is not an IP address"))).transpose()?;
@@ -426,7 +450,7 @@ fn config(p: &HashMap<String, String>) -> Result<Config, String> {
         _ => return Err("ai: rtp_port_min..rtp_port_max must be a range within 1024..65535".into()),
     };
     // The HMAC key for everything ferrosip asks of the system behind it:
-    // tool calls and ElevenLabs session URLs. Read only when one is used.
+    // tool calls and the session hook. Read only when one is used.
     let secret = |what: &str| -> Result<Vec<u8>, String> {
         let secret = match get("tools_secret_file") {
             Some(path) => std::fs::read_to_string(&path).map_err(|e| format!("ai: tools_secret_file {path}: {e}"))?,
@@ -439,9 +463,17 @@ fn config(p: &HashMap<String, String>) -> Result<Config, String> {
         Ok(secret)
     };
     let connect_timeout = Duration::from_millis(num("connect_timeout", 5000)?.max(100));
-    let session = match get("elevenlabs_session_url").map(|u| u.trim().to_string()).filter(|u| !u.is_empty()) {
-        None => None,
-        Some(u) => Some((wsc::parse_http_url(&u).map_err(|e| format!("ai: elevenlabs_session_url {e}"))?, secret("elevenlabs_session_url")?)),
+    // session_url serves every provider; elevenlabs_session_url (0.4.8)
+    // only ElevenLabs. Both set must agree: one hook answers for both.
+    let hook_param = |k: &str| get(k).map(|u| u.trim().to_string()).filter(|u| !u.is_empty());
+    let hook = |u: &str, name: &str| -> Result<_, String> { Ok((wsc::parse_http_url(u).map_err(|e| format!("ai: {name} {e}"))?, secret(name)?)) };
+    let (session, session_all) = match (hook_param("session_url"), hook_param("elevenlabs_session_url")) {
+        (Some(all), Some(el)) if all != el => {
+            return Err("ai: session_url and elevenlabs_session_url differ (session_url serves ElevenLabs too: drop elevenlabs_session_url)".into());
+        }
+        (Some(u), _) => (Some(hook(&u, "session_url")?), true),
+        (None, Some(u)) => (Some(hook(&u, "elevenlabs_session_url")?), false),
+        (None, None) => (None, false),
     };
     let tools = match get("tools_url").map(|u| u.trim().to_string()).filter(|u| !u.is_empty()) {
         None => None,
@@ -477,7 +509,9 @@ fn config(p: &HashMap<String, String>) -> Result<Config, String> {
         rtp_latch: num("rtp_latch", 1)? != 0,
         tls: tls.clone(),
         tools: tools.map(|(url, secret, timeout)| Arc::new(tools::Callback { url, secret, timeout, tls: tls.clone() })),
-        elevenlabs_session: session.map(|(url, secret)| Arc::new(tools::Callback { url, secret, timeout: connect_timeout, tls })),
+        session: session.map(|(url, secret)| Arc::new(tools::Callback { url, secret, timeout: connect_timeout, tls })),
+        session_all,
+        gemini_token_url,
     })
 }
 
@@ -620,10 +654,10 @@ fn answer(inner: &Arc<Inner>, ctx: &mut Ctx<'_, '_>, provider: &str, prompt: &st
     if !inner.cfg.configured(kind, !agent.is_empty()) {
         if kind == Kind::ElevenLabs {
             sip_core::elog!(
-                "ai: elevenlabs is not configured (set elevenlabs_session_url, or elevenlabs_key or elevenlabs_key_file and elevenlabs_agent, or the environment)"
+                "ai: elevenlabs is not configured (set session_url, or elevenlabs_key or elevenlabs_key_file and elevenlabs_agent, or the environment)"
             );
         } else {
-            sip_core::elog!("ai: no API key for {} (set {}_key, {}_key_file or the environment)", kind.name(), kind.name(), kind.name());
+            sip_core::elog!("ai: no API key for {} (set session_url, or {}_key, {}_key_file or the environment)", kind.name(), kind.name(), kind.name());
         }
         let _ = ctx.reply_with(503, "Service Unavailable", &warn("AI provider not configured"));
         return -1;
@@ -651,7 +685,7 @@ fn answer(inner: &Arc<Inner>, ctx: &mut Ctx<'_, '_>, provider: &str, prompt: &st
         return -1;
     }
     let tools = call_tools(inner.cfg.tools.is_some(), &callid, tools, context);
-    if kind == Kind::ElevenLabs && inner.cfg.elevenlabs_session.is_some() && context.len() > tools::MAX_CONTEXT {
+    if inner.cfg.session_hook(kind).is_some() && context.len() > tools::MAX_CONTEXT {
         sip_core::elog!("ai: call {callid}: context longer than {} bytes; the session hook gets \"\"", tools::MAX_CONTEXT);
     }
     let language = language.trim();
@@ -710,7 +744,7 @@ fn answer(inner: &Arc<Inner>, ctx: &mut Ctx<'_, '_>, provider: &str, prompt: &st
         prompt,
         voice: voice.to_string(),
         language: language.to_string(),
-        // Sent with tool calls and to the ElevenLabs session hook.
+        // Sent with tool calls and to the session hook.
         context: if context.len() <= tools::MAX_CONTEXT { context.to_string() } else { String::new() },
         tools,
         session_id: SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs()),
@@ -880,12 +914,12 @@ mod tests {
     #[test]
     fn elevenlabs_session_config() {
         let cfg = |pairs: &[(&str, &str)]| config(&pairs.iter().map(|(k, v)| ((*k).to_string(), (*v).to_string())).collect());
-        assert!(cfg(&[]).unwrap().elevenlabs_session.is_none(), "off by default");
-        assert!(cfg(&[("elevenlabs_session_url", " ")]).unwrap().elevenlabs_session.is_none());
+        assert!(cfg(&[]).unwrap().session.is_none(), "off by default");
+        assert!(cfg(&[("elevenlabs_session_url", " ")]).unwrap().session.is_none());
         let c =
             cfg(&[("elevenlabs_session_url", " https://hv.example/internal/ai/elevenlabs "), ("tools_secret", " s3 "), ("connect_timeout", "3000")]).unwrap();
         assert!(c.tools.is_none(), "the session hook doesn't turn tools on");
-        let h = c.elevenlabs_session.as_ref().unwrap();
+        let h = c.session.as_ref().unwrap();
         assert_eq!((h.url.host.as_str(), h.url.port, h.url.tls, h.url.path.as_str()), ("hv.example", 443, true, "/internal/ai/elevenlabs"));
         assert_eq!((h.secret.as_slice(), h.timeout), (&b"s3"[..], Duration::from_secs(3)), "tools_secret, connect_timeout");
         // The hook picks the key and the agent: neither is needed here.
@@ -893,8 +927,14 @@ mod tests {
             assert!(c.elevenlabs.key.is_empty());
         }
         assert!(c.configured(Kind::ElevenLabs, false) && c.configured(Kind::ElevenLabs, true));
+        // The 0.4.8 parameter serves ElevenLabs only.
+        assert!(!c.session_all && c.session_hook(Kind::ElevenLabs).is_some());
+        assert!(c.session_hook(Kind::OpenAi).is_none() && c.session_hook(Kind::Gemini).is_none());
+        if std::env::var_os("OPENAI_API_KEY").is_none() && std::env::var_os("GEMINI_API_KEY").is_none() {
+            assert!(!c.configured(Kind::OpenAi, false) && !c.configured(Kind::Gemini, false), "they still need their keys");
+        }
         let both = cfg(&[("elevenlabs_session_url", "http://127.0.0.1:8080/s"), ("tools_url", "http://127.0.0.1:8080/t"), ("tools_secret", "k")]).unwrap();
-        assert_eq!(both.elevenlabs_session.unwrap().secret, both.tools.unwrap().secret, "one secret for both");
+        assert_eq!(both.session.unwrap().secret, both.tools.unwrap().secret, "one secret for both");
         for bad in [
             vec![("elevenlabs_session_url", "ftp://h/"), ("tools_secret", "s")],
             vec![("elevenlabs_session_url", "wss://h/"), ("tools_secret", "s")],
@@ -906,6 +946,46 @@ mod tests {
         if std::env::var_os("FERROSIP_AI_TOOLS_SECRET").is_none() {
             let e = cfg(&[("elevenlabs_session_url", "http://h/")]).err().unwrap();
             assert!(e.contains("elevenlabs_session_url needs tools_secret"), "{e}");
+        }
+    }
+
+    #[test]
+    fn session_url_config() {
+        let cfg = |pairs: &[(&str, &str)]| config(&pairs.iter().map(|(k, v)| ((*k).to_string(), (*v).to_string())).collect());
+        let c = cfg(&[("session_url", " https://hv.example/internal/ai/session "), ("tools_secret", "s3"), ("connect_timeout", "4000")]).unwrap();
+        let h = c.session.as_ref().unwrap();
+        assert_eq!((h.url.host.as_str(), h.url.tls, h.url.path.as_str()), ("hv.example", true, "/internal/ai/session"));
+        assert_eq!((h.secret.as_slice(), h.timeout), (&b"s3"[..], Duration::from_secs(4)), "tools_secret, connect_timeout");
+        assert!(c.session_all && c.tools.is_none());
+        for kind in [Kind::OpenAi, Kind::Gemini, Kind::ElevenLabs] {
+            assert!(c.session_hook(kind).is_some(), "{kind:?}");
+            assert!(c.configured(kind, false), "{kind:?} needs no key, nor an agent");
+        }
+        // Configured keys are there but unused while the hook is set.
+        let k = cfg(&[("session_url", "http://h/s"), ("tools_secret", "s"), ("openai_key", "sk-x"), ("gemini_key", "g-x")]).unwrap();
+        assert!(k.session_hook(Kind::OpenAi).is_some() && k.session_hook(Kind::Gemini).is_some());
+        assert_eq!(
+            c.gemini_token_url,
+            "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContentConstrained",
+            "v1beta, the endpoint for ephemeral tokens"
+        );
+        assert_eq!(cfg(&[("gemini_token_url", " ws://127.0.0.1:9/g ")]).unwrap().gemini_token_url, "ws://127.0.0.1:9/g");
+        assert!(cfg(&[("gemini_token_url", "https://h/g")]).is_err(), "a WebSocket URL");
+        // Both parameters: the same hook is fine (it serves everyone), two
+        // different ones are a startup error.
+        let same = cfg(&[("session_url", "http://h/s"), ("elevenlabs_session_url", " http://h/s "), ("tools_secret", "s")]).unwrap();
+        assert!(same.session_all && same.session_hook(Kind::OpenAi).is_some());
+        let e = cfg(&[("session_url", "http://h/s"), ("elevenlabs_session_url", "http://h/el"), ("tools_secret", "s")]).err().unwrap();
+        assert!(e.contains("session_url and elevenlabs_session_url differ"), "{e}");
+        // An empty session_url leaves elevenlabs_session_url in charge.
+        let el = cfg(&[("session_url", ""), ("elevenlabs_session_url", "http://h/el"), ("tools_secret", "s")]).unwrap();
+        assert!(!el.session_all && el.session.unwrap().url.path == "/el");
+        for bad in [vec![("session_url", "ftp://h/"), ("tools_secret", "s")], vec![("session_url", "wss://h/"), ("tools_secret", "s")]] {
+            assert!(cfg(&bad).is_err(), "{bad:?}");
+        }
+        if std::env::var_os("FERROSIP_AI_TOOLS_SECRET").is_none() {
+            let e = cfg(&[("session_url", "http://h/")]).err().unwrap();
+            assert!(e.contains("session_url needs tools_secret"), "{e}");
         }
     }
 
