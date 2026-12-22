@@ -18,6 +18,7 @@ use sip_core::schema::{ParamSpec, Ty, Unit, p, pr};
 use sip_core::serde_json::{Value, json};
 use sip_core::sig::{FnSig, Param};
 use sip_core::sync::{lock, read, write};
+use sip_core::time::unix_secs;
 use sip_core::{Arg, Ctx, Dest, Module, Outbound, Registry, RouteHub, TxnVars, fx_hash, want_args};
 use sip_parser::uri::name_addr;
 use sip_parser::{HdrFlags, HdrKind, parse_uri};
@@ -115,8 +116,11 @@ pub struct Dispatcher {
     tm: OnceLock<Arc<Tm>>,
     hub: OnceLock<Arc<RouteHub>>,
     net: OnceLock<Arc<dyn Outbound>>,
-    /// alg 10: Call-ID → (set, destination URI) holding a unit of load.
-    calls: Mutex<HashMap<String, (i32, String)>>,
+    /// alg 10: Call-ID → (set, destination URI) holding a unit of load,
+    /// and since when.
+    calls: Mutex<HashMap<String, (i32, String, u64)>>,
+    /// `ds_hash_expire`: such an entry is dropped after this many seconds.
+    calls_expire: AtomicU64,
     /// `ds_latency_estimator_alpha` (thousandths; weight of the old estimate).
     alpha: AtomicU32,
     latency_stats: std::sync::atomic::AtomicBool,
@@ -146,6 +150,7 @@ impl Default for Dispatcher {
             hub: OnceLock::new(),
             net: OnceLock::new(),
             calls: Mutex::default(),
+            calls_expire: AtomicU64::new(7200),
             alpha: AtomicU32::new(900),
             latency_stats: std::sync::atomic::AtomicBool::new(false),
         }
@@ -435,8 +440,8 @@ impl Dispatcher {
     /// One unit of load on `uri` for this call (moved if it had one).
     fn load_add(&self, ctx: &mut Ctx<'_, '_>, set: i32, uri: &str) {
         let Some(cid) = Self::callid(ctx) else { return };
-        let old = lock(&self.calls).insert(cid, (set, uri.to_string()));
-        if let Some((s, u)) = old
+        let old = lock(&self.calls).insert(cid, (set, uri.to_string(), unix_secs()));
+        if let Some((s, u, _)) = old
             && let Some(d) = self.dst_of(s, &u)
         {
             let _ = d.load.try_update(Ordering::Relaxed, Ordering::Relaxed, |x| x.checked_sub(1));
@@ -448,11 +453,21 @@ impl Dispatcher {
 
     /// The call ended (dialog terminated, `ds_load_unset`).
     fn load_unset(&self, callid: &str) -> bool {
-        let Some((s, u)) = lock(&self.calls).remove(callid) else { return false };
+        let Some((s, u, _)) = lock(&self.calls).remove(callid) else { return false };
         if let Some(d) = self.dst_of(s, &u) {
             let _ = d.load.try_update(Ordering::Relaxed, Ordering::Relaxed, |x| x.checked_sub(1));
         }
         true
+    }
+
+    /// Calls whose end was never seen (no dialog, no `ds_load_unset`) must
+    /// not weigh on their destination for ever.
+    fn drop_old_calls(&self, now: u64) {
+        let max = self.calls_expire.load(Ordering::Relaxed);
+        let old: Vec<String> = lock(&self.calls).iter().filter(|(_, c)| now.saturating_sub(c.2) >= max).map(|(k, _)| k.clone()).collect();
+        for cid in old {
+            self.load_unset(&cid);
+        }
     }
 
     fn find(&self, setid: Option<i32>, uri: &str) -> Vec<Arc<Dst>> {
@@ -570,7 +585,12 @@ To: <{}>\r\nCall-ID: ds-event\r\nCSeq: 1 OPTIONS\r\nContent-Length: 0\r\n\r\n",
                 };
                 let sent = std::time::Instant::now();
                 let alpha = f64::from(self.alpha.load(Ordering::Relaxed)) / 1000.0;
+                // A failed send reports both ways (callback and error): one
+                // failed probe must not count twice.
+                let counted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let c2 = counted.clone();
                 let cb = move |code: u16, _: &[u8]| {
+                    c2.store(true, Ordering::Relaxed);
                     {
                         let mut l = lock(&dd.lat);
                         if code == 408 {
@@ -581,7 +601,7 @@ To: <{}>\r\nCall-ID: ds-event\r\nCSeq: 1 OPTIONS\r\nContent-Length: 0\r\n\r\n",
                     }
                     me.probe_result(&dd, code);
                 };
-                if tm.t_uac(req, Some(Box::new(cb))).is_err() {
+                if tm.t_uac(req, Some(Box::new(cb))).is_err() && !counted.load(Ordering::Relaxed) {
                     self.probe_result(d, 500);
                 }
             }
@@ -673,6 +693,7 @@ impl Module for Dispatcher {
             p("db_url", Ty::Str, "", "Destination list database"),
             p("table_name", Ty::Str, "dispatcher", "Table in db_url"),
             p("ds_ping_interval", Ty::Duration(Unit::Sec), "0s", "Probe interval (0: no probing)"),
+            p("ds_hash_expire", Ty::Duration(Unit::Sec), "2h", "Algorithm 10: a call counts at most this long when its end isn't seen"),
             p("ds_ping_method", Ty::Str, "OPTIONS", "Probe request method"),
             p("ds_ping_from", Ty::Str, "sip:dispatcher@localhost", "From URI of probes"),
             pr(
@@ -742,6 +763,7 @@ impl Module for Dispatcher {
             "list_file" => *lock(&self.list_file) = Some(s()?),
             "db_url" => *lock(&self.db_url) = Some(s()?),
             "table_name" => *lock(&self.table) = s()?,
+            "ds_hash_expire" => self.calls_expire.store(u64::try_from(n()?).unwrap_or(0).max(1), Ordering::Relaxed),
             "ds_ping_interval" => self.ping_interval.store(u64::try_from(n()?).unwrap_or(0), Ordering::Relaxed),
             "ds_ping_method" => *lock(&self.ping_method) = s()?,
             "ds_ping_from" => *lock(&self.ping_from) = s()?,
@@ -969,6 +991,16 @@ impl Module for Dispatcher {
 
     fn spawn(self: Arc<Self>, net: Arc<dyn Outbound>) -> Result<(), String> {
         let _ = self.net.set(net);
+        let me = self.clone();
+        std::thread::Builder::new()
+            .name("dispatcher-calls".into())
+            .spawn(move || {
+                loop {
+                    std::thread::sleep(Duration::from_secs(30));
+                    me.drop_old_calls(unix_secs());
+                }
+            })
+            .map_err(|e| format!("cannot start the dispatcher timer thread: {e}"))?;
         let every = self.ping_interval.load(Ordering::Relaxed);
         if every == 0 {
             return Ok(());

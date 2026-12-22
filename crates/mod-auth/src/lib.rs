@@ -116,6 +116,17 @@ enum Secret {
     Ha1(Alg, String),
 }
 
+/// A stored password or HA1. None when there is nothing to check against:
+/// with an empty one (a NULL column) anybody could compute the response.
+fn stored_secret(v: String, password: bool) -> Option<Secret> {
+    if password {
+        return (!v.is_empty()).then_some(Secret::Password(v));
+    }
+    let v = v.trim().to_ascii_lowercase();
+    let alg = Alg::of_ha1(&v);
+    (v.len() == alg.hex_len() && unhex(v.as_bytes()).is_some()).then_some(Secret::Ha1(alg, v))
+}
+
 /// The realm: a literal or a template (`$td`, `$fd`, `$rd`, …), evaluated
 /// per request (domains lower-cased so challenge and check always agree).
 type Realm = DynStr;
@@ -368,8 +379,10 @@ impl Auth {
             }
             let rows = conn.query(table, &cols, &f).map_err(|_| ())?;
             let Some((v, extra)) = rows.rows.first().and_then(|r| r.split_first()) else { return Ok(None) };
-            let v = v.text();
-            let secret = if db.calculate_ha1 { Secret::Password(v) } else { Secret::Ha1(Alg::of_ha1(&v), v.to_ascii_lowercase()) };
+            let Some(secret) = stored_secret(v.text(), db.calculate_ha1) else {
+                sip_core::log::log(sip_core::log::L_WARN, &format!("auth_db: {user:?} has no usable password in {table}"));
+                return Ok(None);
+            };
             let extra = db.load.iter().zip(extra).map(|(c, v)| (c.clone(), v.text())).collect();
             return Ok(Some((secret, extra)));
         }
@@ -399,10 +412,7 @@ impl Auth {
             }
             let p = pass_pv.get(ctx);
             let p = if p.is_null() { String::new() } else { p.as_str().into_owned() };
-            if p.is_empty() {
-                return Ok(None);
-            }
-            Ok(Some((if calc { Secret::Password(p) } else { Secret::Ha1(Alg::of_ha1(&p), p.to_ascii_lowercase()) }, vec![])))
+            Ok(stored_secret(p, calc).map(|s| (s, vec![])))
         })
     }
 

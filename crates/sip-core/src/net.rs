@@ -12,20 +12,45 @@ use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::sync::{Mutex, OnceLock};
 
 /// Host names behind configured destinations, so outbound TLS can verify the
-/// server certificate by name (not just by IP). Filled by `Dest::parse`.
-fn tls_names() -> &'static Mutex<HashMap<SocketAddr, String>> {
-    static NAMES: OnceLock<Mutex<HashMap<SocketAddr, String>>> = OnceLock::new();
+/// server certificate by name (not just by IP).
+#[derive(Default)]
+struct TlsNames {
+    /// Given as a destination (`Dest::parse`). A URI in a message can't
+    /// change the name such an address is verified by.
+    given: HashMap<SocketAddr, String>,
+    /// Resolved from URIs, set again at every resolution.
+    resolved: HashMap<SocketAddr, String>,
+}
+
+/// Most names kept of each kind: URIs come from the network.
+const MAX_TLS_NAMES: usize = 16_384;
+
+impl TlsNames {
+    fn put(map: &mut HashMap<SocketAddr, String>, addr: SocketAddr, name: &str) {
+        if map.get(&addr).is_some_and(|n| n == name) {
+            return;
+        }
+        if map.len() >= MAX_TLS_NAMES && !map.contains_key(&addr) {
+            map.clear();
+        }
+        map.insert(addr, name.to_string());
+    }
+}
+
+fn tls_names() -> &'static Mutex<TlsNames> {
+    static NAMES: OnceLock<Mutex<TlsNames>> = OnceLock::new();
     NAMES.get_or_init(Default::default)
 }
 
-/// The configured host name for `addr`, if it was given by name.
 /// Remember the TLS server name to verify for `addr` (RFC 5922: the URI's domain).
 pub fn set_tls_name(addr: SocketAddr, name: &str) {
-    lock(tls_names()).insert(addr, name.to_string());
+    TlsNames::put(&mut lock(tls_names()).resolved, addr, name);
 }
 
+/// The host name behind `addr`, if it was given by name.
 pub fn tls_name_for(addr: &SocketAddr) -> Option<String> {
-    lock(tls_names()).get(addr).cloned()
+    let n = lock(tls_names());
+    n.given.get(addr).or_else(|| n.resolved.get(addr)).cloned()
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -111,8 +136,8 @@ impl Dest {
         // Prefer IPv4 when a name resolves to both (listeners are usually v4).
         let addr = addrs.iter().find(|a| a.is_ipv4()).or(addrs.first()).copied().ok_or_else(|| format!("{s}: no address"))?;
         let host = hp.rsplit_once(':').map_or(hp, |(h, _)| h).trim_matches(|c| c == '[' || c == ']');
-        if host.parse::<IpAddr>().is_err() {
-            lock(tls_names()).insert(addr, host.to_string());
+        if proto.is_tls() && host.parse::<IpAddr>().is_err() {
+            TlsNames::put(&mut lock(tls_names()).given, addr, host);
         }
         Ok(Self::new(proto, addr))
     }
@@ -304,9 +329,30 @@ pub fn is_myself(net: &dyn Outbound, host: &str) -> bool {
     }
 }
 
+/// The connections of a listener's `incoming()`. After an error it waits a
+/// little: out of file descriptors, `accept` fails at once every time, and
+/// going on would take a whole core until one is free.
+pub fn accepted<S>(incoming: impl Iterator<Item = std::io::Result<S>>) -> impl Iterator<Item = S> {
+    incoming.filter_map(|c| c.map_err(|_| std::thread::sleep(std::time::Duration::from_millis(50))).ok())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tls_names_are_bounded_and_given_ones_win() {
+        let mut m = HashMap::new();
+        for i in 0..=u32::try_from(MAX_TLS_NAMES).unwrap() {
+            TlsNames::put(&mut m, SocketAddr::from((std::net::Ipv4Addr::from(i), 5061)), "x");
+        }
+        assert_eq!(m.len(), 1);
+        let d = Dest::parse("tls:localhost:45061").unwrap();
+        set_tls_name(d.addr, "evil.example");
+        assert_eq!(tls_name_for(&d.addr).as_deref(), Some("localhost"));
+        let udp = Dest::parse("udp:localhost:45062").unwrap();
+        assert_eq!(tls_name_for(&udp.addr), None, "only TLS needs names");
+    }
 
     #[test]
     fn dest_parse_forms() {

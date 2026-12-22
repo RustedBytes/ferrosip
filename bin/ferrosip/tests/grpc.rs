@@ -153,12 +153,18 @@ From: <sip:alice@example.com>;tag=i1\nTo: <sip:{user}@example.com>\nCall-ID: {ca
     ))
 }
 
-/// The next datagram that isn't a 100 Trying.
+/// The next datagram that isn't a 100 Trying. A refusal of an INVITE is
+/// answered with an ACK, as a phone does: the proxy would send it again otherwise.
 fn recv(s: &UdpSocket) -> String {
     let mut buf = vec![0u8; 65535];
     loop {
-        let n = s.recv(&mut buf).unwrap_or_else(|e| panic!("nothing received on {:?}: {e}", s.local_addr()));
+        let (n, from) = s.recv_from(&mut buf).unwrap_or_else(|e| panic!("nothing received on {:?}: {e}", s.local_addr()));
         let m = String::from_utf8_lossy(&buf[..n]).into_owned();
+        if m.starts_with("SIP/2.0 ") && m.as_bytes()[8] >= b'3' && m.contains("CSeq: 1 INVITE\r\n") {
+            let same: Vec<&str> = m.lines().filter(|l| ["Via:", "From:", "To:", "Call-ID:"].iter().any(|h| l.starts_with(h))).collect();
+            let ack = format!("ACK sip:refused@example.com SIP/2.0\nMax-Forwards: 70\n{}\nCSeq: 1 ACK", same.join("\n"));
+            s.send_to(&sip_msg(&ack), from).unwrap();
+        }
         if !m.starts_with("SIP/2.0 100 ") {
             return m;
         }

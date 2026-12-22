@@ -67,6 +67,13 @@ impl Preprocessed {
         }
     }
 
+    /// The main file's line that line `n` (both 1-based) of `text` came
+    /// from; `None` for a line of an included file.
+    pub(crate) fn source_line(&self, n: usize) -> Option<usize> {
+        let &(file, line) = self.lines.get(n.checked_sub(1)?)?;
+        (file == 0).then_some(line)
+    }
+
     /// Rewrite "line N" in a parser error to `file:line`.
     pub fn locate_error(&self, err: &str) -> String {
         let Some(rest) = err.strip_prefix("line ") else { return err.to_string() };

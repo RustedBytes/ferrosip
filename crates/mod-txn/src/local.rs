@@ -168,6 +168,7 @@ impl Tm {
             blind: 0,
             step: 0,
             max_br: sip_core::module::max_branches(),
+            rpl_rt: 0,
         };
         self.txns.insert(skey.clone(), txn);
         sip_core::stats::inc(st().total_local);
@@ -177,7 +178,7 @@ impl Tm {
             let mut io = Vec::new();
             let wait = self.wait_timer.load(Ordering::Relaxed);
             self.txns.with(&skey, |t| t.on_local_final(0, E_SEND.0, E_SEND.1, wait, &*net, &mut io));
-            self.exec(io, &*net, 0, &mut |d, m| drop(net.send(d, m)), &mut |c| self.schedule_cmd(0, c));
+            self.exec(io, &*net, 0, &mut |d, m| net.send(d, m), &mut |c| self.schedule_cmd(0, c));
             return Err(format!("t_uac: send to {dst}: {e}"));
         }
         if dst.proto == Proto::Udp {

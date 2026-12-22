@@ -323,6 +323,12 @@ impl Compiler<'_> {
             Expr::Bin(op @ (BinOp::Match | BinOp::NoMatch), a, b) => {
                 let re = match &**b {
                     Expr::Str(s) if !s.contains('$') => Re::Static(Regex::new(s).map_err(|e| format!("bad regex {s:?}: {e}"))?),
+                    // `$` is mostly the end anchor: a pattern without
+                    // variables is compiled once, here.
+                    Expr::Str(s) => match parse_fmt(s, self.reg.pvs())?.0.as_slice() {
+                        [sip_core::pv::FmtPart::Lit(l)] => Re::Static(Regex::new(l).map_err(|e| format!("bad regex {s:?}: {e}"))?),
+                        _ => Re::Dynamic(Box::new(self.expr(b)?)),
+                    },
                     other => Re::Dynamic(Box::new(self.expr(other)?)),
                 };
                 CExpr::Match(Box::new(self.expr(a)?), re, *op == BinOp::NoMatch)
@@ -672,6 +678,13 @@ impl Engine {
 
     fn call_route(&self, idx: usize, ctx: &mut Ctx<'_, '_>) -> Result<i32, Flow> {
         thread_local!(static DEPTH: Cell<usize> = const { Cell::new(0) });
+        /// Undone on a panic too: it is caught above, and the worker lives on.
+        struct Leave;
+        impl Drop for Leave {
+            fn drop(&mut self) {
+                DEPTH.set(DEPTH.get().saturating_sub(1));
+            }
+        }
         if DEPTH.get() >= MAX_DEPTH {
             sip_core::elog!("script: route() recursion deeper than {MAX_DEPTH}");
             return Err(Flow::Exit);
@@ -679,8 +692,9 @@ impl Engine {
         // Compiled route indexes always exist.
         let Some(route) = self.routes.get(idx) else { return Err(Flow::Exit) };
         DEPTH.set(DEPTH.get().saturating_add(1));
+        let leave = Leave;
         let f = self.run(route, ctx);
-        DEPTH.set(DEPTH.get().saturating_sub(1));
+        drop(leave);
         let f = match f {
             Flow::Suspend(mut s) => {
                 if let Some(o) = s.open() {

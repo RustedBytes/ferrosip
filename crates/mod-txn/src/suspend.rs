@@ -41,6 +41,7 @@ impl Tm {
             });
             let Some(h) = h else { return Err(-1) };
             self.handles.insert(h, skey.clone());
+            self.guard(&skey, ctx.worker, extra_ms);
             *ctx.ext_mut::<SuspendedHandle>() = SuspendedHandle(h);
             return Ok(TxnId(skey));
         }
@@ -53,6 +54,7 @@ impl Tm {
             if let Some(r) = ctx.ext_get_mut::<InResume>() {
                 r.again = true;
             }
+            self.guard(&skey, ctx.worker, extra_ms);
             let h = self.txns.with(&skey, |t| t.handle).unwrap_or(0);
             *ctx.ext_mut::<SuspendedHandle>() = SuspendedHandle(h);
             return Ok(TxnId(skey));
@@ -72,7 +74,8 @@ impl Tm {
         let trying: Option<Arc<[u8]>> =
             (method == Method::Invite && self.auto_100.load(Ordering::Relaxed)).then(|| trying_or_reply(ctx.msg, 100, "Trying")).flatten().map(Into::into);
         let handle = self.seq.fetch_add(1, Ordering::Relaxed);
-        let mut tid = b"susp.".to_vec();
+        // Numbered: other methods may use the same Via branch.
+        let mut tid = format!("susp.{handle}.").into_bytes();
         tid.extend_from_slice(&branch);
         let tid: Box<[u8]> = tid.into();
         let txn = Txn {
@@ -109,6 +112,7 @@ impl Tm {
             blind: 1,
             step: 0,
             max_br: sip_core::module::max_branches(),
+            rpl_rt: 0,
         };
         if !self.txns.insert_if_absent(skey.clone(), txn) {
             return Err(0);
@@ -123,6 +127,24 @@ impl Tm {
         self.schedule(ctx.worker, suspend_timeout(extra_ms, if method == Method::Invite { fr_inv } else { fr }), TimerKind::FinalResponse, &tid);
         *ctx.ext_mut::<SuspendedHandle>() = SuspendedHandle(handle);
         Ok(TxnId(skey))
+    }
+
+    /// A new guard timer for a transaction suspended again: the one running
+    /// knows nothing of this suspend's `extra_ms`. Under an id of its own,
+    /// so the old timer finds nothing when it fires.
+    fn guard(&self, skey: &ServerKey, worker: usize, extra_ms: u64) {
+        let mut tid = format!("susp.{}.", self.seq.fetch_add(1, Ordering::Relaxed)).into_bytes();
+        tid.extend_from_slice(&skey.0);
+        let tid: Box<[u8]> = tid.into();
+        self.by_branch.insert(tid.clone(), skey.clone());
+        let Some((old, fr)) = self.txns.with(skey, |t| (t.timer_id.replace(tid.clone()), if t.method == Method::Invite { t.fr_inv } else { t.fr })) else {
+            self.by_branch.remove(&tid);
+            return;
+        };
+        if let Some(o) = old {
+            self.by_branch.remove(&o);
+        }
+        self.schedule(worker, suspend_timeout(extra_ms, fr), TimerKind::FinalResponse, &tid);
     }
 
     /// Suspend a failure context (an awaited call after `await txn.relay`,
@@ -260,12 +282,13 @@ impl Tm {
             // Answered statelessly (sl_send_reply): that is the transaction's
             // reply now, for retransmissions too.
             if let Some(r) = sl.filter(|r| code_of(r) >= 200) {
+                let code = code_of(&r);
                 t.final_sent = true;
                 t.last_reply = Some(r.into());
-                io.push(Io::Timer(wait, TimerKind::Wait, t.timer_key()));
+                t.keep_final(code, wait, &mut io);
             }
         });
-        self.exec(io, &*net, 0, &mut |d, m| drop(net.send(d, m)), &mut |c| self.schedule_cmd(0, c));
+        self.exec(io, &*net, 0, &mut |d, m| net.send(d, m), &mut |c| self.schedule_cmd(0, c));
         true
     }
 

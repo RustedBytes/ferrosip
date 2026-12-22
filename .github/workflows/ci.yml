@@ -6,14 +6,14 @@ name: CI
 # - dependencies run the supply-chain and docker jobs;
 # - sip_core::limit runs loom;
 # - edits to this workflow run everything.
-# The nightly schedule and manual runs always run every job, with the long
+# The weekly schedule and manual runs always run every job, with the long
 # soak and fuzz times. `ci-ok` sums up, for branch protection.
 on:
   push:
     branches: [main]
   pull_request:
   schedule:
-    - cron: "17 3 * * *" # nightly: everything, long soak + long fuzz
+    - cron: "17 3 * * 1" # weekly, Mondays: everything, long soak + long fuzz
   workflow_dispatch:
 
 # A newer push to a PR replaces its running CI. Runs on main are never
@@ -35,7 +35,7 @@ jobs:
     name: what changed
     runs-on: ubuntu-24.04
     outputs:
-      # Nightly / manual: everything.
+      # Weekly / manual: everything.
       all: ${{ steps.f.outputs.ci == 'true' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}
       rust: ${{ steps.f.outputs.rust }}
       e2e: ${{ steps.f.outputs.e2e }}
@@ -184,7 +184,7 @@ jobs:
       # Licenses, banned crates (no C TLS stack), sources, advisories: deny.toml.
       - run: cargo deny check
       # RustSec: fails on vulnerabilities; unmaintained notices are printed.
-      # The nightly schedule picks up advisories published after a merge.
+      # The weekly schedule picks up advisories published after a merge.
       - run: cargo audit
 
   docker:
@@ -316,7 +316,7 @@ jobs:
       - name: Soak (short)
         if: github.event_name != 'schedule'
         run: python3 tests/soak.py 90
-      - name: Soak (nightly, 15 min)
+      - name: Soak (weekly, 15 min)
         if: github.event_name == 'schedule'
         run: python3 tests/soak.py 900
 
@@ -333,7 +333,7 @@ jobs:
         with:
           workspaces: fuzz
       - run: cargo install cargo-fuzz --locked
-      - name: Fuzz every target (60 s each; 30 min nightly)
+      - name: Fuzz every target (60 s each; 30 min weekly)
         run: fuzz/run.sh ${{ github.event_name == 'schedule' && 1800 || 60 }}
       - name: Upload crashes
         if: failure()

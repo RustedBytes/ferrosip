@@ -56,9 +56,7 @@ fn header_body(ctx: &mut Ctx<'_, '_>, kind: HdrKind) -> Option<Vec<u8>> {
 /// (uri, display name, tag) of a From/To-style header.
 fn nameaddr_parts(body: &[u8]) -> (Vec<u8>, Vec<u8>, Option<Vec<u8>>) {
     let (uri, params) = name_addr(body);
-    // The display name is what precedes `<` (none without one).
-    let display = split_once(body, b'<').map_or(&b""[..], |(display, _)| display);
-    (uri.to_vec(), display_name(display), param(params, b"tag").map(<[u8]>::to_vec))
+    (uri.to_vec(), display_name(sip_parser::uri::raw_display_name(body)), param(params, b"tag").map(<[u8]>::to_vec))
 }
 
 /// The display name as text: a quoted-string loses its quotes and its
@@ -190,7 +188,7 @@ pub fn rebuild_uri(uri: &[u8], user: Option<Option<&str>>, host: Option<&str>, p
     // What parse_uri leaves out: the password (kept while the user is) and
     // the `?headers`, both carried over unchanged.
     let after_scheme = uri.trim_ascii().get(u.scheme.len().saturating_add(1)..).unwrap_or_default();
-    let (body, headers) = after_scheme.iter().position(|&c| c == b'?').and_then(|q| after_scheme.split_at_checked(q)).unwrap_or((after_scheme, b""));
+    let (body, headers) = sip_parser::uri::split_headers(after_scheme);
     let password = match (user, body.iter().position(|&c| c == b'@')) {
         (None, Some(at)) => body.get(..at).and_then(|ui| ui.iter().position(|&c| c == b':').and_then(|c| ui.get(c..))).unwrap_or_default(),
         _ => b"",

@@ -100,13 +100,18 @@ impl UaEngine {
                 if let Some(r) = self.ops.remove(&k) {
                     self.op_keys.remove(&r.op);
                 }
-                self.jr.ops_removed.insert(k);
+                if self.cfg.durable {
+                    self.jr.ops_removed.insert(k);
+                }
             }
         }
         let rec = OpRecord { key: key.to_string(), fingerprint: fp, op: acc.op, leg: acc.leg, status: OpStatus::Accepted };
         self.ops.insert(key.to_string(), rec);
         self.op_keys.insert(acc.op, key.to_string());
-        self.jr.ops.insert(key.to_string());
+        // Only a durable engine commits (and empties) the journal.
+        if self.cfg.durable {
+            self.jr.ops.insert(key.to_string());
+        }
         Ok(KeyedAccepted { op: acc.op, leg: acc.leg, replayed: false, status: OpStatus::Accepted })
     }
 

@@ -221,9 +221,14 @@ impl Sca {
             let method = ctx.msg.method();
             match method {
                 Some(Method::Invite) if ttag.is_none() && caller_side => {
-                    let Some(idx) = Self::invite_index(ctx) else { return 1 };
+                    let max = self.max_apps.load(Ordering::Relaxed);
+                    let Some(idx) = Self::invite_index(ctx).filter(|i| (1..=max).contains(i)) else { return 1 };
                     self.set(&from_aor, |v| {
                         if let Some(a) = v.iter_mut().find(|a| a.index == idx) {
+                            // Another call has it: not this phone's to take.
+                            if a.state != "seized" && a.callid != callid {
+                                return false;
+                            }
                             a.state = "progressing";
                             a.uri.clone_from(&turi);
                             a.callid.clone_from(&callid);
@@ -276,9 +281,14 @@ impl Sca {
         let code = ctx.msg.status().unwrap_or(0);
         if caller_side {
             self.set(&from_aor, |v| match v.iter().position(|a| a.callid == callid) {
+                // Only the call's first INVITE: a refused re-INVITE leaves
+                // the call as it is (RFC 3261 §14.1).
                 Some(i) if code >= 300 => {
-                    v.remove(i);
-                    true
+                    let setup = v.get(i).is_some_and(|a| a.state != "active" && a.state != "held");
+                    if setup {
+                        v.remove(i);
+                    }
+                    setup
                 }
                 Some(i) => v.get_mut(i).is_some_and(|a| match code {
                     180..=189 if a.state == "progressing" => {
@@ -547,6 +557,8 @@ mod tests {
         let reinv = "INVITE sip:x@192.0.2.1 SIP/2.0";
         msg(&sca, reinv, true, true, "3 INVITE", "", "v=0\r\nc=IN IP4 0.0.0.0\r\n");
         assert_eq!(states(&sca), [(2, "held")]);
+        msg(&sca, "SIP/2.0 488 Not Acceptable Here", true, true, "3 INVITE", "", "");
+        assert_eq!(states(&sca), [(2, "held")], "a refused re-INVITE does not end the call");
         msg(&sca, reinv, false, true, "4 INVITE", "", "v=0\r\na=sendrecv\r\n");
         assert_eq!(states(&sca), [(2, "active")]);
         msg(&sca, reinv, false, true, "5 INVITE", "", "v=0\r\na=inactive\r\n");
@@ -563,6 +575,8 @@ mod tests {
         assert!(states(&sca).is_empty(), "no Call-Info");
         msg(&sca, inv, true, false, "1 INVITE", "Call-Info: <sip:line@ex.com>;appearance-index=*\n", "");
         assert!(states(&sca).is_empty(), "no number");
+        msg(&sca, inv, true, false, "1 INVITE", "Call-Info: <sip:line@ex.com>;appearance-index=11\n", "");
+        assert!(states(&sca).is_empty(), "more than max_appearances");
         msg(&sca, inv, true, false, "1 INVITE", "Call-Info: <sip:line@ex.com> ; appearance-index= 1 \n", "");
         assert_eq!(states(&sca), [(1, "progressing")]);
         msg(&sca, "SIP/2.0 486 Busy Here", true, true, "1 INVITE", "", "");

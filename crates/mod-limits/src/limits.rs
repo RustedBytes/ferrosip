@@ -187,7 +187,9 @@ impl Module for Pike {
                     std::thread::sleep(Duration::from_secs(5));
                     let idle = self.remove_latency.load(Ordering::Relaxed);
                     let now = unix_secs();
-                    self.ips.retain(|_, h| h.blocked || now.saturating_sub(h.last) < idle.max(self.unit.load(Ordering::Relaxed).saturating_mul(2)));
+                    // A blocked one too: after a quiet window its next request
+                    // would unblock it anyway.
+                    self.ips.retain(|_, h| now.saturating_sub(h.last) < idle.max(self.unit.load(Ordering::Relaxed).saturating_mul(2)));
                 }
             })
             .map_err(|e| format!("cannot start the pike timer thread: {e}"))?;
@@ -232,6 +234,10 @@ struct Pipe {
     /// Requests in the last full interval.
     last: AtomicI64,
     dropped: AtomicI64,
+    /// Made by `pl_check(pipe, algorithm, limit)`, which would make it again.
+    by_script: bool,
+    /// Intervals in a row without a request.
+    idle: AtomicU64,
 }
 
 /// ⌊3·limit/4⌋ without the overflow of `limit * 3` for a huge limit.
@@ -242,7 +248,15 @@ fn three_quarters(limit: i64) -> i64 {
 
 impl Pipe {
     fn new(alg: Alg, limit: i64) -> Self {
-        Self { alg: Mutex::new(alg), limit: AtomicI64::new(limit), counter: AtomicI64::new(0), last: AtomicI64::new(0), dropped: AtomicI64::new(0) }
+        Self {
+            alg: Mutex::new(alg),
+            limit: AtomicI64::new(limit),
+            counter: AtomicI64::new(0),
+            last: AtomicI64::new(0),
+            dropped: AtomicI64::new(0),
+            by_script: false,
+            idle: AtomicU64::new(0),
+        }
     }
 
     /// Count a request; true = accept.
@@ -282,15 +296,29 @@ fn rand() -> u64 {
 
 type Pipes = RwLock<HashMap<String, Arc<Pipe>>>;
 
-fn reset_loop(name: &str, pipes: Arc<Pipes>, every: u64) -> Result<(), String> {
+/// A new interval: the counters start over, and the script's pipes unused
+/// for `clean` intervals go (0: never), as Kamailio's `clean_unused`.
+fn next_interval(pipes: &Pipes, clean: u64) {
+    let mut unused = false;
+    for p in read(pipes).values() {
+        let n = p.counter.swap(0, Ordering::Relaxed);
+        p.last.store(n, Ordering::Relaxed);
+        let idle = if n == 0 { p.idle.load(Ordering::Relaxed).saturating_add(1) } else { 0 };
+        p.idle.store(idle, Ordering::Relaxed);
+        unused |= clean > 0 && p.by_script && idle >= clean;
+    }
+    if unused {
+        write(pipes).retain(|_, p| !p.by_script || p.idle.load(Ordering::Relaxed) < clean || p.counter.load(Ordering::Relaxed) > 0);
+    }
+}
+
+fn reset_loop(name: &str, pipes: Arc<Pipes>, every: u64, clean: u64) -> Result<(), String> {
     std::thread::Builder::new()
         .name(name.into())
         .spawn(move || {
             loop {
                 std::thread::sleep(Duration::from_secs(every.max(1)));
-                for p in read(&pipes).values() {
-                    p.last.store(p.counter.swap(0, Ordering::Relaxed), Ordering::Relaxed);
-                }
+                next_interval(&pipes, clean);
             }
         })
         .map(|_| ())
@@ -430,7 +458,7 @@ impl Module for RateLimit {
     }
 
     fn spawn(self: Arc<Self>, _net: Arc<dyn Outbound>) -> Result<(), String> {
-        reset_loop("ratelimit-timer", self.pipes.clone(), self.timer_interval.load(Ordering::Relaxed))
+        reset_loop("ratelimit-timer", self.pipes.clone(), self.timer_interval.load(Ordering::Relaxed), 0)
     }
 }
 
@@ -441,6 +469,7 @@ pub struct PipeLimit {
     db_url: Mutex<Option<String>>,
     table: Mutex<String>,
     timer_interval: AtomicU64,
+    clean_unused: AtomicU64,
     reply: Mutex<(u16, String)>,
 }
 
@@ -451,6 +480,7 @@ impl Default for PipeLimit {
             db_url: Mutex::new(None),
             table: Mutex::new("pl_pipes".into()),
             timer_interval: AtomicU64::new(10),
+            clean_unused: AtomicU64::new(0),
             reply: Mutex::new((503, "Server Unavailable".into())),
         }
     }
@@ -486,6 +516,7 @@ impl Module for PipeLimit {
             p("plp_table_name", Ty::Str, "pl_pipes", "Table of pipe definitions"),
             p("table_name", Ty::Str, "pl_pipes", "Same as plp_table_name"),
             p("timer_interval", Ty::Duration(Unit::Sec), "10s", "Rate window"),
+            p("clean_unused", UINT, "0", "Drop a pipe made by pl_check after this many intervals without a request (0: never)"),
             p("reply_code", Ty::Int { min: 100, max: 699 }, "503", "Reply code of pl_drop"),
             p("reply_reason", Ty::Str, "Server Unavailable", "Reply reason of pl_drop"),
         ])
@@ -506,7 +537,8 @@ impl Module for PipeLimit {
                     u16::try_from(c).ok().filter(|c| (100..=699).contains(c)).ok_or_else(|| format!("pipelimit: reply_code must be 100..699, not {c}"))?;
             }
             "reply_reason" => lock(&self.reply).1 = v.str()?.into(),
-            "hash_size" | "load_source" | "clean_unused" => {}
+            "clean_unused" => self.clean_unused.store(u64::try_from(v.int()?).unwrap_or(0), Ordering::Relaxed),
+            "hash_size" | "load_source" => {}
             "plp_pipeid_column" | "plp_limit_column" | "plp_algorithm_column" => {}
             _ => return Err(format!("pipelimit: unknown parameter {name:?}")),
         }
@@ -549,7 +581,7 @@ impl Module for PipeLimit {
                     (None, Some((alg, limit))) => {
                         let limit = limit.eval(ctx).trim().parse().unwrap_or(0);
                         let mut w = write(&me.pipes);
-                        w.entry(id).or_insert_with(|| Arc::new(Pipe::new(*alg, limit))).clone()
+                        w.entry(id).or_insert_with(|| Arc::new(Pipe { by_script: true, ..Pipe::new(*alg, limit) })).clone()
                     }
                     (None, None) => return -2,
                 };
@@ -589,7 +621,7 @@ impl Module for PipeLimit {
     }
 
     fn spawn(self: Arc<Self>, _net: Arc<dyn Outbound>) -> Result<(), String> {
-        reset_loop("pipelimit-timer", self.pipes.clone(), self.timer_interval.load(Ordering::Relaxed))
+        reset_loop("pipelimit-timer", self.pipes.clone(), self.timer_interval.load(Ordering::Relaxed), self.clean_unused.load(Ordering::Relaxed))
     }
 }
 
@@ -797,6 +829,29 @@ mod table_tests {
         rl.set_param("queue", &Arg::Str("missing:BYE".into())).unwrap();
         let err = Arc::new(rl).register(&mut Registry::default()).err().unwrap();
         assert!(err.contains("missing"), "{err}");
+    }
+
+    #[test]
+    fn unused_pipes_of_the_script_are_dropped() {
+        let pipes: Pipes = RwLock::new(HashMap::new());
+        let script = |id: &str| (id.to_string(), Arc::new(Pipe { by_script: true, ..Pipe::new(Alg::TailDrop, 1) }));
+        write(&pipes).extend([script("a"), script("b"), ("db".to_string(), Arc::new(Pipe::new(Alg::TailDrop, 1)))]);
+        let names = || {
+            let mut v: Vec<String> = read(&pipes).keys().cloned().collect();
+            v.sort();
+            v
+        };
+        for _ in 0..5 {
+            next_interval(&pipes, 0);
+        }
+        assert_eq!(names(), ["a", "b", "db"], "off");
+        read(&pipes)["a"].check();
+        next_interval(&pipes, 2);
+        assert_eq!(names(), ["a", "db"]);
+        next_interval(&pipes, 2);
+        assert_eq!(names(), ["a", "db"], "one idle interval");
+        next_interval(&pipes, 2);
+        assert_eq!(names(), ["db"]);
     }
 
     #[test]

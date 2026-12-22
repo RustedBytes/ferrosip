@@ -11,6 +11,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from e2e_routing import make_reply, first, hdr, hdrs  # noqa: E402
+from harness import UaSocket  # noqa: E402
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PROXY, CALLER, UAS, UAS2, HTTP = 7100, 7199, 7101, 7102, 7180
@@ -125,7 +126,7 @@ class Http(BaseHTTPRequestHandler):
 
 class Sock:
     def __init__(self, port):
-        self.s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.s = UaSocket()
         self.s.bind(("127.0.0.1", port))
         self.port = port
 

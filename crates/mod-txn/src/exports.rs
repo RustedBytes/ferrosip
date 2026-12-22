@@ -789,7 +789,24 @@ impl Module for Tm {
                 }
             });
         }
-        self.exec(io, &**net, 0, &mut |d, m| drop(net.send(d, m)), &mut |c| self.schedule_cmd(0, c));
+        self.exec(io, &**net, 0, &mut |d, m| net.send(d, m), &mut |c| self.schedule_cmd(0, c));
+    }
+
+    fn observes(&self) -> bool {
+        true
+    }
+
+    /// The ACK for a negative final ends its retransmissions, whatever the
+    /// script does with it.
+    fn observe_request(&self, ctx: &mut Ctx<'_, '_>) {
+        if ctx.msg.method() != Some(Method::Ack) || ctx.msg.parse_headers(HdrFlags::VIA).is_err() {
+            return;
+        }
+        let Some(branch) = ctx.msg.via1.and_then(|v| txn_branch(&v)) else { return };
+        let key = self.txns.with(&(branch, Method::Invite), |t| (std::mem::take(&mut t.rpl_rt) > 0).then(|| t.timer_key())).flatten();
+        if let Some(k) = key {
+            self.schedule(ctx.worker, self.wait_timer.load(Ordering::Relaxed), TimerKind::Wait, &k);
+        }
     }
 
     fn spawn(self: Arc<Self>, net: Arc<dyn Outbound>) -> Result<(), String> {

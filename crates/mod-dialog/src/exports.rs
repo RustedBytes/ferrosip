@@ -326,22 +326,20 @@ impl Module for Dialog {
                 }
             },
         );
-        reg.export(m, "set_dlg_profile", prof_fix.clone(), |ctx: &mut Ctx, (p, v): &ProfileArgs| {
+        let me = self.clone();
+        reg.export(m, "set_dlg_profile", prof_fix.clone(), move |ctx: &mut Ctx, (p, v): &ProfileArgs| {
             let Some(d) = current(ctx) else { return -1 };
             let v = v.as_ref().map(|v| v.eval(ctx).into_owned());
             let mut g = lock(&d);
-            if !g.profiles.iter().any(|(n, x)| n == p && *x == v) {
-                g.profiles.push((p.clone(), v));
-            }
+            me.join_profile(&mut g, p, v);
             1
         });
-        reg.export(m, "unset_dlg_profile", prof_fix.clone(), |ctx: &mut Ctx, (p, v): &ProfileArgs| {
+        let me = self.clone();
+        reg.export(m, "unset_dlg_profile", prof_fix.clone(), move |ctx: &mut Ctx, (p, v): &ProfileArgs| {
             let Some(d) = current(ctx) else { return -1 };
             let v = v.as_ref().map(|v| v.eval(ctx).into_owned());
             let mut g = lock(&d);
-            let n = g.profiles.len();
-            g.profiles.retain(|(name, x)| !(name == p && (v.is_none() || *x == v)));
-            if g.profiles.len() < n { 1 } else { -1 }
+            if me.quit_profile(&mut g, p, v.as_deref()) { 1 } else { -1 }
         });
         reg.export(
             m,

@@ -48,6 +48,23 @@ fn pool() -> &'static Mutex<Sender<Job>> {
 /// there is none) → AVPs, or a reply sent with `ctx.reply_with`.
 pub(crate) type Apply = Box<dyn FnOnce(Result<Msg, DiameterError>, &mut Ctx<'_, '_>) + Send>;
 
+/// What to undo when the request is gone (canceled) by the time the answer
+/// comes: `Apply` never runs then, but the other side granted something.
+pub(crate) type Gone = Box<dyn FnOnce(Result<Msg, DiameterError>) + Send>;
+
+/// `run_or` with nothing to undo.
+pub(crate) fn run(
+    tm: &Arc<Tm>,
+    hub: &RouteHub,
+    ctx: &mut Ctx<'_, '_>,
+    reply_route: &str,
+    timeout: std::time::Duration,
+    send: impl FnOnce(AnswerFn) + Send + 'static,
+    apply: Apply,
+) -> Option<i32> {
+    run_or(tm, hub, ctx, reply_route, timeout, send, apply, Box::new(|_| {}))
+}
+
 /// Suspend the request and run `send` (which sends the Cx request with the
 /// given completion); `apply` runs on the resumed request. `timeout` is
 /// the cdp timeout: tm keeps the suspended transaction a little longer, so
@@ -57,7 +74,8 @@ pub(crate) type Apply = Box<dyn FnOnce(Result<Msg, DiameterError>, &mut Ctx<'_, 
 /// continues on resume), or None when the request can't be suspended (a
 /// failure or branch route, a transaction that already exists): the
 /// caller then does the exchange synchronously.
-pub(crate) fn run(
+#[allow(clippy::too_many_arguments, reason = "what a suspended exchange needs, used by two callers")]
+pub(crate) fn run_or(
     tm: &Arc<Tm>,
     hub: &RouteHub,
     ctx: &mut Ctx<'_, '_>,
@@ -65,6 +83,7 @@ pub(crate) fn run(
     timeout: std::time::Duration,
     send: impl FnOnce(AnswerFn) + Send + 'static,
     apply: Apply,
+    gone: Gone,
 ) -> Option<i32> {
     // A reply (an onreply route) has no transaction of its own to suspend.
     if !ctx.msg.is_request() {
@@ -80,21 +99,28 @@ pub(crate) fn run(
     let tm = tm.clone();
     match route {
         // Kamailio style: continue in the named reply route.
-        Some(idx) => send(completion(tm, id, Continuation::route(idx), apply)),
+        Some(idx) => send(completion(tm, id, Continuation::route(idx), apply, gone)),
         // Continue right after the call, once the script has unwound.
-        None => ctx.ext.push(Box::new(AsyncPending(Box::new(move |cont| send(completion(tm, id, cont, apply)))))),
+        None => ctx.ext.push(Box::new(AsyncPending(Box::new(move |cont| send(completion(tm, id, cont, apply, gone)))))),
     }
     Some(0)
 }
 
 /// The Diameter completion: hand the answer to the pool, which resumes.
-fn completion(tm: Arc<Tm>, id: TxnId, cont: Continuation, apply: Apply) -> AnswerFn {
+fn completion(tm: Arc<Tm>, id: TxnId, cont: Continuation, apply: Apply, gone: Gone) -> AnswerFn {
     Box::new(move |res| {
         let job: Job = Box::new(move || {
+            let mut res = Some(res);
             tm.resume(&id, |runner, c| {
-                apply(res, c);
+                if let Some(res) = res.take() {
+                    apply(res, c);
+                }
                 runner.resume(&cont, c);
             });
+            // Not resumed: the transaction ended meanwhile.
+            if let Some(res) = res {
+                gone(res);
+            }
         });
         if lock(pool()).send(job).is_err() {
             sip_core::elog!("ims: Cx resume pool is gone");

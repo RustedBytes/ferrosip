@@ -178,6 +178,9 @@ struct Txn {
     /// `max_branches` when the transaction was created: the cap on
     /// `branches` + `blind` (DNS failover included).
     max_br: usize,
+    /// Timer G (RFC 3261 §17.2.1): the interval of the next retransmission
+    /// of a negative final to an INVITE over UDP; 0: none is due (acked).
+    rpl_rt: u64,
 }
 
 /// What a suspended request resumes with (Kamailio keeps the request and
@@ -270,6 +273,8 @@ enum TimerKind {
     CancelRetransmit,
     /// 64·T1 after a CANCEL: give up on the branch (local 408).
     CancelTimeout,
+    /// Resend our negative final to an INVITE (UDP) until its ACK.
+    ReplyRetransmit,
 }
 
 struct TimerCmd {
@@ -281,6 +286,8 @@ struct TimerCmd {
 /// Side effects decided under the transaction lock, executed after it.
 enum Io {
     Send(Dest, Arc<[u8]>),
+    /// A branch's first request: a send error is its final (477).
+    Start(Dest, Arc<[u8]>, Box<[u8]>, ServerKey),
     Timer(u64, TimerKind, Box<[u8]>),
     /// Run the armed `failure_route` (after the lock is released).
     Failure(ServerKey),
@@ -754,7 +761,8 @@ impl Tm {
         // relay or at t_save_lumps() (Kamailio's save_msg_lumps()).
         let fail_req = (!ctx.lumps.is_empty()).then(|| ctx.render_uri(ctx.msg.ruri().map(<[u8]>::to_vec).as_deref()).to_vec());
         let rr = ctx.ext::<sip_core::rr::RecordRoute>().cloned();
-        let mut tid = b"newt.".to_vec();
+        // Numbered: other methods may use the same Via branch.
+        let mut tid = format!("newt.{}.", self.seq.fetch_add(1, Ordering::Relaxed)).into_bytes();
         tid.extend_from_slice(&branch);
         let tid: Box<[u8]> = tid.into();
         let txn = Txn {
@@ -791,6 +799,7 @@ impl Tm {
             blind: 0,
             step: 0,
             max_br: sip_core::module::max_branches(),
+            rpl_rt: 0,
         };
         if !self.txns.insert_if_absent(skey.clone(), txn) {
             return Err(0);
@@ -807,18 +816,21 @@ impl Tm {
         let (me, key, worker) = (self.clone(), skey.clone(), ctx.worker);
         ctx.ext.push(Box::new(sip_core::module::ReplyHook(Arc::new(move |code, msg| {
             let wait = me.wait_timer.load(Ordering::Relaxed);
-            let tk = me.txns.with(&key, |t| {
+            let mut io = Vec::new();
+            me.txns.with(&key, |t| {
                 if t.final_sent {
-                    return None;
+                    return;
                 }
                 t.last_reply = Some(msg.into());
-                (code >= 200).then(|| {
+                if code >= 200 {
                     t.final_sent = true;
-                    t.timer_key()
-                })
+                    t.keep_final(code, wait, &mut io);
+                }
             });
-            if let Some(Some(k)) = tk {
-                me.schedule(worker, wait, TimerKind::Wait, &k);
+            for t in io {
+                if let Io::Timer(ms, kind, k) = t {
+                    me.schedule(worker, ms, kind, &k);
+                }
             }
         }))));
         ctx.ext.push(Box::new(NewTran { skey, saved: false }));
@@ -849,11 +861,18 @@ impl Tm {
     }
 
     /// Run the side effects of a locked section.
-    fn exec(&self, io: Vec<Io>, net: &dyn Outbound, worker: usize, send: &mut dyn FnMut(&Dest, &[u8]), sched: &mut dyn FnMut(TimerCmd)) {
+    fn exec(&self, io: Vec<Io>, net: &dyn Outbound, worker: usize, send: &mut dyn FnMut(&Dest, &[u8]) -> std::io::Result<()>, sched: &mut dyn FnMut(TimerCmd)) {
         let mut failures = Vec::new();
+        let mut unsent = Vec::new();
         for a in io {
             match a {
-                Io::Send(d, m) => send(&d, &m),
+                Io::Send(d, m) => drop(send(&d, &m)),
+                Io::Start(d, m, id, k) => {
+                    if let Err(e) = send(&d, &m) {
+                        sip_core::log::log(sip_core::log::L_WARN, &format!("tm: send to {d}: {e}"));
+                        unsent.push((k, id));
+                    }
+                }
                 Io::Map(id, k) => {
                     self.by_branch.insert(id, k);
                 }
@@ -878,6 +897,20 @@ impl Tm {
         }
         for k in failures {
             self.run_failure(&k, net, worker);
+        }
+        // On to the next address or branch now, not when fr_timer fires.
+        // Each round uses up an address, so this ends.
+        for (k, id) in unsent {
+            let wait = self.wait_timer.load(Ordering::Relaxed);
+            let mut io = Vec::new();
+            self.txns.with(&k, |t| {
+                if let Some(i) = t.branches.iter().position(|b| b.id == id) {
+                    t.on_local_final(i, E_SEND.0, E_SEND.1, wait, net, &mut io);
+                }
+            });
+            if !io.is_empty() {
+                self.exec(io, net, worker, send, sched);
+            }
         }
     }
 

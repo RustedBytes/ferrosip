@@ -85,7 +85,12 @@ impl MySqlDb {
         let opts = |url: &str| -> Result<mysql::Opts, DbError> {
             let (url, p) = take_params(url, &["ssl", "ssl_ca", "ssl_verify"]);
             let mut b = mysql::OptsBuilder::from_opts(mysql::Opts::from_url(&url).map_err(|e| DbError::Config(format!("mysql url: {e}")))?)
-                .stmt_cache_size(Some(STMT_CACHE));
+                .stmt_cache_size(Some(STMT_CACHE))
+                // Queries run on SIP workers: a server that went silent must
+                // fail, not hold them until the kernel gives up.
+                .tcp_connect_timeout(Some(CONNECT_TIMEOUT))
+                .read_timeout(Some(IO_TIMEOUT))
+                .write_timeout(Some(IO_TIMEOUT));
             if matches!(p.get("ssl").map(String::as_str), Some("1" | "true" | "on")) {
                 let verify = p.get("ssl_verify").map_or(p.contains_key("ssl_ca"), |v| v != "0" && v != "false");
                 let mut ssl = mysql::SslOpts::default().with_danger_accept_invalid_certs(!verify).with_danger_skip_domain_validation(!verify);

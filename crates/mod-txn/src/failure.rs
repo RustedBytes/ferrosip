@@ -115,7 +115,7 @@ impl Tm {
             // route) decide; else the best reply goes upstream.
             t.check_done(wait, net, &mut io);
         });
-        self.exec(io, net, worker, &mut |d, m| drop(net.send(d, m)), &mut |c| self.schedule_cmd(worker, c));
+        self.exec(io, net, worker, &mut |d, m| net.send(d, m), &mut |c| self.schedule_cmd(worker, c));
     }
 
     /// A request-route `t_relay` failed: as Kamailio's `t_relay_to()` with
@@ -196,7 +196,7 @@ impl Tm {
         if found.is_none() {
             let _ = ctx.reply(err.0, err.1);
         }
-        self.exec(io, net, worker, &mut |d, m| drop(ctx.send(d, m)), &mut |c| self.schedule_cmd(worker, c));
+        self.exec(io, net, worker, &mut |d, m| ctx.send(d, m), &mut |c| self.schedule_cmd(worker, c));
     }
 
     /// In a failure route, sl's `send_reply()` / `send_reply_error()` answer
@@ -221,14 +221,14 @@ impl Tm {
                     t.in_failure = false;
                     t.local_reply_upstream(r.clone(), &mut io);
                     t.last_reply = Some(r);
-                    io.push(Io::Timer(wait, TimerKind::Wait, t.timer_key()));
+                    t.keep_final(code, wait, &mut io);
                 }
                 true
             });
             // The caller sends the reply itself.
             io.retain(|a| !matches!(a, Io::Send(..)));
             if let Some(net) = me.net().cloned() {
-                me.exec(io, &*net, worker, &mut |d, m| drop(net.send(d, m)), &mut |c| me.schedule_cmd(worker, c));
+                me.exec(io, &*net, worker, &mut |d, m| net.send(d, m), &mut |c| me.schedule_cmd(worker, c));
             }
             ok == Some(true)
         })))

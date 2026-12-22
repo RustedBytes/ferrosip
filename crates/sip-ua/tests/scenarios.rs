@@ -163,6 +163,19 @@ fn cancel_waits_for_a_provisional() {
 }
 
 #[test]
+fn a_200_without_a_provisional_does_not_revive_a_cancelled_call() {
+    let mut net = Net::new();
+    net.add(A, 1);
+    let a = net.submit(0, originate("10.0.0.9", Some(sdp("o")))).unwrap().leg;
+    net.submit(0, UaCommand::Cancel(CancelRequest { leg: a, reason: None })).unwrap();
+    let inv = net.captured("INVITE")[0].msg();
+    net.inject(0, P, &respond(&inv, 200, Some("x"), &[("Contact", "<sip:bob@10.0.0.9>")], Some(&sdp("a"))));
+    assert!(!net.has(0, is_accepted));
+    assert_eq!(term_kind(&net, 0), CauseKind::Cancelled);
+    assert_eq!((net.captured("ACK").len(), net.captured("BYE").len()), (1, 1));
+}
+
+#[test]
 fn cancel_racing_2xx_ends_with_ack_and_bye() {
     let mut net = two();
     let (a, b) = establish(&mut net, Some(sdp("o")));

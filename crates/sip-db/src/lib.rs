@@ -497,8 +497,18 @@ impl TextDb {
 
     /// Runs `f` on the (re)loaded table; its errors are refused statements.
     fn with_table<R>(&self, table: &str, f: impl FnOnce(&mut Table) -> Result<(R, bool), String>) -> Result<R, DbError> {
-        let path = self.path(table)?;
         let mut tables = self.tables.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let r = self.on_table(&mut tables, table, f);
+        if r.is_err() {
+            // `f` may have stopped half way, or the file wasn't written:
+            // the file is what counts, read it again next time.
+            tables.remove(table);
+        }
+        r
+    }
+
+    fn on_table<R>(&self, tables: &mut HashMap<String, Table>, table: &str, f: impl FnOnce(&mut Table) -> Result<(R, bool), String>) -> Result<R, DbError> {
+        let path = self.path(table)?;
         let mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
         if tables.get(table).is_none_or(|t| t.mtime != mtime) {
             tables.insert(table.to_string(), Self::load(&path)?);
@@ -631,6 +641,19 @@ mod tests {
         assert_eq!(DbVal::Double(-2.9).int(), Some(-2));
         assert_eq!(DbVal::Double(1e300).int(), Some(i64::MAX));
         assert_eq!(DbVal::Double(f64::NAN).int(), Some(0));
+    }
+
+    #[test]
+    fn a_refused_delete_keeps_the_text_table() {
+        let d = std::env::temp_dir().join(format!("ferrosip-text-delete-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("t"), "k(string) v(string)\na:1\nb:2\n").unwrap();
+        let db = connect(&format!("text://{}", d.display())).unwrap();
+        assert!(db.delete("t", &[("nope", "a".into())]).is_err());
+        assert_eq!(db.query("t", &["k"], &[]).unwrap().rows.len(), 2);
+        db.insert("t", &["k", "v"], &["c".into(), "3".into()]).unwrap();
+        assert_eq!(std::fs::read_to_string(d.join("t")).unwrap().lines().count(), 4);
+        std::fs::remove_dir_all(&d).unwrap();
     }
 
     fn exercise(db: &dyn DbConn) {

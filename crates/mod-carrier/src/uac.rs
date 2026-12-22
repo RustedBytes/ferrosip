@@ -28,7 +28,7 @@ use sip_core::sig::{FnSig, Param};
 use sip_core::sync::{lock, read, write};
 use sip_core::time::unix_secs;
 use sip_core::{Arg, Ctx, Module, Outbound, Registry, ShardedMap, want_args};
-use sip_parser::uri::{name_addr, param};
+use sip_parser::uri::{name_addr, param, parse_contact, split_list};
 use sip_parser::{HdrFlags, HdrKind, parse_uri};
 use std::fmt::Write as _;
 use std::net::IpAddr;
@@ -142,6 +142,18 @@ fn pick_challenge(reply: &[u8], name: &str, mut usable: impl FnMut(&str) -> bool
         let realm = chal_param(ch, "realm")?;
         usable(&realm).then(|| (ch.to_string(), realm))
     })
+}
+
+/// The expiry a 200 to our REGISTER grants (RFC 3261 §10.2.4): that of
+/// our own Contact (its user is `uuid`), else the Expires header.
+fn granted(reply: &[u8], uuid: &str) -> Option<u64> {
+    let contacts = headers(reply, "Contact").into_iter().chain(headers(reply, "m"));
+    contacts
+        .flat_map(|h| split_list(h.as_bytes()))
+        .map(parse_contact)
+        .find(|c| parse_uri(c.uri).is_some_and(|u| u.user == Some(uuid.as_bytes())))
+        .and_then(|c| c.expires.map(u64::from))
+        .or_else(|| header(reply, "Expires")?.parse().ok())
 }
 
 /// `key="value"` / `key=value` from a challenge.
@@ -424,6 +436,7 @@ impl Uac {
             &[],
         )?;
         let old: Vec<Reg> = read(&self.regs).iter().map(|r| lock(r).clone()).collect();
+        let unsettled = |p: &Reg| matches!(p.state, RegState::Registering | RegState::Disabled);
         let mut v = Vec::new();
         for r in rows.rows {
             let t = |i: usize| r.get(i).map_or_default(sip_db::DbVal::text);
@@ -440,8 +453,10 @@ impl Uac {
                 auth_password: t(7),
                 auth_proxy: t(8),
                 expires: u64::try_from(r.get(9).and_then(sip_db::DbVal::int).unwrap_or(3600)).unwrap_or(0).max(30),
-                state: if flags & 1 != 0 { RegState::Disabled } else { prev.map_or(RegState::Idle, |p| p.state.clone()) },
-                next_at: prev.map_or(0, |p| p.next_at),
+                // Registering: the answer goes to the entry replaced here, so
+                // this one registers again. Disabled: no longer.
+                state: if flags & 1 != 0 { RegState::Disabled } else { prev.filter(|p| !unsettled(p)).map_or(RegState::Idle, |p| p.state.clone()) },
+                next_at: prev.filter(|p| !unsettled(p)).map_or(0, |p| p.next_at),
                 registered_until: prev.map_or(0, |p| p.registered_until),
                 callid: prev.map_or_else(|| format!("uacreg-{:x}", rand_u64()), |p| p.callid.clone()),
                 cseq: prev.map_or(0, |p| p.cseq),
@@ -481,7 +496,7 @@ impl Uac {
                 match code {
                     200..=299 => {
                         let mut r = lock(&rg);
-                        let exp = header(reply, "Expires").and_then(|e| e.parse::<u64>().ok()).unwrap_or(r.expires).max(10);
+                        let exp = granted(reply, &r.l_uuid).unwrap_or(r.expires).max(10);
                         r.state = RegState::Registered;
                         r.registered_until = unix_secs().saturating_add(exp);
                         r.next_at = unix_secs().saturating_add(exp / 2);
@@ -842,6 +857,15 @@ impl Module for Uac {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn granted_expiry_is_that_of_our_contact() {
+        let r = |h: &str| granted(format!("SIP/2.0 200 OK\r\n{h}\r\n\r\n").as_bytes(), "u1");
+        assert_eq!(r("Contact: <sip:other@h>;expires=7200, <sip:u1@h:5060>;expires=60\r\nExpires: 3600"), Some(60));
+        assert_eq!(r("m: <sip:u1@h>;expires=90"), Some(90));
+        assert_eq!(r("Contact: <sip:u1@h>\r\nExpires: 1800"), Some(1800));
+        assert_eq!(r("Contact: <sip:other@h>;expires=7200"), None);
+    }
 
     #[test]
     fn digest_and_challenges() {
@@ -1356,9 +1380,18 @@ u3:carol:l.example:rc:192.0.2.7:r:::::1\nu4:dave:l.example:rd:192.0.2.8:r::pw:::
         answer(&find("re").1, 503, "");
         assert_eq!(state(&reg, "u5"), "Failed(503)");
 
+        // An answer that is still to come goes to the replaced entry.
+        for r in &*read(&uac.regs) {
+            let mut r = lock(r);
+            if r.l_uuid == "u4" {
+                r.state = RegState::Registering;
+                r.next_at = u64::MAX;
+            }
+        }
         // A reload keeps the state of the registrations it still has.
         assert_eq!(rpc(&reg, "uac.reg_reload", json!([])).unwrap(), json!(5));
         assert_eq!(state(&reg, "u1"), "Registered");
+        assert_eq!(state(&reg, "u4"), "Idle", "not Registering for ever");
 
         let net2 = FakeNet(None);
         with_ctx(&request("OPTIONS", "sip:x@y", ""), udp("192.0.2.1:5060"), &net2, |ctx| {

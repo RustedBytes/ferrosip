@@ -6,7 +6,7 @@ Run from the repo root after `cargo build --release`.
 import json, os, re, shutil, socket, subprocess, sys, threading, time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from harness import wait_listening  # noqa: E402
+from harness import UaSocket, wait_listening  # noqa: E402
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PX = 5960
@@ -273,7 +273,7 @@ def msg(method, ruri, extra="", body="", frm="sip:caller@x", port=CALLER, to=Non
 
 class Peer:
     def __init__(self, port):
-        self.s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.s = UaSocket()
         self.s.bind(("127.0.0.1", port))
 
     def recv(self, timeout=2.0):

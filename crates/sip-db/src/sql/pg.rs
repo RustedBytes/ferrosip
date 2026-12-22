@@ -226,9 +226,21 @@ impl PgDb {
     }
 
     fn connect(&self, url: &str) -> Result<PgConn, DbError> {
+        // Queries run on SIP workers: a server that went silent must fail,
+        // not hold them until the kernel gives up. The URL's own win.
+        let mut cfg: postgres::Config = url.parse().map_err(|e| DbError::Config(format!("postgres url: {e}")))?;
+        if cfg.get_connect_timeout().is_none() {
+            cfg.connect_timeout(CONNECT_TIMEOUT);
+        }
+        if cfg.get_tcp_user_timeout().is_none() {
+            cfg.tcp_user_timeout(IO_TIMEOUT);
+        }
+        if !url.contains("keepalives") {
+            cfg.keepalives_idle(IO_TIMEOUT).keepalives_interval(CONNECT_TIMEOUT).keepalives_retries(2);
+        }
         let r = match &self.tls {
-            Some(t) => postgres::Client::connect(url, t.clone()),
-            None => postgres::Client::connect(url, postgres::NoTls),
+            Some(t) => cfg.connect(t.clone()),
+            None => cfg.connect(postgres::NoTls),
         };
         let client = r.map_err(|e| DbError::Conn(format!("postgres connect: {e}")))?;
         Ok(PgConn { client, stmts: std::collections::HashMap::new() })

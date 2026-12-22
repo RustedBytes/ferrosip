@@ -112,6 +112,8 @@ impl Presence {
     }
 
     fn notify_one(&self, sub: &SubRef, state: &str) {
+        let turn = lock(sub).sending.clone();
+        let _turn = lock(&turn);
         let (pres_uri, event, version) = {
             let g = lock(sub);
             (g.pres_uri.clone(), g.event.split(';').next().unwrap_or("").to_string(), g.version.saturating_add(1))

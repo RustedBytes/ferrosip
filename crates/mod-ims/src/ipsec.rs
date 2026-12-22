@@ -25,6 +25,7 @@ use mod_txn::Tm;
 use sip_core::schema::{ParamSpec, Ty, p};
 use sip_core::serde_json::json;
 use sip_core::sync::lock;
+use sip_core::time::unix_secs;
 use sip_core::{Arg, Ctx, Dest, Module, Proto, Registry};
 use sip_parser::HdrFlags;
 use std::collections::HashMap;
@@ -51,7 +52,17 @@ struct Sa {
     port_pc: u16,
     port_ps: u16,
     kernel: bool,
+    /// A REGISTER came from the UE after the challenge, and when the last
+    /// one did (the challenge, if none): see `sweep`.
+    confirmed: bool,
+    seen: u64,
 }
+
+/// How long an association may stay without a REGISTER from its UE: before
+/// the first one, TS 33.203's `reg-await-auth` time; then the longest
+/// registration there is (TS 24.229: 600000 s, and 30 s more).
+const AWAIT_AUTH_SECS: u64 = 240;
+const REGISTERED_SECS: u64 = 600_030;
 
 /// `ip` argument lists for the four SAs and policies of an association
 /// (`add` = true) or to remove them.
@@ -70,6 +81,7 @@ fn xfrm_cmds(sa: &Sa, ue: IpAddr, pc: IpAddr, add: bool) -> Vec<Vec<String>> {
         }),
         _ => ("ecb(cipher_null)".into(), String::new()),
     };
+    let bits = if ue.is_ipv6() { 128 } else { 32 };
     // (src, dst, spi, sport, dport, dir)
     let flows = [
         (ue, pc, sa.spi_ps, sa.port_uc, sa.port_ps, "in"),  // UE client → our server
@@ -116,9 +128,9 @@ fn xfrm_cmds(sa: &Sa, ue: IpAddr, pc: IpAddr, add: bool) -> Vec<Vec<String>> {
                 "policy",
                 "add",
                 "src",
-                &format!("{s}/32"),
+                &format!("{s}/{bits}"),
                 "dst",
-                &format!("{d}/32"),
+                &format!("{d}/{bits}"),
                 "proto",
                 "udp",
                 "sport",
@@ -146,9 +158,9 @@ fn xfrm_cmds(sa: &Sa, ue: IpAddr, pc: IpAddr, add: bool) -> Vec<Vec<String>> {
                 "policy",
                 "delete",
                 "src",
-                &format!("{s}/32"),
+                &format!("{s}/{bits}"),
                 "dst",
-                &format!("{d}/32"),
+                &format!("{d}/{bits}"),
                 "proto",
                 "udp",
                 "sport",
@@ -292,6 +304,7 @@ impl Ipsec {
             has_keys: false,
             port_pc,
             port_ps,
+            seen: unix_secs(),
             ..Default::default()
         };
         // Strip ck/ik (they are for us, not the UE).
@@ -348,8 +361,27 @@ impl Ipsec {
                 }
             }
         }
-        lock(&self.sas).insert(ue, sa);
+        // Replaced by one the kernel doesn't have: the old one goes too.
+        let old = lock(&self.sas).insert(ue, sa);
+        if let Some(old) = old {
+            self.uninstall(&old, ue.ip());
+        }
         1
+    }
+
+    /// Drop the associations whose UE is gone.
+    fn sweep(&self, now: u64) {
+        let mut gone = Vec::new();
+        lock(&self.sas).retain(|ue, sa| {
+            let keep = now.saturating_sub(sa.seen) < if sa.confirmed { REGISTERED_SECS } else { AWAIT_AUTH_SECS };
+            if !keep {
+                gone.push((ue.ip(), sa.clone()));
+            }
+            keep
+        });
+        for (ue, sa) in gone {
+            self.uninstall(&sa, ue);
+        }
     }
 
     fn local_ip(&self) -> Option<IpAddr> {
@@ -402,6 +434,20 @@ impl Ipsec {
 }
 
 impl Module for Ipsec {
+    fn observes(&self) -> bool {
+        true
+    }
+
+    fn observe_request(&self, ctx: &mut Ctx<'_, '_>) {
+        if ctx.msg.method() == Some(sip_parser::Method::Register)
+            && let Some((key, _)) = self.find(ctx.src.addr)
+            && let Some(sa) = lock(&self.sas).get_mut(&key)
+        {
+            sa.confirmed = true;
+            sa.seen = unix_secs();
+        }
+    }
+
     fn params(&self) -> Option<Vec<ParamSpec>> {
         Some(vec![
             p("ipsec_client_port", Ty::Int { min: 1, max: 65535 }, "5062", "Our protected client port"),
@@ -488,6 +534,16 @@ impl Module for Ipsec {
 
     fn spawn(self: Arc<Self>, net: Arc<dyn sip_core::Outbound>) -> Result<(), String> {
         let _ = self.net.set(net);
+        let me = self.clone();
+        std::thread::Builder::new()
+            .name("ipsec-timer".into())
+            .spawn(move || {
+                loop {
+                    std::thread::sleep(std::time::Duration::from_secs(30));
+                    me.sweep(unix_secs());
+                }
+            })
+            .map_err(|e| format!("cannot start the ims_ipsec_pcscf timer thread: {e}"))?;
         if self.kernel.load(Ordering::Relaxed) == 0 {
             return Ok(());
         }
@@ -659,6 +715,28 @@ mod tests {
         assert_eq!(with_msg(&request("REGISTER", "sip:ims.test", "sip:alice@ims.test", "", ""), |ctx| ipsec.create(ctx)), -1);
         assert_eq!(with_msg(&reply_msg(200, "", ""), |ctx| ipsec.create(ctx)), -1);
         assert_eq!(with_msg(&reply_msg(401, "", ""), |ctx| ipsec.create(ctx)), -1, "no tm: no request to read");
+    }
+
+    #[test]
+    fn associations_end_with_the_registration() {
+        use crate::testutil::{request, with_msg};
+        use sip_core::Module;
+        let ipsec = super::Ipsec::default();
+        let ue: std::net::SocketAddr = "192.0.2.9:5060".parse().unwrap();
+        let t = super::unix_secs();
+        let add = || ipsec.sas.lock().unwrap().insert(ue, super::Sa { port_uc: 5100, port_us: 5101, seen: t, ..Default::default() });
+        let left = |at: u64| {
+            ipsec.sweep(at);
+            ipsec.sas.lock().unwrap().len()
+        };
+        add();
+        assert_eq!((left(t + 239), left(t + 240)), (1, 0), "never authenticated");
+        add();
+        with_msg(&request("INVITE", "sip:bob@ims.test", "sip:bob@ims.test", "", ""), |ctx| ipsec.observe_request(ctx));
+        assert_eq!(left(t + 240), 0, "only a REGISTER confirms it");
+        add();
+        with_msg(&request("REGISTER", "sip:ims.test", "sip:alice@ims.test", "", ""), |ctx| ipsec.observe_request(ctx));
+        assert_eq!((left(t + 600_000), left(t + 600_100)), (1, 0));
     }
 
     #[test]

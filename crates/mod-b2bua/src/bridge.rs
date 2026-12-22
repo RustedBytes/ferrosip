@@ -111,6 +111,9 @@ pub struct Bridge {
     b_uri: String,
     join: Option<Join>,
     relay: Option<Relay>,
+    /// Media to give a party back once its re-INVITE in progress ends
+    /// (there can be only one at a time).
+    restore: Option<(Side, Vec<u8>)>,
     proxy: Option<String>,
     ring_ms: u64,
     created_unix: u64,
@@ -193,6 +196,7 @@ impl Bridge {
             b_uri: b.to_string(),
             join: None,
             relay: None,
+            restore: None,
             proxy,
             ring_ms,
             created_unix: sip_core::time::unix_secs(),
@@ -354,7 +358,9 @@ impl Bridge {
         let Some(p) = self.party_mut(s) else { return };
         let leg = p.leg;
         p.sent = Some(sdp.clone());
-        let _ = cx.submit(UaCommand::Negotiate(NegotiateRequest { leg, method: NegotiateMethod::ReInvite, sdp }));
+        if cx.submit(UaCommand::Negotiate(NegotiateRequest { leg, method: NegotiateMethod::ReInvite, sdp: sdp.clone() })).is_err() {
+            self.restore = Some((s, sdp));
+        }
     }
 
     /// The party being joined sent its offer (in its 200, or in a reliable
@@ -482,6 +488,10 @@ impl Bridge {
             }
             return true;
         }
+        if let Some((_, sdp)) = self.restore.take_if(|r| r.0 == s) {
+            self.renegotiate(cx, s, sdp);
+            return true;
+        }
         let offering = self.join.as_ref().is_some_and(|j| j.side.other() == s && matches!(j.phase, JoinPhase::Offering { op: o, .. } if Some(o) == op));
         if !offering {
             return true;
@@ -521,13 +531,20 @@ impl Bridge {
             }
             return true;
         }
+        // The move it was for is over, and this party kept its media.
+        if self.restore.take_if(|r| r.0 == s).is_some() {
+            return true;
+        }
         let offering = self.join.as_ref().is_some_and(|j| matches!(j.phase, JoinPhase::Offering { op: o, .. } if Some(o) == op));
         if !offering {
             return true;
         }
         let Some(j) = self.join.take() else { return true };
-        if let JoinPhase::Offering { generation, .. } = j.phase {
+        if let JoinPhase::Offering { generation, prev, .. } = j.phase {
             cx.answer(j.party.leg, generation, None);
+            if let Some(p) = self.party_mut(s) {
+                p.sent = prev;
+            }
         }
         if self.state != State::Connected {
             self.end(cx, Some(j.party.leg), &format!("{}_media_failed", s.name()));

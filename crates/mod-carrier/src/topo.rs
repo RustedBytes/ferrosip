@@ -47,6 +47,10 @@ fn transport_param(p: Proto) -> &'static str {
     }
 }
 
+/// How long the hidden Vias of a request are kept: its replies come within
+/// the transaction (an INVITE's timer C is a few minutes).
+const VIA_TTL: u64 = 1800;
+
 pub struct Topo {
     stateful: bool,
     key: Mutex<String>,
@@ -54,7 +58,11 @@ pub struct Topo {
     vparam: Mutex<String>,
     uparam: Mutex<String>,
     ttl: AtomicU64,
+    /// topos: token → (what it stands for, when it is dropped).
     store: ShardedMap<String, (Vec<u8>, u64)>,
+    /// The token of a value already stored: every message of a dialog has
+    /// the same Contacts and Record-Routes.
+    tokens: ShardedMap<Vec<u8>, String>,
     net: OnceLock<Arc<dyn Outbound>>,
 }
 
@@ -68,6 +76,7 @@ impl Topo {
             uparam: Mutex::new("line".into()),
             ttl: AtomicU64::new(43200),
             store: ShardedMap::new(64),
+            tokens: ShardedMap::new(64),
             net: OnceLock::new(),
         }
     }
@@ -86,10 +95,25 @@ impl Topo {
             .collect()
     }
 
+    /// Keep the entry until `until`; whether it is (still) there.
+    fn extend(&self, tok: &str, until: u64) -> bool {
+        self.store.with(tok, |v| v.1 = v.1.max(until)).is_some()
+    }
+
     fn encode(&self, data: &[u8]) -> String {
+        self.encode_for(data, self.ttl.load(Ordering::Relaxed))
+    }
+
+    /// The token for `data`, good for `ttl` seconds (topos).
+    fn encode_for(&self, data: &[u8], ttl: u64) -> String {
         if self.stateful {
+            let until = unix_secs().saturating_add(ttl);
+            if let Some(id) = self.tokens.get_cloned(data).filter(|id| self.extend(id, until)) {
+                return id;
+            }
             let id = format!("{:016x}", rand_u64());
-            self.store.insert(id.clone(), (data.to_vec(), unix_secs().saturating_add(self.ttl.load(Ordering::Relaxed))));
+            self.store.insert(id.clone(), (data.to_vec(), until));
+            self.tokens.insert(data.to_vec(), id.clone());
             id
         } else {
             let ks = self.keystream(data.len());
@@ -99,11 +123,30 @@ impl Topo {
 
     fn decode(&self, tok: &str) -> Option<Vec<u8>> {
         if self.stateful {
-            self.store.get_cloned(tok).map(|v| v.0)
+            // In use: a dialog may last longer than the TTL.
+            let until = unix_secs().saturating_add(self.ttl.load(Ordering::Relaxed));
+            self.store.with(tok, |v| {
+                v.1 = v.1.max(until);
+                v.0.clone()
+            })
         } else {
             let raw = unb64(tok)?;
             let ks = self.keystream(raw.len());
             Some(raw.iter().zip(ks).map(|(a, b)| a ^ b).collect())
+        }
+    }
+
+    fn sweep(&self, now: u64) {
+        let mut gone = Vec::new();
+        self.store.retain(|id, v| {
+            let keep = v.1 > now;
+            if !keep {
+                gone.push((id.clone(), std::mem::take(&mut v.0)));
+            }
+            keep
+        });
+        for (id, data) in gone {
+            self.tokens.remove_if(&data, |x| *x == id);
         }
     }
 
@@ -141,7 +184,7 @@ impl Topo {
                 for &(s, e) in rest {
                     hidden.extend_from_slice(data.get(s..e).unwrap_or_default());
                 }
-                let tok = self.encode(&hidden);
+                let tok = self.encode_for(&hidden, VIA_TTL.min(self.ttl.load(Ordering::Relaxed)));
                 let vp = lock(&self.vparam).clone();
                 // Before our Via line's CRLF.
                 lumps.insert(e0.saturating_sub(2), format!(";{vp}={tok}").into_bytes());
@@ -308,7 +351,9 @@ impl Topo {
         let Some(v) = ctx.msg.via1 else { return };
         let Some(params) = v.raw.splitn(2, |&c| c == b';').nth(1) else { return };
         let Some(tok) = sip_parser::uri::param(params, vp.as_bytes()).map(|t| String::from_utf8_lossy(t).into_owned()) else { return };
-        let Some(hidden) = self.decode(&tok) else { return };
+        // Its lifetime stays the transaction's.
+        let hidden = if self.stateful { self.store.get_cloned(tok.as_str()).map(|v| v.0) } else { self.decode(&tok) };
+        let Some(hidden) = hidden else { return };
         let Some(end) = ctx.msg.via1_hdr.and_then(|hi| ctx.msg.headers.get(hi)).map(|h| h.end) else { return };
         ctx.lumps.insert(end, hidden);
     }
@@ -372,8 +417,7 @@ impl Module for Topo {
                 .spawn(move || {
                     loop {
                         std::thread::sleep(std::time::Duration::from_secs(30));
-                        let t = unix_secs();
-                        self.store.retain(|_, v| v.1 > t);
+                        self.sweep(unix_secs());
                     }
                 })
                 .map_err(|e| format!("cannot start the topos gc thread: {e}"))?;
@@ -609,7 +653,16 @@ To: <sip:b@x>;tag=2\nCall-ID: c\nCSeq: 1 INVITE\nContact: <sip:b@10.0.0.7>\nReco
         assert_eq!(a.decode("!!"), None);
         let s = Topo::new(true);
         assert_eq!(s.decode(&a.encode(b"x")), None, "topos: not stored here");
-        assert_ne!(s.encode(b"x"), s.encode(b"x"), "topos: a new id each time");
+        let id = s.encode(b"x");
+        assert_eq!(s.encode(b"x"), id, "topos: one entry per value, not per message");
+        assert_ne!(s.encode(b"y"), id);
+        let t = unix_secs();
+        s.encode_for(b"via", 60);
+        s.sweep(t + 61);
+        assert_eq!((s.store.len(), s.tokens.len()), (2, 2), "only the Via is gone");
+        s.sweep(t + 43_300);
+        assert!(s.store.is_empty() && s.tokens.is_empty());
+        assert_eq!(s.decode(&id), None);
         assert_eq!(a.encode(b"").len(), 0);
     }
 

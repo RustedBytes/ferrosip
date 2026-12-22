@@ -206,7 +206,16 @@ impl DbConn for SqliteDb {
             select_on(&self.writer(), sql, &[]).map_err(sqlite_err)
         } else {
             let c = self.writer();
-            c.execute_batch(sql).map_err(sqlite_err)?;
+            if let Err(e) = c.execute_batch(sql) {
+                // A batch that failed between BEGIN and COMMIT: every later
+                // write would end up in its transaction, never committed.
+                if !c.is_autocommit()
+                    && let Err(e) = c.execute_batch("ROLLBACK")
+                {
+                    return Err(DbError::Conn(format!("sqlite rollback: {e}")));
+                }
+                return Err(sqlite_err(e));
+            }
             Ok(Rows { cols: vec!["affected".into()], rows: vec![vec![DbVal::Int(crate::count_i64(c.changes()))]] })
         }
     }
@@ -223,6 +232,16 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d.join("x.db").display().to_string()
+    }
+
+    #[test]
+    fn a_failed_batch_leaves_no_transaction_open() {
+        let path = temp("batch");
+        let db = SqliteDb::open(&path).unwrap();
+        db.raw("CREATE TABLE t (a INTEGER)").unwrap();
+        assert!(db.raw("BEGIN; INSERT INTO t VALUES (1); INSERT INTO nope VALUES (1); COMMIT").is_err());
+        db.insert("t", &["a"], &[DbVal::Int(2)]).unwrap();
+        assert_eq!(db.query("t", &["a"], &[]).unwrap().rows, [[DbVal::Int(2)]], "committed, and only that");
     }
 
     #[test]

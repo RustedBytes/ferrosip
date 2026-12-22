@@ -922,7 +922,7 @@ impl Module for Registrar {
             p("use_received", Ty::Bool, "true", "Route to the received address (NAT) instead of the Contact"),
             p("append_branches", Ty::Bool, "true", "lookup() adds every contact as a branch"),
             p("use_path", Ty::Bool, "false", "Store and use Path headers (RFC 3327)"),
-            p("path_mode", Ty::Enum(&[("off", "0"), ("lazy", "1"), ("strict", "2")]), "lazy", "Path support required from the UA (strict) or not"),
+            p("path_mode", Ty::Enum(&[("off", "0"), ("strict", "1"), ("lazy", "2")]), "lazy", "Path support required from the UA (strict) or not"),
             p("gruu_enabled", Ty::Bool, "true", "GRUU (RFC 5627)"),
             p("outbound_mode", Ty::Enum(&[("off", "0"), ("on", "1"), ("required", "2")]), "off", "SIP Outbound (RFC 5626)"),
             p("xavp_cfg", Ty::Str, "", "xavp with the match_callid/match_contact/match_received values for registered()'s match_option"),

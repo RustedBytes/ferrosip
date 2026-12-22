@@ -104,12 +104,16 @@ impl Exec {
         let mut out = String::new();
         // Read before waiting: a full pipe would block the child.
         let mut so = child.stdout.take()?;
-        let reader = std::thread::spawn(move || {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
             let _ = so.read_to_string(&mut out);
-            out
+            let _ = tx.send(out);
         });
         let code = self.wait(child);
-        let out = reader.join().ok()?;
+        // A process the command left behind may hold its stdout open: with
+        // time_to_kill set, the worker doesn't wait for that one either.
+        let ttk = self.time_to_kill.load(Ordering::Relaxed);
+        let out = if ttk == 0 { rx.recv().ok()? } else { rx.recv_timeout(Duration::from_millis(ttk)).ok()? };
         (code == Some(0)).then_some(out)
     }
 }

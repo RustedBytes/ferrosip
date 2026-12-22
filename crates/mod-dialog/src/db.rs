@@ -39,15 +39,42 @@ impl Dialog {
     pub(crate) fn db_store(&self, d: &DlgRef) {
         use sip_db::DbVal::{Int, Str};
         let Some(db) = self.db.get() else { return };
+        let id = lock(d).h_id;
+        // One write of a dialog at a time, each from the state then; the
+        // dialog isn't locked during the query (the timer and every worker
+        // handling the call would wait for the database).
+        let _writing = usize::try_from(id).ok().and_then(|i| self.db_locks.get(i % 16)).map(lock);
         let g = lock(d);
-        if g.state < State::Confirmed {
+        if g.state < State::Confirmed || g.state == State::Deleted {
             return;
         }
         let src = |l: &Leg| l.src.map_or_default(|s| sip_core::pvcore::dest_to_uri(&s));
         let xdata = json!({"from_hdr": g.from_hdr, "to_hdr": g.to_hdr, "vars": g.vars,
             "profiles": g.profiles.iter().map(|(p, v)| json!([p, v])).collect::<Vec<_>>(), "timeout_bye": g.timeout_bye,
             "sflags": g.sflags, "timeout_noreset": g.timeout_noreset, "timeout_route": g.timeout_route});
-        let res = db.delete("dialog", &[("hash_id", Int(i64::from(g.h_id)))]).and_then(|_| {
+        let row = [
+            Int(i64::from(g.h_entry)),
+            Int(i64::from(g.h_id)),
+            Str(g.callid.clone()),
+            Str(g.from_uri.clone()),
+            Str(g.caller.tag.clone()),
+            Str(g.to_uri.clone()),
+            Str(g.callee.tag.clone()),
+            Int(i64::from(g.caller.cseq)),
+            Int(i64::from(g.callee.cseq)),
+            Str(g.caller.route.join(",")),
+            Str(g.callee.route.join(",")),
+            Str(g.caller.contact.clone()),
+            Str(g.callee.contact.clone()),
+            Str(src(&g.caller)),
+            Str(src(&g.callee)),
+            Int(g.state as i64),
+            Int(int_of(g.start_ts)),
+            Int(int_of(g.timeout_at)),
+            Str(xdata.to_string()),
+        ];
+        drop(g);
+        let res = db.delete("dialog", &[("hash_id", Int(i64::from(id)))]).and_then(|_| {
             db.insert(
                 "dialog",
                 &[
@@ -71,31 +98,16 @@ impl Dialog {
                     "timeout",
                     "xdata",
                 ],
-                &[
-                    Int(i64::from(g.h_entry)),
-                    Int(i64::from(g.h_id)),
-                    Str(g.callid.clone()),
-                    Str(g.from_uri.clone()),
-                    Str(g.caller.tag.clone()),
-                    Str(g.to_uri.clone()),
-                    Str(g.callee.tag.clone()),
-                    Int(i64::from(g.caller.cseq)),
-                    Int(i64::from(g.callee.cseq)),
-                    Str(g.caller.route.join(",")),
-                    Str(g.callee.route.join(",")),
-                    Str(g.caller.contact.clone()),
-                    Str(g.callee.contact.clone()),
-                    Str(src(&g.caller)),
-                    Str(src(&g.callee)),
-                    Int(g.state as i64),
-                    Int(int_of(g.start_ts)),
-                    Int(int_of(g.timeout_at)),
-                    Str(xdata.to_string()),
-                ],
+                &row,
             )
         });
         if let Err(e) = res {
             sip_core::log::log(sip_core::log::L_ERR, &format!("dialog: db write: {e}"));
+        }
+        // It ended meanwhile, and its row may have been deleted before this
+        // one was written.
+        if lock(d).state == State::Deleted {
+            self.db_delete(d);
         }
     }
 
@@ -176,6 +188,10 @@ impl Dialog {
                 timeout_noreset: x.get("timeout_noreset").and_then(Value::as_bool).unwrap_or(false),
                 timeout_route: x.get("timeout_route").and_then(Value::as_str).map(String::from),
             };
+            let mut d = d;
+            for (p, v) in std::mem::take(&mut d.profiles) {
+                self.join_profile(&mut d, &p, v);
+            }
             let key: Key = (d.callid.as_str().into(), d.caller.tag.as_str().into());
             self.dlgs.insert(key.clone(), Arc::new(Mutex::new(d)));
             self.by_hid.insert(id, key);

@@ -161,6 +161,7 @@ impl Tm {
             blind: 0,
             step: 0,
             max_br: sip_core::module::max_branches(),
+            rpl_rt: 0,
         };
         // Publish before sending: a reply may be processed by another thread
         // (another UDP worker, or a TCP reader) before send() returns.
@@ -201,7 +202,8 @@ impl Tm {
         // another one.
         let all_failed = failed.len() == first.len()
             && self.txns.with(&skey, |t| {
-                let claim = t.branches.len() == first.len() && !t.final_sent;
+                // (With another address to try, the failover below does.)
+                let claim = t.branches.len() == first.len() && !t.final_sent && t.branches.iter().all(|b| b.alts.is_empty());
                 if claim {
                     t.final_sent = true;
                     t.branches.iter_mut().for_each(|b| b.state = BState::Completed);
@@ -223,7 +225,7 @@ impl Tm {
             });
         }
         let worker = ctx.worker;
-        self.exec(io, ctx.net, worker, &mut |d, m| drop(ctx.send(d, m)), &mut |c| self.schedule_cmd(worker, c));
+        self.exec(io, ctx.net, worker, &mut |d, m| ctx.send(d, m), &mut |c| self.schedule_cmd(worker, c));
         1
     }
 
@@ -255,7 +257,7 @@ impl Tm {
         }
         let _ = ctx.reply(200, "OK");
         let worker = ctx.worker;
-        self.exec(io, ctx.net, worker, &mut |d, m| drop(ctx.send(d, m)), &mut |c| self.schedule_cmd(worker, c));
+        self.exec(io, ctx.net, worker, &mut |d, m| ctx.send(d, m), &mut |c| self.schedule_cmd(worker, c));
         0
     }
 

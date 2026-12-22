@@ -22,6 +22,7 @@ use sip_core::{Arg, Ctx, Module, Outbound, Registry, RouteHub, RpcTable};
 use std::fmt::Write as _;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -67,6 +68,32 @@ pub struct Xhttp {
     hub: OnceLock<Arc<RouteHub>>,
     rpc: OnceLock<Arc<RpcTable>>,
     prom: OnceLock<Arc<XhttpProm>>,
+    /// Open connections (a thread each).
+    open: AtomicUsize,
+}
+
+/// Limits of a request and of the server: a client can't take all the
+/// memory or all the threads.
+const MAX_HEAD: u64 = 64 << 10;
+const MAX_BODY: usize = 1 << 20;
+const MAX_CONNECTIONS: usize = 512;
+const IO_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// A line of the request head; `left` is what the head may still take.
+fn head_line(rd: &mut impl BufRead, left: &mut u64) -> Option<String> {
+    let mut l = String::new();
+    let n = rd.take(*left).read_line(&mut l).ok()?;
+    *left = left.saturating_sub(u64::try_from(n).unwrap_or(u64::MAX));
+    l.ends_with('\n').then_some(l)
+}
+
+/// Counts a connection until it ends.
+struct Open(Arc<Xhttp>);
+
+impl Drop for Open {
+    fn drop(&mut self) {
+        self.0.open.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 impl Xhttp {
@@ -81,14 +108,23 @@ impl Xhttp {
     }
 
     fn serve(self: &Arc<Self>, stream: TcpStream, net: Arc<dyn Outbound>) {
-        let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+        let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
+        let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
         let Ok(mut out) = stream.try_clone() else { return };
         let mut rd = BufReader::new(stream);
         loop {
-            let mut line = String::new();
-            if rd.read_line(&mut line).unwrap_or(0) == 0 {
+            let mut left = MAX_HEAD;
+            // What can't be read as a request ends the connection: where the
+            // next one starts is unknown.
+            let refuse = |out: &mut TcpStream, code: u16, reason: &str| {
+                let _ = Self::respond(out, code, reason, "text/plain", reason.as_bytes(), false);
+            };
+            let Some(line) = head_line(&mut rd, &mut left) else {
+                if left == 0 {
+                    refuse(&mut out, 431, "Request Header Fields Too Large");
+                }
                 return;
-            }
+            };
             let mut it = line.split_whitespace();
             let (Some(method), Some(url), Some(ver)) = (it.next(), it.next(), it.next()) else { return };
             let (method, url) = (method.to_string(), url.to_string());
@@ -96,10 +132,12 @@ impl Xhttp {
             let mut clen = 0usize;
             let mut keep = ver == "HTTP/1.1";
             loop {
-                let mut h = String::new();
-                if rd.read_line(&mut h).unwrap_or(0) == 0 {
+                let Some(h) = head_line(&mut rd, &mut left) else {
+                    if left == 0 {
+                        refuse(&mut out, 431, "Request Header Fields Too Large");
+                    }
                     return;
-                }
+                };
                 let h = h.trim_end().to_string();
                 if h.is_empty() {
                     break;
@@ -107,7 +145,11 @@ impl Xhttp {
                 if let Some((k, v)) = h.split_once(':') {
                     let (k, v) = (k.trim(), v.trim());
                     if k.eq_ignore_ascii_case("content-length") {
-                        clen = v.parse().unwrap_or(0);
+                        let Ok(n) = v.parse() else { return refuse(&mut out, 400, "Bad Request") };
+                        clen = n;
+                    }
+                    if k.eq_ignore_ascii_case("transfer-encoding") {
+                        return refuse(&mut out, 501, "Not Implemented");
                     }
                     if k.eq_ignore_ascii_case("connection") {
                         keep = !v.eq_ignore_ascii_case("close");
@@ -115,7 +157,10 @@ impl Xhttp {
                     headers.push((k.to_string(), v.to_string()));
                 }
             }
-            let mut body = vec![0u8; clen.min(1 << 20)];
+            if clen > MAX_BODY {
+                return refuse(&mut out, 413, "Content Too Large");
+            }
+            let mut body = vec![0u8; clen];
             if rd.read_exact(&mut body).is_err() {
                 return;
             }
@@ -246,11 +291,18 @@ impl Module for Xhttp {
         std::thread::Builder::new()
             .name("xhttp".into())
             .spawn(move || {
-                for s in l.incoming().flatten() {
+                for mut s in sip_core::net::accepted(l.incoming()) {
                     let me = self.clone();
+                    let open = Open(self.clone());
+                    if self.open.fetch_add(1, Ordering::Relaxed) >= MAX_CONNECTIONS {
+                        let _ = s.set_write_timeout(Some(Duration::from_millis(100)));
+                        let _ = Self::respond(&mut s, 503, "Service Unavailable", "text/plain", b"too many connections", false);
+                        continue;
+                    }
                     let n = net.clone();
                     let spawned = std::thread::Builder::new().name("xhttp-conn".into()).spawn(move || {
                         sip_core::panic::expendable();
+                        let _open = open;
                         me.serve(s, n);
                     });
                     // The connection is dropped (closed).
@@ -353,6 +405,32 @@ mod url_tests {
             *lock(&slot) = Some(HttpResp { code: 200, reason: "OK".into(), ctype: "text/plain".into(), body: format!("{url}|{xt:?}|{body}").into_bytes() });
             true
         }
+    }
+
+    #[test]
+    fn requests_that_cannot_be_framed_end_the_connection() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        let x = Arc::new(xhttp(None, None));
+        let ask = |raw: String| {
+            let mut c = TcpStream::connect(addr).unwrap();
+            let s = l.accept().unwrap().0;
+            let me = x.clone();
+            let t = std::thread::spawn(move || me.serve(s, Arc::new(NoNet)));
+            c.write_all(raw.as_bytes()).unwrap();
+            let mut first = String::new();
+            BufReader::new(&c).read_line(&mut first).unwrap();
+            drop(c);
+            t.join().unwrap();
+            first.trim_end().to_string()
+        };
+        assert_eq!(ask("GET /a HTTP/1.0\r\n\r\n".into()), "HTTP/1.1 200 OK");
+        assert_eq!(ask("POST /a HTTP/1.1\r\nContent-Length: 1048577\r\n\r\n".into()), "HTTP/1.1 413 Content Too Large");
+        assert_eq!(ask("POST /a HTTP/1.1\r\nContent-Length: x\r\n\r\n".into()), "HTTP/1.1 400 Bad Request");
+        assert_eq!(ask("POST /a HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n".into()), "HTTP/1.1 501 Not Implemented");
+        let head = "GET /a HTTP/1.1\r\n";
+        let long = format!("{head}X: {}", "a".repeat(usize::try_from(MAX_HEAD).unwrap() - head.len() - 3));
+        assert_eq!(ask(long), "HTTP/1.1 431 Request Header Fields Too Large");
     }
 
     fn xhttp(url_match: Option<&str>, url_skip: Option<&str>) -> Xhttp {

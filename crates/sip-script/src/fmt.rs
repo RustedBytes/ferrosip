@@ -15,6 +15,8 @@
 //! Safety: the input must parse, and the output must lex to exactly the same
 //! token stream as the input; otherwise nothing is returned.
 
+use std::collections::HashMap;
+
 use crate::lexer::{Tok, lex};
 
 const INDENT: &str = "    ";
@@ -28,8 +30,9 @@ struct Block {
 /// Format a routing script. Errors on a script that doesn't parse.
 pub fn format(src: &str) -> Result<String, String> {
     // Kamailio configs need their #! directives applied before they parse.
-    crate::parse(&crate::preprocess::preprocess_standalone(src)?.text)?;
-    let out = reindent(src);
+    let pp = crate::preprocess::preprocess_standalone(src)?;
+    crate::parse(&pp.text)?;
+    let out = reindent(src, &pinned_lines(&pp));
     if !same_tokens(src, &out) {
         // A bug in the formatter, never the user's fault: refuse rather than
         // change the script's meaning.
@@ -72,12 +75,46 @@ struct State {
     pos: usize,
 }
 
+/// How a source line sits among the parser's tokens.
+#[derive(Clone, Copy, Default)]
+struct Pin {
+    /// It starts inside a token from an earlier line.
+    starts_inside: bool,
+    /// A token runs on past its end.
+    runs_on: bool,
+}
+
+/// The source lines that multi-line tokens of the preprocessed text cover,
+/// by line number. Directives and `#!ifdef`ed-out lines are blank there, so
+/// a variable around one (`$((` … `#!define X (` … `))`) can be a token for
+/// the parser without being one in the source as written.
+fn pinned_lines(pp: &crate::preprocess::Preprocessed) -> HashMap<usize, Pin> {
+    let mut pins = HashMap::new();
+    let mut st = State::default();
+    let mut start: usize = 0;
+    for (n, line) in (1..).zip(pp.text.split_inclusive('\n')) {
+        let end = start.saturating_add(line.strip_suffix('\n').unwrap_or(line).len());
+        let starts_inside = st.pos > start;
+        st.pos = st.pos.max(start);
+        scan(&pp.text, &mut st, end);
+        let pin = Pin { starts_inside, runs_on: st.pos > end };
+        if (pin.starts_inside || pin.runs_on)
+            && let Some(src_line) = pp.source_line(n)
+        {
+            pins.insert(src_line, pin);
+        }
+        start = start.saturating_add(line.len());
+    }
+    pins
+}
+
 // Positions below are byte offsets into `src`, so the saturating adds never
 // actually clamp.
-fn reindent(src: &str) -> String {
+fn reindent(src: &str, pins: &HashMap<usize, Pin>) -> String {
     let mut out = String::with_capacity(src.len().saturating_add(src.len() / 8));
     let mut st = State::default();
-    // Two views of the text must keep their tokens (see `same_tokens`). The
+    // `pins` has the lines inside the parser's own multi-line tokens. Two
+    // more views of the text must keep their tokens (see `same_tokens`). The
     // script view (`st`) is what the preprocessor hands the parser: it lifts
     // top-level core parameters out whole, their values free text that opens
     // no block, string or variable; it drives the indentation. The raw view
@@ -86,15 +123,16 @@ fn reindent(src: &str) -> String {
     let mut raw_view = State::default();
     let mut blank = false;
     let mut start: usize = 0;
-    for line in src.split_inclusive('\n') {
+    for (n, line) in (1..).zip(src.split_inclusive('\n')) {
+        let pin = pins.get(&n).copied().unwrap_or_default();
         let raw = line.strip_suffix('\n').unwrap_or(line);
         let end = start.saturating_add(raw.len());
         let line_start = start;
         start = start.saturating_add(line.len());
         raw_view.pos = raw_view.pos.max(line_start);
-        let raw_pinned = raw_view.pos > line_start;
+        let raw_pinned = raw_view.pos > line_start || pin.starts_inside;
         scan(src, &mut raw_view, end);
-        let raw_runs_on = raw_view.pos > end;
+        let raw_runs_on = raw_view.pos > end || pin.runs_on;
         let script_pinned = st.pos > line_start;
         let core = !script_pinned && st.stack.is_empty() && crate::preprocess::core_param(raw.trim_start(), "").is_some();
         if script_pinned || raw_pinned {
@@ -235,6 +273,22 @@ mod tests {
         // Found by fuzzing: a variable that continues on the next line.
         for src in ["route{$r=$(\n);}", "route{$r=$(  \n  );}\n", "route {\n/* a  \n  b */ exit;\n}\n"] {
             let once = format(src).unwrap();
+            assert_eq!(format(&once).unwrap(), once);
+        }
+    }
+
+    /// Found by fuzzing: a variable around a directive (or an `#!ifdef`ed-out
+    /// line) whose own parens unbalance it in the source as written. Its
+    /// other lines were re-indented, which changed the variable.
+    #[test]
+    fn variables_around_directives_are_kept() {
+        for src in [
+            "route{$((\"\"\n#!trydef (\n\"\"\"\"))=$d;}\n",
+            "route {\n$((a  \n#!define X (\n b))=$d;\n}\n",
+            "route {\n$((a  \n#!ifdef X\n(\n#!endif\n\n b))=$d;\n}\n",
+            "include_file \"x\"\nroute {\n$((a  \n#!define X (\n b))=$d;\n}\n",
+        ] {
+            let once = format(src).unwrap_or_else(|e| panic!("{src:?}: {e}"));
             assert_eq!(format(&once).unwrap(), once);
         }
     }

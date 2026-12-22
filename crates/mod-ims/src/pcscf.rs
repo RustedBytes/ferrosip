@@ -21,9 +21,11 @@ use sip_core::{Arg, Ctx, Dest, Module, Outbound, Registry};
 use sip_parser::uri::{name_addr, parse_contact, split_list};
 use sip_parser::{HdrFlags, HdrKind, Method};
 use std::collections::HashMap;
+use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
+/// A registered contact of a UE.
 #[derive(Clone, Debug)]
 pub struct UeContact {
     pub aor: String,
@@ -32,19 +34,68 @@ pub struct UeContact {
     pub expires_at: u64,
     pub service_routes: Vec<String>,
     pub associated: Vec<String>,
-    pub registered: bool,
 }
+
+/// (`AoR`, Contact URI). The Contact alone is not enough: anybody can
+/// register their own `AoR` with somebody else's Contact.
+type Key = (String, String);
+
+#[derive(Default)]
+struct Contacts {
+    registered: HashMap<Key, UeContact>,
+    /// Source address → its registered contacts: looked up per request.
+    by_addr: HashMap<SocketAddr, Vec<Key>>,
+    /// REGISTERs without a 200 yet, by (`AoR`, Call-ID). Apart from the registered contacts, so an unauthenticated
+    /// REGISTER changes nothing about them.
+    pending: HashMap<(String, String), Pending>,
+}
+
+/// A REGISTER waiting for its 200.
+struct Pending {
+    contacts: Vec<String>,
+    /// Where it came from.
+    received: Dest,
+    until: u64,
+}
+
+impl Contacts {
+    fn put(&mut self, key: Key, c: UeContact) {
+        self.remove(&key);
+        self.by_addr.entry(c.received.addr).or_default().push(key.clone());
+        self.registered.insert(key, c);
+    }
+
+    fn remove(&mut self, key: &Key) {
+        let Some(c) = self.registered.remove(key) else { return };
+        if let Some(v) = self.by_addr.get_mut(&c.received.addr) {
+            v.retain(|k| k != key);
+            if v.is_empty() {
+                self.by_addr.remove(&c.received.addr);
+            }
+        }
+    }
+
+    fn remove_if(&mut self, f: impl Fn(&UeContact) -> bool) {
+        let gone: Vec<Key> = self.registered.iter().filter(|(_, c)| f(c)).map(|(k, _)| k.clone()).collect();
+        for k in gone {
+            self.remove(&k);
+        }
+    }
+}
+
+/// How long a REGISTER may wait for its 200.
+const PENDING_SECS: u64 = 120;
 
 #[derive(Default)]
 pub struct UsrlocPcscf {
-    /// Contact URI → entry.
-    contacts: Mutex<HashMap<String, UeContact>>,
+    contacts: Mutex<Contacts>,
 }
 
 impl UsrlocPcscf {
     fn by_source(&self, src: &Dest) -> Option<UeContact> {
         let t = unix_secs();
-        lock(&self.contacts).values().find(|c| c.registered && c.expires_at > t && c.received.addr == src.addr).cloned()
+        let g = lock(&self.contacts);
+        g.by_addr.get(&src.addr)?.iter().filter_map(|k| g.registered.get(k)).find(|c| c.expires_at > t).cloned()
     }
 }
 
@@ -66,13 +117,18 @@ impl Module for UsrlocPcscf {
         let me = self.clone();
         reg.rpc.add("ulpcscf.showcontacts", "UE contacts", move |_| {
             let t = unix_secs();
-            Ok(json!(
-                lock(&me.contacts)
-                    .values()
-                    .map(|c| json!({"aor": c.aor, "contact": c.contact, "received": c.received.to_string(), "expires": c.expires_at.saturating_sub(t),
-                    "state": if c.registered { "registered" } else { "pending" }, "service_routes": c.service_routes, "associated_uris": c.associated}))
-                    .collect::<Vec<_>>()
-            ))
+            let g = lock(&me.contacts);
+            let registered = g.registered.values().map(|c| {
+                json!({"aor": c.aor, "contact": c.contact, "received": c.received.to_string(), "expires": c.expires_at.saturating_sub(t),
+                    "state": "registered", "service_routes": c.service_routes, "associated_uris": c.associated})
+            });
+            let pending = g.pending.iter().flat_map(|((aor, _), p)| {
+                p.contacts.iter().map(move |contact| {
+                    json!({"aor": aor, "contact": contact, "received": p.received.to_string(), "expires": p.until.saturating_sub(t),
+                        "state": "pending", "service_routes": [], "associated_uris": []})
+                })
+            });
+            Ok(registered.chain(pending).collect())
         });
         Ok(())
     }
@@ -84,7 +140,9 @@ impl Module for UsrlocPcscf {
                 loop {
                     std::thread::sleep(Duration::from_secs(5));
                     let t = unix_secs();
-                    lock(&self.contacts).retain(|_, c| c.expires_at > t);
+                    let mut g = lock(&self.contacts);
+                    g.remove_if(|c| c.expires_at <= t);
+                    g.pending.retain(|_, p| p.until > t);
                 }
             })
             .map_err(|e| format!("cannot start the ulpcscf timer thread: {e}"))?;
@@ -98,6 +156,10 @@ struct CurrentUe(UeContact);
 #[derive(Default)]
 pub struct RegistrarPcscf {
     ul: OnceLock<Arc<UsrlocPcscf>>,
+}
+
+fn call_id(ctx: &Ctx<'_, '_>) -> String {
+    ctx.msg.get(HdrKind::CallId).map_or_default(|h| String::from_utf8_lossy(h.body).trim().to_string())
 }
 
 fn route_uris(ctx: &Ctx<'_, '_>) -> Vec<String> {
@@ -130,19 +192,12 @@ impl RegistrarPcscf {
             .flat_map(|h| split_list(h.body))
             .map(|c| String::from_utf8_lossy(parse_contact(c).uri).into_owned())
             .collect();
+        let callid = call_id(ctx);
         let Some(ul) = self.ul() else { return -1 };
-        let mut map = lock(&ul.contacts);
-        for c in uris.into_iter().filter(|c| c != "*") {
-            let e = map.entry(c.clone()).or_insert_with(|| UeContact {
-                aor: aor.clone(),
-                contact: c,
-                received: ctx.src,
-                expires_at: unix_secs().saturating_add(120),
-                service_routes: vec![],
-                associated: vec![],
-                registered: false,
-            });
-            e.received = ctx.src;
+        let contacts: Vec<String> = uris.into_iter().filter(|c| c != "*").collect();
+        if !contacts.is_empty() {
+            let until = unix_secs().saturating_add(PENDING_SECS);
+            lock(&ul.contacts).pending.insert((aor, callid), Pending { contacts, received: ctx.src, until });
         }
         1
     }
@@ -175,24 +230,29 @@ impl RegistrarPcscf {
             .collect();
         let t = unix_secs();
         let Some(ul) = self.ul() else { return -1 };
-        let mut map = lock(&ul.contacts);
-        // Contacts the registrar no longer lists are gone.
-        let listed: Vec<&String> = contacts.iter().map(|c| &c.0).collect();
         let aor = m.get(HdrKind::To).and_then(|h| impu_of(name_addr(h.body).0)).unwrap_or_default();
-        map.retain(|k, c| c.aor != aor || listed.contains(&k) || !c.registered);
+        let callid = call_id(ctx);
+        let mut g = lock(&ul.contacts);
+        // Contacts the registrar no longer lists are gone.
+        g.remove_if(|c| c.aor == aor && !contacts.iter().any(|(uri, _)| *uri == c.contact));
+        // Answered: also when the answer lists none of its contacts (a
+        // de-registration).
+        let asked = g.pending.remove(&(aor.clone(), callid));
         let mut n = 0usize;
-        for (uri, e) in contacts {
-            if let Some(c) = map.get_mut(&uri) {
-                if e == 0 {
-                    map.remove(&uri);
-                    continue;
-                }
-                c.expires_at = t.saturating_add(e);
-                c.service_routes.clone_from(&routes);
-                c.associated.clone_from(&assoc);
-                c.registered = true;
-                n = n.saturating_add(1);
+        for (contact, e) in contacts {
+            let key = (aor.clone(), contact.clone());
+            // Where the REGISTER this answers came from; else a contact we
+            // know, listed in the answer to another phone's REGISTER.
+            let asked = asked.as_ref().filter(|p| p.contacts.contains(&contact)).map(|p| p.received);
+            if e == 0 {
+                g.remove(&key);
+                continue;
             }
+            let Some(received) = asked.or_else(|| g.registered.get(&key).map(|c| c.received)) else { continue };
+            let c =
+                UeContact { aor: aor.clone(), contact, received, expires_at: t.saturating_add(e), service_routes: routes.clone(), associated: assoc.clone() };
+            g.put(key, c);
+            n = n.saturating_add(1);
         }
         rc(n > 0)
     }
@@ -340,9 +400,9 @@ mod tests {
         assert_eq!(with_msg(&reply_msg(401, "", ""), |ctx| call(&reg, ctx, "save", &[s("location")])), -1);
         let reg = registered();
         let ul2 = reg.api::<UsrlocPcscf>().unwrap();
-        assert!(lock(&ul.contacts).is_empty(), "registries do not share contacts");
-        let c = lock(&ul2.contacts)["sip:alice@192.0.2.9:5060"].clone();
-        assert!(c.registered && c.aor == "sip:alice@ims.test");
+        assert!(lock(&ul.contacts).registered.is_empty(), "registries do not share contacts");
+        let c = lock(&ul2.contacts).registered[&("sip:alice@ims.test".to_string(), "sip:alice@192.0.2.9:5060".to_string())].clone();
+        assert_eq!(c.aor, "sip:alice@ims.test");
         assert_eq!(c.service_routes, ["<sip:orig@192.0.2.30:5060;lr>", "<sip:as.ims.test;lr>"]);
         assert_eq!(c.associated, ["sip:alice@ims.test", "tel:+1"]);
         let shown = rpc(&reg, "ulpcscf.showcontacts", sip_core::serde_json::json!([])).unwrap();
@@ -350,14 +410,34 @@ mod tests {
         // expires=0 removes a contact.
         let gone = reply_msg(200, "Contact: <sip:alice@192.0.2.9:5060>;expires=0\n", "");
         assert_eq!(with_msg(&gone, |ctx| call(&reg, ctx, "save", &[s("location")])), -1);
-        assert!(lock(&ul2.contacts).is_empty());
+        assert!(lock(&ul2.contacts).registered.is_empty() && lock(&ul2.contacts).by_addr.is_empty());
+        // The 200 to a de-registration lists nothing: nothing stays pending.
+        with_msg(&register("Contact: <sip:alice@192.0.2.9:5060>;expires=0\n"), |ctx| call(&reg, ctx, "pcscf_save_pending", &[s("location")]));
+        assert_eq!(lock(&ul2.contacts).pending.len(), 1);
+        with_msg(&reply_msg(200, "", ""), |ctx| call(&reg, ctx, "save", &[s("location")]));
+        assert!(lock(&ul2.contacts).pending.is_empty());
         // So does a 200 that no longer lists it (and saves nothing for a
         // contact that was never pending).
         let reg = registered();
         let ul3 = reg.api::<UsrlocPcscf>().unwrap();
         let other = reply_msg(200, "Contact: <sip:alice@192.0.2.99>;expires=600\n", "");
         assert_eq!(with_msg(&other, |ctx| call(&reg, ctx, "save", &[s("location")])), -1);
-        assert!(lock(&ul3.contacts).is_empty());
+        assert!(lock(&ul3.contacts).registered.is_empty());
+    }
+
+    #[test]
+    fn an_unauthenticated_register_does_not_take_a_contact_over() {
+        let reg = registered();
+        let is_reg = |ctx: &mut Ctx<'_, '_>| call(&reg, ctx, "pcscf_is_registered", &[s("location")]);
+        let from = |addr: &str| with_msg_at(&request("INVITE", "sip:bob@ims.test", "sip:bob@ims.test", "", ""), &Here::default(), addr, is_reg);
+        // The same AoR and Contact from elsewhere, never answered with a 200.
+        let theirs = register("Contact: <sip:alice@192.0.2.9:5060>\n");
+        assert_eq!(with_msg_at(&theirs, &Here::default(), "192.0.2.66:5060", |ctx| call(&reg, ctx, "pcscf_save_pending", &[s("location")])), 1);
+        assert_eq!((from("192.0.2.9:5060"), from("192.0.2.66:5060")), (1, -1));
+        // The 200 to that REGISTER (the UE moved) does change the source.
+        let ok = reply_msg(200, &format!("{OK}Contact: <sip:alice@192.0.2.9:5060>;expires=600\n"), "");
+        assert_eq!(with_msg(&ok, |ctx| call(&reg, ctx, "save", &[s("location")])), 1);
+        assert_eq!((from("192.0.2.9:5060"), from("192.0.2.66:5060")), (-1, 1));
     }
 
     #[test]

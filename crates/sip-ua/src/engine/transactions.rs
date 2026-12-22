@@ -74,7 +74,7 @@ impl UaEngine {
         self.client_keys.insert(key.clone(), id);
         self.txns.insert(id, TxnEntry { txn, purpose, key: TxnKey::Client(key) });
         self.mark_txn(id);
-        if let Purpose::Invite(l) | Purpose::ReInvite(l, _) | Purpose::Update(l, _) = purpose {
+        if let Purpose::Invite(l) | Purpose::ReInvite(l, _) | Purpose::Update(l, _) | Purpose::Refer(l, _) | Purpose::Refresh(l) = purpose {
             self.mark_leg(l);
         }
         match purpose {
@@ -92,6 +92,22 @@ impl UaEngine {
             Purpose::Update(l, Some(_)) => {
                 if let Some(leg) = self.legs.get_mut(&l) {
                     leg.client_update = Some(id);
+                }
+            }
+            // These two only when the next hop had to be resolved first;
+            // otherwise `dispatch_leg_request` has the leg and records them.
+            Purpose::Refer(l, op) => {
+                if let Some(leg) = self.legs.get_mut(&l) {
+                    Self::refer_started(leg, id, op);
+                }
+            }
+            Purpose::Refresh(l) => {
+                let invite = self.txns.get(&id).is_some_and(|e| e.txn.request.method() == Some(&Method::Invite));
+                if let Some(leg) = self.legs.get_mut(&l) {
+                    leg.ext.st.refreshing = Some(id);
+                    if invite {
+                        leg.client_reinvite = Some(id);
+                    }
                 }
             }
             _ => {}

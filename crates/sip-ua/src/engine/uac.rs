@@ -242,9 +242,10 @@ impl UaEngine {
                 }
                 return;
             }
-            if leg.remote_tag.is_some() || leg.cancel == CancelState::Sent || leg.phase == Phase::Terminating {
+            // `Requested` too: no provisional came, so the CANCEL never went.
+            if leg.remote_tag.is_some() || leg.cancel != CancelState::None || leg.phase == Phase::Terminating {
                 self.kill_2xx(leg, tid, resp, now);
-                if leg.cancel == CancelState::Sent && leg.remote_tag.is_none() {
+                if leg.cancel != CancelState::None && leg.remote_tag.is_none() {
                     // CANCEL lost the race with this 2xx.
                     let cause = leg.cancel_cause.clone().unwrap_or_else(|| Cause::new(CauseKind::Cancelled));
                     self.terminate(leg, cause.with_detail("2xx crossed CANCEL; ACK+BYE sent"));

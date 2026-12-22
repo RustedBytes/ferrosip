@@ -152,8 +152,9 @@ def main():
         invite("vmdave")
         caller.recv()
         a.reply(a.expect("INVITE"), 503, "Service Unavailable")
+        got = finals(caller_msgs())  # first: the caller's ACK stops the retransmissions
         check("unmatched status → no voicemail branch", c.recv(0.5) is None)
-        check("…best reply upstream (503 → 500 Service Unavailable)", finals(caller_msgs()) == ["SIP/2.0 500 Service Unavailable"])
+        check("…best reply upstream (503 → 500 Service Unavailable)", got == ["SIP/2.0 500 Service Unavailable"])
         reset()
 
         # 4. Chain A → B → C via failure routes that re-arm the next one.

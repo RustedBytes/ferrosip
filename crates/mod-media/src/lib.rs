@@ -26,7 +26,7 @@ use sip_core::serde_json::{Value, json};
 use sip_core::sig::{FnSig, Param};
 use sip_core::sync::lock;
 use sip_core::time::unix_secs;
-use sip_core::{Arg, Ctx, Module, Registry, ShardedMap, fx_hash};
+use sip_core::{Arg, Ctx, Module, Outbound, Registry, ShardedMap, fx_hash};
 use sip_parser::uri::{name_addr, param};
 use sip_parser::{HdrFlags, HdrKind, Method};
 use std::collections::BTreeMap;
@@ -254,6 +254,10 @@ impl Rtpengine {
         self.sets.get().map_or_default(|s| s.values().flatten().cloned().collect())
     }
 
+    fn forget_old(&self, now: u64) {
+        self.sticky.retain(|_, (_, since)| now.saturating_sub(*since) < STICKY_SECS);
+    }
+
     /// Nodes to try for a call, sticky one first, then by weighted hash.
     fn candidates(&self, set: u32, callid: &str) -> Vec<Arc<Node>> {
         let t = unix_secs();
@@ -446,7 +450,24 @@ fn eval(ctx: &mut Ctx<'_, '_>, f: Option<&DynStr>) -> String {
     f.map_or_default(|f| f.eval(ctx).into_owned())
 }
 
+/// How long a call sticks to its node after its last command: a call that
+/// ended without `rtpengine_delete` must not stay in the table for ever.
+const STICKY_SECS: u64 = 24 * 3600;
+
 impl Module for Rtpengine {
+    fn spawn(self: Arc<Self>, _net: Arc<dyn Outbound>) -> Result<(), String> {
+        std::thread::Builder::new()
+            .name("rtpengine-gc".into())
+            .spawn(move || {
+                loop {
+                    std::thread::sleep(Duration::from_secs(60));
+                    self.forget_old(unix_secs());
+                }
+            })
+            .map(|_| ())
+            .map_err(|e| format!("cannot start the rtpengine timer thread: {e}"))
+    }
+
     fn functions(&self) -> Option<Vec<FnSig>> {
         use sip_core::sig::{
             ArgTy::{Int, Str, Var},
@@ -826,6 +847,10 @@ mod node_tests {
         assert_eq!(c.len(), 2, "a disabled sticky node is not used");
         r.sticky.insert("call".into(), ("udp:gone:1".into(), 0));
         assert_eq!(r.candidates(0, "call").len(), 2);
+        r.forget_old(STICKY_SECS - 1);
+        assert_eq!(r.sticky.len(), 1);
+        r.forget_old(STICKY_SECS);
+        assert!(r.sticky.is_empty());
     }
 
     #[test]

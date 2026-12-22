@@ -12,6 +12,18 @@ impl UsrlocScscf {
         })
     }
 
+    /// Read, change and store the record of `impu` in one step: `f` gets
+    /// the current one and returns the new one (`None`: remove it).
+    pub(super) fn update<T>(&self, impu: &str, f: impl FnOnce(Option<ImpuRecord>) -> (Option<ImpuRecord>, T)) -> T {
+        let _turn = lock(&self.changing);
+        let (new, out) = f(self.get(impu));
+        match new {
+            Some(r) => self.put(r),
+            None => self.remove(impu),
+        }
+        out
+    }
+
     pub fn put(&self, r: ImpuRecord) {
         let mut a = lock(&self.alias);
         a.insert(r.impu.clone(), r.impu.clone());
@@ -146,6 +158,7 @@ impl UsrlocScscf {
     /// Records whose last contact expired (for timeout deregistration),
     /// with those contacts.
     pub fn take_expired(&self) -> Vec<ImpuRecord> {
+        let _turn = lock(&self.changing);
         let t = unix_secs();
         let mut gone = Vec::new();
         lock(&self.records).retain(|_, r| {

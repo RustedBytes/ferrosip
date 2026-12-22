@@ -113,27 +113,54 @@ pub(crate) enum Writer {
     Tls(Arc<Mutex<TlsState>>),
 }
 
+/// How long one write may wait for a peer that doesn't read.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+
 impl Writer {
+    /// Writes a whole message, or fails the connection: after an error (a
+    /// timeout, too) part of a message may be out, and nothing that
+    /// follows it would be understood.
     pub fn write_all(&self, b: &[u8]) -> io::Result<()> {
         match self {
-            Writer::Plain(s) => lock(s).write_all(b),
+            Writer::Plain(s) => {
+                let mut s = lock(s);
+                let r = s.write_all(b);
+                if r.is_err() {
+                    close(&s);
+                }
+                r
+            }
             Writer::Tls(t) => {
                 let mut t = lock(t);
-                // rustls buffers a bounded amount of plaintext: write it out
-                // as it is encrypted.
-                let mut rest = b;
-                while !rest.is_empty() {
-                    let n = t.conn.writer().write(rest)?;
-                    t.flush()?;
-                    if n == 0 {
-                        return Err(io::Error::new(io::ErrorKind::WriteZero, "TLS connection refuses data"));
-                    }
-                    rest = rest.get(n..).unwrap_or_default();
+                let r = Self::write_tls(&mut t, b);
+                if r.is_err() {
+                    close(&t.sock);
                 }
-                t.flush()
+                r
             }
         }
     }
+
+    fn write_tls(t: &mut TlsState, b: &[u8]) -> io::Result<()> {
+        // rustls buffers a bounded amount of plaintext: write it out
+        // as it is encrypted.
+        let mut rest = b;
+        while !rest.is_empty() {
+            let n = t.conn.writer().write(rest)?;
+            t.flush()?;
+            if n == 0 {
+                return Err(io::Error::new(io::ErrorKind::WriteZero, "TLS connection refuses data"));
+            }
+            rest = rest.get(n..).unwrap_or_default();
+        }
+        t.flush()
+    }
+}
+
+/// Shuts a socket down (both ways); its reader then ends.
+pub(crate) fn close(s: &TcpStream) {
+    #[allow(clippy::let_underscore_must_use, reason = "closing anyway")]
+    let _ = s.shutdown(std::net::Shutdown::Both);
 }
 
 /// The receiving half.
@@ -201,6 +228,9 @@ impl Read for Reader {
 
 /// A connected stream after the handshake (if any): its two halves.
 pub fn split(sock: TcpStream, tls: Option<rustls::Connection>) -> io::Result<(Reader, Writer)> {
+    // Writers hold a lock: one peer that stops reading must not hold up the
+    // watchdog (and with it every other peer) for good.
+    sock.set_write_timeout(Some(WRITE_TIMEOUT))?;
     match tls {
         None => {
             let w = sock.try_clone()?;

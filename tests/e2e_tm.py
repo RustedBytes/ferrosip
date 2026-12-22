@@ -40,6 +40,7 @@ import os, re, socket, subprocess, sys, threading, time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from e2e_routing import make_reply, first, hdr  # noqa: E402
+from harness import UaSocket  # noqa: E402
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SOCK = os.path.join(ROOT, "target/e2e_tm.sock")
@@ -317,7 +318,7 @@ def check(name, cond, detail=""):
 
 class Sock:
     def __init__(self, port):
-        self.s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.s = UaSocket()
         self.s.bind(("127.0.0.1", port))
         self.port = port
 
@@ -599,7 +600,8 @@ def main():
         check("…stops once answered; the 487 is ACKed", not any(m.startswith(b"CANCEL") for m, _, _ in after) and any(m.startswith(b"ACK") for m, _, _ in after),
               [first(m) for m, _, _ in after])
         rs = caller.collect(0.5)
-        finals = [first(m) for m, _, _ in rs if m.startswith(b"SIP/2.0") and not m.startswith(b"SIP/2.0 1")]
+        # The 487 is sent again until the caller, busy above, ACKs it.
+        finals = [first(m) for m in dict.fromkeys(m for m, _, _ in rs) if m.startswith(b"SIP/2.0") and not m.startswith(b"SIP/2.0 1")]
         check("…the caller gets 200 (its CANCEL) and 487, not the callee's 200-to-CANCEL",
               sorted(finals) == ["SIP/2.0 200 OK", "SIP/2.0 487 Request Terminated"] and not any(b"CSeq: 1 CANCEL" in m and hdr(m, "To").endswith("tag=uas") for m, _, _ in rs),
               finals)
@@ -620,7 +622,7 @@ def main():
         msgs = uas.collect(64 * T1 / 1000 + 1.5, until=lambda l: False)
         cans = [t for m, _, t in msgs if m.startswith(b"CANCEL")]
         gaps = [cans[i + 1] - cans[i] for i in range(len(cans) - 1)]
-        rs = [m for m, _, _ in caller.collect(1.0)]
+        rs = list(dict.fromkeys(m for m, _, _ in caller.collect(1.0)))  # without the copies sent before the ACK
         r487 = [m for m in rs if m.startswith(b"SIP/2.0 487")]
         check("unanswered CANCEL: retransmissions capped at T2, then give up", len(cans) >= 10 and max(gaps) < (T2 + 150) / 1000 and cans[-1] - t0 < 64 * T1 / 1000 + 0.3,
               (len(cans), gaps and max(gaps)))

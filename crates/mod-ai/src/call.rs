@@ -615,8 +615,9 @@ fn session(inner: &Inner, call: &Call, rx: &Receiver<Ev>, sock: &UdpSocket, prom
         // Provider → caller (blocks a few ms when idle: the loop's pace).
         events.clear();
         match ws.as_mut() {
-            Some(w) => w.poll(&mut events),
-            None => std::thread::sleep(Duration::from_millis(5)),
+            Some(w) if ws_open => w.poll(&mut events),
+            // (A closed one returns at once: the loop would spin.)
+            _ => std::thread::sleep(Duration::from_millis(5)),
         }
         for e in events.drain(..) {
             match e {

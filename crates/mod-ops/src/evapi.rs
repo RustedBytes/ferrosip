@@ -118,13 +118,14 @@ impl Evapi {
             if (first && n > 0) || !pick(c) {
                 return true;
             }
-            match c.out.write_all(&f) {
-                Ok(()) => {
-                    n = n.saturating_add(1);
-                    true
-                }
-                Err(_) => false,
+            if c.out.write_all(&f).is_ok() {
+                n = n.saturating_add(1);
+                return true;
             }
+            // Closed, so its reader ends too: part of a message may be out,
+            // and nothing more would ever reach the client.
+            let _ = c.out.shutdown(std::net::Shutdown::Both);
+            false
         });
         n
     }
@@ -301,7 +302,7 @@ impl Module for Evapi {
         std::thread::Builder::new()
             .name("evapi".into())
             .spawn(move || {
-                for s in l.incoming().flatten() {
+                for s in sip_core::net::accepted(l.incoming()) {
                     let Ok(addr) = s.peer_addr() else { continue };
                     let me = self.clone();
                     let spawned = std::thread::Builder::new().name("evapi-client".into()).spawn(move || {

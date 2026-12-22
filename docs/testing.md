@@ -64,7 +64,7 @@ fuzz/run.sh 60                          # needs nightly + cargo-fuzz; seconds pe
 - **Fuzzing** (`fuzz/`, libFuzzer): there are 8 targets with hand-written
   seeds in `fuzz/seeds/`. An input that crashes a target is kept as a unit
   test (the `fuzz_regressions` modules).
-- **CI** (`.github/workflows/ci.yml`, on push/PR and nightly):
+- **CI** (`.github/workflows/ci.yml`, on push/PR and weekly):
   - build, `clippy -D warnings` and unit tests. Every crate takes the
     workspace lints (root `Cargo.toml`): `unsafe_code` is forbidden in
     every crate, so no `#[allow]` can bring it back (the two syscalls
@@ -118,7 +118,7 @@ fuzz/run.sh 60                          # needs nightly + cargo-fuzz; seconds pe
   Each job runs only when the change can affect it: docs-only commits run
   nothing, Rust code runs the build, e2e and fuzz jobs, dependencies run
   the supply-chain and docker jobs, `sip_core::limit` runs loom. `ci-ok`
-  sums it up for branch protection. Nightly runs every job, with a
+  sums it up for branch protection. The weekly run runs every job, with a
   15-minute soak and 30 minutes per fuzz target.
 - **Docs site** (`.github/workflows/docs.yml`, on changes to Markdown or
   `site/`): `site/build.py` stages every Markdown page at its repository

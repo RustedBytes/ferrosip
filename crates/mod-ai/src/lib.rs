@@ -433,6 +433,16 @@ impl Module for Ai {
     fn spawn(self: Arc<Self>, net: Arc<dyn Outbound>) -> Result<(), String> {
         let Some(inner) = self.inner.get().cloned() else { return Ok(()) };
         let _ = inner.ua.set(ua::Ua::new(net.clone()));
+        if let Some(u) = inner.ua.get() {
+            let weak = Arc::downgrade(&inner);
+            u.start_dns(move |id, res| {
+                if let Some(i) = weak.upgrade()
+                    && let Some(u) = i.ua.get()
+                {
+                    u.resolved(id, res);
+                }
+            })?;
+        }
         let _ = inner.net.set(net);
         // The UA engine's timers (retransmissions, ACK wait, transaction ends).
         let i = inner.clone();
@@ -762,7 +772,10 @@ fn answer(inner: &Arc<Inner>, ctx: &mut Ctx<'_, '_>, provider: &str, prompt: &st
     }
     // A retransmission of an INVITE we're already handling: its
     // transaction in the engine answers it again.
-    if let Some(c) = lock(&inner.calls).get(&callid).cloned() {
+    // (Not in the `if let`: the lock would be held through it, and
+    // `settled` takes it too.)
+    let known = lock(&inner.calls).get(&callid).cloned();
+    if let Some(c) = known {
         if settled(inner, &c, &callid)
             && let Some(u) = inner.ua.get()
         {
@@ -894,6 +907,10 @@ fn answer(inner: &Arc<Inner>, ctx: &mut Ctx<'_, '_>, provider: &str, prompt: &st
     // retransmission handled by another worker finds the call at once.
     {
         let mut calls = lock(&inner.calls);
+        if calls.contains_key(&callid) {
+            // A retransmission, and another worker was faster.
+            return 1;
+        }
         calls.insert(callid.clone(), call.clone());
         inner.any.store(true, Ordering::Relaxed);
     }

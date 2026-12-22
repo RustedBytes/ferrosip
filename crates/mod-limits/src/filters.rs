@@ -106,7 +106,7 @@ impl SecFilter {
         let user = String::from_utf8_lossy(u.user.unwrap_or(b"")).to_ascii_lowercase();
         let dom = String::from_utf8_lossy(u.host).to_ascii_lowercase();
         // The display name counts as a user too.
-        let disp = String::from_utf8_lossy(h.body.split(|&c| c == b'<').next().unwrap_or(b"")).trim().trim_matches('"').to_ascii_lowercase();
+        let disp = String::from_utf8_lossy(sip_parser::uri::raw_display_name(h.body)).trim_matches('"').to_ascii_lowercase();
         let l = self.lists();
         let users = |d: &str| d == user || (!disp.is_empty() && d == disp);
         let (vu, vd) = (l.verdict(T_USER, users), l.verdict(T_DOMAIN, |d| d == dom));

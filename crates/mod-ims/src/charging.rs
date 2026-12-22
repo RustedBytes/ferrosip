@@ -36,6 +36,8 @@ struct Session {
     started: Option<u64>,
     reported_at: u64,
     used_total: u64,
+    /// A CCR-Update is on its way: no other until it is answered.
+    updating: bool,
 }
 
 /// Diameter `Time` (RFC 6733 §4.3.1): NTP seconds, which are defined
@@ -56,6 +58,9 @@ pub struct Charging {
     context: Mutex<String>,
     interim: AtomicU64,
     sessions: ShardedMap<String, Session>,
+    /// Calls (Call-ID, Ro session) the OCS refused more credit, for the
+    /// timer to end.
+    refused: Mutex<Vec<(String, String)>>,
     peers: OnceLock<Arc<Peers>>,
     dlg: OnceLock<Arc<Dialog>>,
     tm: OnceLock<Arc<mod_txn::Tm>>,
@@ -72,6 +77,7 @@ impl Default for Charging {
             context: Mutex::new("32260@3gpp.org".into()),
             interim: AtomicU64::new(30),
             sessions: ShardedMap::new(16),
+            refused: Mutex::default(),
             peers: OnceLock::new(),
             dlg: OnceLock::new(),
             tm: OnceLock::new(),
@@ -86,9 +92,27 @@ impl Charging {
         if r.is_empty() { peers.cfg.realm.clone() } else { r }
     }
 
-    fn ccr(&self, s: &Session, kind: u32, used: Option<u64>, requested: Option<u64>) -> Result<Msg, DiameterError> {
-        let peers = self.peers.get().ok_or(DiameterError::NoCdp)?;
-        peers.request(self.ccr_msg(s, kind, used, requested), &self.realm(peers), None)
+    /// Sends a CCR without waiting for its answer (`done` gets it on a
+    /// Diameter thread): a silent OCS holds up neither the SIP worker ending
+    /// a call nor the updates of other calls.
+    fn ccr(&self, s: &Session, kind: u32, used: Option<u64>, requested: Option<u64>, done: sip_diameter::AnswerFn) {
+        match self.peers.get() {
+            Some(peers) => peers.request_cb(self.ccr_msg(s, kind, used, requested), &self.realm(peers), None, done),
+            None => done(Err(DiameterError::NoCdp)),
+        }
+    }
+
+    /// CCR-Termination: the final usage of a call.
+    fn terminate(&self, callid: &str, s: &Session, used: u64) {
+        let callid = callid.to_string();
+        let done = move |res: Result<Msg, DiameterError>| {
+            if let Err(e) = res {
+                // The final usage of this call was not reported.
+                sip_core::stats::inc(sip_core::stats::counter("ims_charging", "ccr_t_failed"));
+                sip_core::log::log(sip_core::log::L_ERR, &format!("ims_charging: CCR-T for {callid}: {e}"));
+            }
+        };
+        self.ccr(s, CC_TERMINATION, Some(used), None, Box::new(done));
     }
 
     fn ccr_msg(&self, s: &Session, kind: u32, used: Option<u64>, requested: Option<u64>) -> Msg {
@@ -134,13 +158,14 @@ impl Charging {
             let pai = ctx.msg.headers.iter().find(|h| h.name.eq_ignore_ascii_case(b"p-asserted-identity")).map(|h| s(name_addr(h.body).0));
             pai.or_else(|| ctx.msg.get(HdrKind::From).map(|h| s(name_addr(h.body).0))).unwrap_or_default()
         };
-        let sess = Session { sid: peers.session_id("ro"), subscriber, number: 0, granted: 0, started: None, reported_at: 0, used_total: 0 };
+        let sess = Session { sid: peers.session_id("ro"), subscriber, number: 0, granted: 0, started: None, reported_at: 0, used_total: 0, updating: false };
         let ccr = self.ccr_msg(&sess, CC_INITIAL, None, Some(units));
         if let (Some(tm), Some(hub)) = (self.tm.get(), self.hub.get())
             && crate::cx_async::wanted(hub, route)
         {
             let (me, p, m2, realm, c2, s2) = (self.clone(), peers.clone(), ccr.clone(), self.realm(peers), callid.clone(), sess.clone());
-            let sent = crate::cx_async::run(
+            let (me3, c3, s3) = (self.clone(), callid.clone(), sess.clone());
+            let sent = crate::cx_async::run_or(
                 tm,
                 hub,
                 ctx,
@@ -150,6 +175,14 @@ impl Charging {
                 Box::new(move |res, c| {
                     let rc = me.initial_answer(res, c2, s2, units);
                     crate::qos::set_rc(c, "cca_return_code", rc);
+                }),
+                // The call was canceled: give the reservation back.
+                Box::new(move |res| {
+                    if me3.initial_answer(res, c3.clone(), s3, units) == 1
+                        && let Some(s) = me3.sessions.remove(&c3)
+                    {
+                        me3.terminate(&c3, &s, 0);
+                    }
                 }),
             );
             if let Some(rc) = sent {
@@ -192,11 +225,7 @@ impl Charging {
                 if let Some(mut s) = self.sessions.remove(&c.callid) {
                     let used = s.started.map_or(0, |_| unix_secs().saturating_sub(s.reported_at));
                     s.used_total = s.used_total.saturating_add(used);
-                    if let Err(e) = self.ccr(&s, CC_TERMINATION, Some(used), None) {
-                        // The final usage of this call was not reported.
-                        sip_core::stats::inc(sip_core::stats::counter("ims_charging", "ccr_t_failed"));
-                        sip_core::log::log(sip_core::log::L_ERR, &format!("ims_charging: CCR-T for {}: {e}", c.callid));
-                    }
+                    self.terminate(&c.callid, &s, used);
                 }
             }
             _ => {}
@@ -204,35 +233,61 @@ impl Charging {
     }
 
     /// Interim updates; a refusal ends the call.
-    fn tick(&self) {
+    fn tick(self: &Arc<Self>) {
+        self.end_refused();
         let t = unix_secs();
+        let ask = self.interim.load(Ordering::Relaxed);
+        // The usage and the request number are taken here, under the lock:
+        // a call that ends before the answer reports only what came after,
+        // under the next number.
         let mut due = Vec::new();
         self.sessions.for_each_mut(|k, s| {
-            if s.started.is_some() && t.saturating_add(1) >= s.reported_at.saturating_add(s.granted) {
-                due.push((k.clone(), s.clone()));
+            if s.started.is_some() && !s.updating && t.saturating_add(1) >= s.reported_at.saturating_add(s.granted) {
+                let used = t.saturating_sub(s.reported_at);
+                due.push((k.clone(), s.clone(), used));
+                s.updating = true;
+                s.number = s.number.saturating_add(1);
+                s.used_total = s.used_total.saturating_add(used);
+                s.reported_at = t;
             }
         });
-        for (callid, mut s) in due {
-            let used = t.saturating_sub(s.reported_at);
-            let ask = self.interim.load(Ordering::Relaxed);
-            let ok = match self.ccr(&s, CC_UPDATE, Some(used), Some(ask)) {
-                Ok(a) if a.result() == Some(DIAMETER_SUCCESS) && Self::granted(&a).unwrap_or(0) > 0 => {
-                    s.granted = Self::granted(&a).unwrap_or(ask);
-                    true
-                }
-                _ => false,
-            };
-            s.number = s.number.saturating_add(1);
-            s.used_total = s.used_total.saturating_add(used);
-            s.reported_at = t;
-            if ok {
-                self.sessions.insert(callid, s);
-            } else {
-                sip_core::log::log(sip_core::log::L_NOTICE, &format!("ims_charging: no more credit for {callid}, ending the call"));
-                self.sessions.insert(callid.clone(), Session { started: Some(t), reported_at: t, ..s });
-                if let Some(d) = self.dlg.get() {
-                    d.end_by_callid(&callid);
-                }
+        for (callid, s, used) in due {
+            let (me, sid) = (self.clone(), s.sid.clone());
+            self.ccr(&s, CC_UPDATE, Some(used), Some(ask), Box::new(move |res| me.updated(callid, sid, res)));
+        }
+        self.end_refused();
+    }
+
+    /// The answer to a CCR-Update (on a Diameter thread).
+    fn updated(&self, callid: String, sid: String, res: Result<Msg, DiameterError>) {
+        let granted = res.ok().filter(|a| a.result() == Some(DIAMETER_SUCCESS)).and_then(|a| Self::granted(&a)).filter(|g| *g > 0);
+        match granted {
+            // Only if the call is still up: it may have ended meanwhile.
+            Some(g) => {
+                self.sessions.with(&callid, |s| {
+                    if s.sid == sid {
+                        s.granted = g;
+                        s.updating = false;
+                    }
+                });
+            }
+            None => lock(&self.refused).push((callid, sid)),
+        }
+    }
+
+    /// Ends the calls without credit. Their sessions go with the calls (the
+    /// dialog's end sends the CCR-T); one whose dialog is already gone is
+    /// closed here.
+    fn end_refused(&self) {
+        let refused = std::mem::take(&mut *lock(&self.refused));
+        for (callid, sid) in refused {
+            if self.sessions.with(&callid, |s| s.sid == sid) != Some(true) {
+                continue;
+            }
+            sip_core::log::log(sip_core::log::L_NOTICE, &format!("ims_charging: no more credit for {callid}, ending the call"));
+            let ended = self.dlg.get().is_some_and(|d| d.end_by_callid(&callid));
+            if !ended && let Some(s) = self.sessions.remove_if(&callid, |s| s.sid == sid) {
+                self.terminate(&callid, &s, unix_secs().saturating_sub(s.reported_at));
             }
         }
     }
@@ -357,7 +412,16 @@ mod tests {
     use super::*;
 
     fn session(sid: &str) -> Session {
-        Session { sid: sid.into(), subscriber: "sip:alice@ims.test".into(), number: 3, granted: 0, started: None, reported_at: 0, used_total: 0 }
+        Session {
+            sid: sid.into(),
+            subscriber: "sip:alice@ims.test".into(),
+            number: 3,
+            granted: 0,
+            started: None,
+            reported_at: 0,
+            used_total: 0,
+            updating: false,
+        }
     }
 
     /// CC-Time inside `group` (Requested/Used-Service-Unit) of the MSCC.
@@ -436,35 +500,41 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_update_counts_the_usage_and_keeps_the_session_until_the_bye() {
-        let c = Charging::default();
+    fn a_failed_update_ends_the_session() {
+        let c = Arc::new(Charging::default());
         let t = unix_secs();
         c.sessions.insert("call".into(), Session { granted: 30, started: Some(t - 100), reported_at: t - 40, number: 1, ..session("s") });
         // Not started (not answered) yet: never due.
         c.sessions.insert("ringing".into(), Session { granted: 0, ..session("r") });
-        // No OCS: the update fails, the call is ended (no dialog module here).
+        // No OCS: the update fails, and there is no dialog left to end.
         c.tick();
-        let s = c.sessions.get_cloned("call").unwrap();
-        assert_eq!(s.number, 2);
-        assert!((40..=41).contains(&s.used_total), "{}", s.used_total);
-        assert!(s.reported_at >= t && s.started.is_some());
-        assert_eq!(c.sessions.get_cloned("ringing").map(|s| s.number), Some(3));
-        // Not due again before the last grant runs out.
-        c.tick();
-        assert_eq!(c.sessions.get_cloned("call").unwrap().number, 2);
-        // The end of the call drops the session (the CCR-T fails without an OCS).
-        let end = DlgChange {
-            state: "terminated",
-            callid: "call".into(),
-            from_uri: String::new(),
-            to_uri: String::new(),
-            from_tag: String::new(),
-            to_tag: String::new(),
-            req_uri: String::new(),
-            flags: 0,
-        };
-        c.on_change(&end);
         assert!(c.sessions.get_cloned("call").is_none());
+        assert_eq!(c.sessions.get_cloned("ringing").map(|s| s.number), Some(3));
+    }
+
+    #[test]
+    fn an_update_answered_after_the_call_ended_changes_nothing() {
+        let c = Arc::new(Charging::default());
+        let t = unix_secs();
+        let up = Session { granted: 30, started: Some(t - 100), reported_at: t, number: 2, updating: true, ..session("s") };
+        c.sessions.insert("call".into(), up.clone());
+        // While its update is out, a call is not due again.
+        c.sessions.with("call", |s| s.reported_at = t - 40);
+        c.tick();
+        assert_eq!(c.sessions.get_cloned("call").map(|s| s.number), Some(2));
+        c.updated("call".into(), "s".into(), Ok(cca(2001, Some((true, 60)))));
+        assert_eq!(c.sessions.get_cloned("call").map(|s| (s.granted, s.updating)), Some((60, false)));
+        // Ended: neither a grant nor a refusal brings the session back.
+        c.sessions.remove("call");
+        c.updated("call".into(), "s".into(), Ok(cca(2001, Some((true, 60)))));
+        c.updated("call".into(), "s".into(), Ok(cca(4012, None)));
+        c.end_refused();
+        assert!(c.sessions.get_cloned("call").is_none());
+        // Nor does it touch a newer session of the same Call-ID.
+        c.sessions.insert("call".into(), Session { sid: "new".into(), ..up });
+        c.updated("call".into(), "s".into(), Ok(cca(4012, None)));
+        c.end_refused();
+        assert_eq!(c.sessions.get_cloned("call").map(|s| s.sid), Some("new".into()));
     }
 
     #[test]

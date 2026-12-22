@@ -710,16 +710,21 @@ pub struct MTree {
 impl MTree {
     fn reload(&self) -> Result<usize, String> {
         let db = db(&self.db_url, "mtree")?;
-        let mut trees = write(&self.trees);
+        let tables: Vec<(String, String)> = read(&self.trees).iter().map(|(name, t)| (name.clone(), t.0.clone())).collect();
+        // Read first, then swap: lookups go on meanwhile, and a query that
+        // fails leaves every tree as it was.
+        let mut new = Vec::new();
         let mut n: usize = 0;
-        for (table, map) in trees.values_mut() {
-            map.clear();
-            for r in db.query(table, &["tprefix", "tvalue"], &[])?.rows {
+        for (name, table) in tables {
+            let mut map = BTreeMap::<String, Vec<String>>::new();
+            for r in db.query(&table, &["tprefix", "tvalue"], &[])?.rows {
                 let [prefix, value, ..] = r.as_slice() else { continue };
                 map.entry(prefix.text()).or_default().push(value.text());
                 n = n.saturating_add(1);
             }
+            new.push((name, (table, map)));
         }
+        write(&self.trees).extend(new);
         Ok(n)
     }
 
@@ -1607,6 +1612,17 @@ mod db_tests {
         m.set_param("mtree", &Arg::Str("name=alt;dbtable=mt2".into())).unwrap();
         m.set_param("pv_value", &Arg::Str("$var(out)".into())).unwrap();
         (f, registry(vec![Arc::new(m)]))
+    }
+
+    #[test]
+    fn a_failed_mtree_reload_keeps_the_trees() {
+        let (f, reg) = mtree();
+        f.sql("DELETE FROM mtree; DROP TABLE mt2");
+        assert!(rpc(&reg, "mtree.reload", json!([])).is_err());
+        with_ctx(&invite(""), &FakeNet(None), |ctx| {
+            assert_eq!(call(&reg, ctx, "mt_match", &["gw", "493012", "0"]).unwrap(), 1);
+            assert_eq!(call(&reg, ctx, "mt_match", &["alt", "1555", "0"]).unwrap(), 1);
+        });
     }
 
     #[test]

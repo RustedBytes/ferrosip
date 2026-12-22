@@ -175,8 +175,10 @@ fn save_with_min_expires_above_max_expires_does_not_panic() {
 
 fn plan(rec: super::ImpuRecord, kind: u32, path: Option<&str>) -> super::SavePlan {
     super::SavePlan {
-        before: super::ImpuRecord { impu: rec.impu.clone(), ..Default::default() },
-        rec,
+        gone: if rec.contacts.is_empty() { vec!["sip:alice@192.0.2.9".into()] } else { vec![] },
+        add: rec.contacts,
+        callid: "c".into(),
+        cseq: 1,
         kind,
         impi: "alice@ims.test".into(),
         impu: "sip:alice@ims.test".into(),
@@ -245,6 +247,33 @@ fn saa_answers() {
     assert_eq!((rc, code), (1, 200));
     assert_eq!(hdr(&out, "Contact"), None);
     assert!(ul.get("sip:alice@ims.test").is_none() && ul.get("tel:+4930111").is_none());
+}
+
+#[test]
+fn registrations_answered_out_of_order_keep_each_others_contacts() {
+    use super::*;
+    let (r, ul) = registrar();
+    let one = |uri: &str| ImpuRecord { impu: "sip:alice@ims.test".into(), contacts: vec![contact(uri, 600)], ..Default::default() };
+    let saved = |p: SavePlan| {
+        let mut saa = Msg::request(CMD_SAR, APP_CX).answer();
+        saa.add(Avp::u32(RESULT_CODE, None, 2001));
+        with_msg(&request("REGISTER", "sip:ims.test", "sip:alice@ims.test", "", ""), |ctx| r.save_answer(Ok(saa), ctx, p))
+    };
+    let uris = || ul.get("sip:alice@ims.test").map(|r| r.contacts.into_iter().map(|c| c.uri).collect::<Vec<_>>());
+    // Two phones: both SARs were sent before either answer came.
+    let (a, b) = (plan(one("sip:alice@192.0.2.9"), SAT_REGISTRATION, None), plan(one("sip:alice@192.0.2.10"), SAT_REGISTRATION, None));
+    assert_eq!((saved(a), saved(b)), (1, 1));
+    assert_eq!(uris().unwrap(), ["sip:alice@192.0.2.9", "sip:alice@192.0.2.10"]);
+    // The first phone leaves; the plan was made when it was the only one.
+    let leave = plan(ImpuRecord::default(), SAT_USER_DEREGISTRATION, None);
+    assert_eq!(saved(leave.clone()), 1);
+    assert_eq!(uris().unwrap(), ["sip:alice@192.0.2.10"], "the other phone stays registered");
+    // A removal overtaken by a newer REGISTER of the same phone.
+    let mut again = plan(one("sip:alice@192.0.2.9"), SAT_RE_REGISTRATION, None);
+    again.cseq = 2;
+    again.add[0].cseq = 2;
+    assert_eq!((saved(again), saved(leave)), (1, 1));
+    assert_eq!(uris().unwrap().len(), 2);
 }
 
 #[test]

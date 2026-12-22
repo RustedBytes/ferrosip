@@ -153,6 +153,9 @@ pub fn would_block(e: &io::Error) -> bool {
     matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut)
 }
 
+/// How long a write may wait for the other side to read.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// Open TCP to `u` (each resolved address in turn, all before `deadline`),
 /// with TLS on top for wss:// / https://. Reads time out after 50 ms so
 /// callers can check their deadline; the TLS handshake runs inside the
@@ -177,6 +180,7 @@ pub fn open(u: &Url, tls: &Arc<ClientConfig>, deadline: Instant) -> Result<Strea
     let tcp = tcp.ok_or(last)?;
     let _ = tcp.set_nodelay(true);
     tcp.set_read_timeout(Some(Duration::from_millis(50))).map_err(|e| e.to_string())?;
+    tcp.set_write_timeout(Some(WRITE_TIMEOUT)).map_err(|e| e.to_string())?;
     if u.tls {
         let name = ServerName::try_from(u.host.clone()).map_err(|e| format!("{}: {e}", u.host))?;
         let conn = ClientConnection::new(tls.clone(), name).map_err(|e| e.to_string())?;
@@ -262,7 +266,8 @@ impl Client {
         let _ = self.rng.fill(&mut mask);
         let mut out = Vec::with_capacity(payload.len().saturating_add(14));
         ws::encode(true, opcode, payload, Some(mask), &mut out);
-        // The socket has a read timeout only; writes block until done.
+        // A provider that stops reading ends the session (WRITE_TIMEOUT):
+        // the call's thread also plays its audio and watches for its BYE.
         self.s.write_all(&out)?;
         self.s.flush()
     }

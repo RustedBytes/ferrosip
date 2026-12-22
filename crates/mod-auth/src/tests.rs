@@ -651,3 +651,17 @@ fn pv_auth_check_picks_the_header_and_checks_identities() {
     let got = with_parties("REGISTER", "sip:ex.com", "sip:alice@ex.com", "sip:alice@other.com", &h, |ctx| a.pv_auth_check(ctx, &check_args("secret", 0, 1)));
     assert_eq!(got, USER_MISMATCH);
 }
+
+/// A NULL or malformed column is no secret: the digest of an empty one is
+/// computable by anyone.
+#[test]
+fn empty_and_malformed_secrets_are_refused() {
+    let md5 = Alg::Md5.h(&[b"bob", b"ex.com", b"pw"]);
+    assert!(stored_secret(String::new(), true).is_none());
+    assert!(matches!(stored_secret("pw".into(), true), Some(Secret::Password(p)) if p == "pw"));
+    for bad in ["", " ", "abc", md5.get(1..).unwrap(), &"z".repeat(32)] {
+        assert!(stored_secret(bad.into(), false).is_none(), "{bad:?}");
+    }
+    assert!(matches!(stored_secret(md5.to_ascii_uppercase(), false), Some(Secret::Ha1(Alg::Md5, h)) if h == md5));
+    assert!(matches!(stored_secret("a".repeat(64), false), Some(Secret::Ha1(Alg::Sha256, _))));
+}

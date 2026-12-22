@@ -97,7 +97,7 @@ ferrosip/
 ├── tests/interop_sipp.py      SIPp interop: calls over UDP/TCP/TLS, digest REGISTER, CANCEL (tests/sipp/)
 ├── tests/soak.py              sustained SIPp load; RSS, transactions and dialogs checked for leaks
 ├── fuzz/                      cargo-fuzz targets: SIP parser, script, WS, Diameter, DNS, bencode, XML, pv
-├── .github/workflows/ci.yml   build + clippy + unit tests, e2e + interop + soak, fuzz smoke; nightly long runs
+├── .github/workflows/ci.yml   build + clippy + unit tests, e2e + interop + soak, fuzz smoke; weekly long runs
 ├── tools/ferroctl/            RPC client (like kamcmd): ferroctl ul.dump, stats.get_statistics …;
 │                              ferroctl fmt formats routing scripts
 ├── tools/sipflood/            load generator (bench) + dummy UAS, UDP/TCP/TLS (+ WS client)

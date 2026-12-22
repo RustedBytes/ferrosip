@@ -295,6 +295,13 @@ fn info(m: &mut Msg<'_>) -> Option<Info> {
     })
 }
 
+/// How many live dialogs are in a profile.
+#[derive(Default)]
+struct ProfileCount {
+    dialogs: usize,
+    by_value: HashMap<String, usize>,
+}
+
 pub struct Dialog {
     dlgs: ShardedMap<Key, DlgRef>,
     by_hid: ShardedMap<u32, Key>,
@@ -306,6 +313,12 @@ pub struct Dialog {
     ka_interval: AtomicU64,
     profiles_val: Mutex<HashSet<String>>,
     profiles_noval: Mutex<HashSet<String>>,
+    /// Live dialogs per profile, counted as they join and leave: call
+    /// limits ask on every INVITE.
+    profile_counts: ShardedMap<String, ProfileCount>,
+    /// Serializes a dialog's database writes (by `h_id`), so the row is
+    /// from the latest snapshot; the dialog itself stays unlocked.
+    db_locks: [Mutex<()>; 16],
     db_url: Mutex<Option<String>>,
     db_mode: AtomicU32,
     db: OnceLock<Arc<dyn sip_db::DbConn>>,
@@ -343,6 +356,8 @@ impl Default for Dialog {
             ka_interval: AtomicU64::new(0),
             profiles_val: Mutex::new(HashSet::new()),
             profiles_noval: Mutex::new(HashSet::new()),
+            profile_counts: ShardedMap::new(16),
+            db_locks: Default::default(),
             db_url: Mutex::new(None),
             db_mode: AtomicU32::new(0),
             db: OnceLock::new(),
@@ -437,10 +452,18 @@ impl Dialog {
         }
     }
 
+    /// Whether `tag` is the leg this dialog follows: another phone of a fork
+    /// may answer too, and its leg isn't this call's (§13.2.2.4: the caller
+    /// ends it with a BYE of its own).
+    fn is_callee(g: &Dlg, tag: &str) -> bool {
+        g.state < State::Confirmed || g.callee.tag.is_empty() || g.callee.tag == tag
+    }
+
     fn lookup(&self, callid: &str, ftag: &str, ttag: Option<&str>) -> Option<DlgRef> {
         let k: Key = (callid.into(), ftag.into());
         if let Some(d) = self.dlgs.get_cloned(&k) {
-            return Some(d);
+            let ok = ttag.is_none_or(|t| Self::is_callee(&lock(&d), t));
+            return ok.then_some(d);
         }
         let t = ttag?;
         let d = self.dlgs.get_cloned(&(callid.into(), t.into()))?;
@@ -553,6 +576,7 @@ impl Dialog {
                 return;
             }
             let confirmed = g.state >= State::Confirmed;
+            self.leave_profiles(&g);
             g.state = State::Deleted;
             g.end_reason = reason;
             g.end_ts = unix_secs();
@@ -588,6 +612,7 @@ impl Dialog {
             if g.state >= State::Confirmed {
                 return;
             }
+            self.leave_profiles(&g);
             g.state = State::Deleted;
             g.end_reason = "failed";
             g.end_ts = unix_secs();
@@ -710,7 +735,7 @@ impl Dialog {
         {
             let d = self.by_id(id).filter(|d| {
                 let g = lock(d);
-                g.h_entry == e && g.callid == i.callid && (g.caller.tag == i.ftag || g.callee.tag == i.ftag)
+                g.h_entry == e && g.callid == i.callid && ((g.caller.tag == i.ftag && Self::is_callee(&g, ttag)) || g.callee.tag == i.ftag)
             });
             if d.is_some() {
                 return d;
@@ -827,13 +852,58 @@ impl Dialog {
     // ---------------------------------------------------------- profiles --
 
     fn profile_size(&self, p: &str, v: Option<&str>) -> usize {
-        self.all()
-            .iter()
-            .filter(|d| {
-                let g = lock(d);
-                g.state != State::Deleted && g.profiles.iter().any(|(n, val)| n == p && v.is_none_or(|v| val.as_deref() == Some(v)))
-            })
-            .count()
+        self.profile_counts.with(p, |c| v.map_or(c.dialogs, |v| c.by_value.get(v).copied().unwrap_or(0))).unwrap_or(0)
+    }
+
+    /// Counts a dialog's entry in profile `p`; `alone`: its only one there.
+    fn count_profile(&self, p: &str, v: Option<&str>, alone: bool, join: bool) {
+        let step = |n: &mut usize| *n = if join { n.saturating_add(1) } else { n.saturating_sub(1) };
+        self.profile_counts.alter(p.to_string(), |c| {
+            let mut c = c.unwrap_or_default();
+            if alone {
+                step(&mut c.dialogs);
+            }
+            if let Some(v) = v {
+                let n = c.by_value.entry(v.to_string()).or_default();
+                step(n);
+                if *n == 0 {
+                    c.by_value.remove(v);
+                }
+            }
+            ((c.dialogs > 0 || !c.by_value.is_empty()).then_some(c), ())
+        });
+    }
+
+    /// `set_dlg_profile`.
+    fn join_profile(&self, g: &mut Dlg, p: &str, v: Option<String>) {
+        if g.profiles.iter().any(|(n, x)| n == p && *x == v) {
+            return;
+        }
+        if g.state != State::Deleted {
+            self.count_profile(p, v.as_deref(), !g.profiles.iter().any(|(n, _)| n == p), true);
+        }
+        g.profiles.push((p.to_string(), v));
+    }
+
+    /// `unset_dlg_profile`: value `v`, or all. Whether it was in it.
+    fn quit_profile(&self, g: &mut Dlg, p: &str, v: Option<&str>) -> bool {
+        let before = g.profiles.len();
+        while let Some(i) = g.profiles.iter().position(|(n, x)| n == p && (v.is_none() || x.as_deref() == v)) {
+            let (_, x) = g.profiles.remove(i);
+            if g.state != State::Deleted {
+                self.count_profile(p, x.as_deref(), !g.profiles.iter().any(|(n, _)| n == p), false);
+            }
+        }
+        g.profiles.len() < before
+    }
+
+    /// The dialog ends: it no longer counts (its list stays readable).
+    /// Call it before the state becomes `Deleted`, under the same lock.
+    fn leave_profiles(&self, g: &Dlg) {
+        for (i, (p, v)) in g.profiles.iter().enumerate() {
+            let alone = !g.profiles.iter().take(i).any(|(n, _)| n == p);
+            self.count_profile(p, v.as_deref(), alone, false);
+        }
     }
 
     /// The dialogs of profile `p` (with value `v`) in state early or later
@@ -864,6 +934,9 @@ impl Dialog {
         let old = {
             let mut g = lock(d);
             let old = g.state;
+            if state == State::Deleted && old != State::Deleted {
+                self.leave_profiles(&g);
+            }
             g.state = state;
             if state == State::Deleted {
                 g.end_reason = "admin";

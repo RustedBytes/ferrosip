@@ -76,7 +76,7 @@ impl RpcTable {
         let l = UnixListener::bind(path)?;
         let me = self.clone();
         thread::Builder::new().name("rpc".into()).spawn(move || {
-            for conn in l.incoming().flatten() {
+            for conn in crate::net::accepted(l.incoming()) {
                 let me = me.clone();
                 let spawned = thread::Builder::new().name("rpc-conn".into()).spawn(move || {
                     crate::panic::expendable();

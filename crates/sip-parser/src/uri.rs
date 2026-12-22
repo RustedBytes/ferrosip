@@ -32,6 +32,16 @@ pub fn param<'a>(params: &'a [u8], name: &[u8]) -> Option<&'a [u8]> {
     })
 }
 
+/// Splits what follows a URI's scheme before its `?headers` (kept with their
+/// `?`; empty without any). The userinfo may hold a `?` of its own (RFC 3261
+/// §25.1, user-unreserved), so the headers start at the first `?` after the
+/// `@`; a literal `@` can't appear in them (it is escaped there).
+pub fn split_headers(rest: &[u8]) -> (&[u8], &[u8]) {
+    let host = memchr::memchr(b'@', rest).unwrap_or(0);
+    let q = rest.get(host..).and_then(|h| memchr::memchr(b'?', h)).map(|q| host.saturating_add(q));
+    q.and_then(|q| rest.split_at_checked(q)).unwrap_or((rest, b""))
+}
+
 /// `sip:user:pw@host:port;params?headers`
 pub fn parse_uri(s: &[u8]) -> Option<Uri<'_>> {
     let s = trim(s);
@@ -39,7 +49,7 @@ pub fn parse_uri(s: &[u8]) -> Option<Uri<'_>> {
     if scheme.is_empty() || !scheme.iter().all(u8::is_ascii_alphabetic) {
         return None;
     }
-    let rest = split_once(rest, b'?').map_or(rest, |(r, _headers)| r);
+    let (rest, _headers) = split_headers(rest);
     // userinfo ends at the first '@' (it may itself contain ';' user params).
     let (user, hostpart) = match split_once(rest, b'@') {
         Some((u, hostpart)) => (Some(split_once(u, b':').map_or(u, |(user, _password)| user)), hostpart),
@@ -59,7 +69,7 @@ pub fn parse_uri(s: &[u8]) -> Option<Uri<'_>> {
 /// §20: without `<>`, the parameters belong to the header, not the URI.
 pub fn name_addr(s: &[u8]) -> (&[u8], &[u8]) {
     let s = trim(s);
-    if let Some(after_lt) = after_unquoted(s, b'<')
+    if let Some((_, after_lt)) = split_unquoted(s, b'<')
         && let Some((uri, after)) = split_once(after_lt, b'>')
     {
         let after = trim(after);
@@ -71,16 +81,30 @@ pub fn name_addr(s: &[u8]) -> (&[u8], &[u8]) {
     }
 }
 
-/// The bytes after the first `ch` that is not inside double quotes.
-fn after_unquoted(s: &[u8], ch: u8) -> Option<&[u8]> {
-    let mut q = false;
+/// What precedes the `<` of a name-addr, as written (quotes and escapes
+/// kept); empty for an addr-spec without brackets.
+pub fn raw_display_name(s: &[u8]) -> &[u8] {
+    split_unquoted(s, b'<').map_or(&b""[..], |(name, _)| trim(name))
+}
+
+/// Splits `s` around the first `ch` that is not inside a quoted-string,
+/// where `\"` is an escaped quote (RFC 3261 §25.1), not the closing one.
+fn split_unquoted(s: &[u8], ch: u8) -> Option<(&[u8], &[u8])> {
+    let (mut quoted, mut escaped) = (false, false);
     let i = s.iter().position(|&c| {
-        if c == b'"' {
-            q = !q;
+        if escaped {
+            escaped = false;
+            return false;
         }
-        c == ch && !q
+        match c {
+            b'\\' if quoted => escaped = true,
+            b'"' => quoted = !quoted,
+            _ => {}
+        }
+        c == ch && !quoted
     })?;
-    s.get(i..)?.get(1..)
+    let (head, tail) = s.split_at_checked(i)?;
+    Some((head, tail.get(1..)?))
 }
 
 /// Split a header value on top-level commas (not inside quotes or `<>`).
@@ -232,6 +256,7 @@ mod table_tests {
             (b"sip:h;transport=tcp;lr", b"sip", None, b"h", None, b"transport=tcp;lr"),
             (b"sip:h:5080;maddr=10.0.0.1?Subject=hi&Priority=urgent", b"sip", None, b"h", Some(5080), b"maddr=10.0.0.1"),
             (b"sip:bob@h?Route=%3Csip:x%3E", b"sip", Some(b"bob"), b"h", None, b""),
+            (b"sip:what?now@h:5070;lr?a=b", b"sip", Some(b"what?now"), b"h", Some(5070), b"lr"),
             (b"sip:[2001:db8::1]", b"sip", None, b"[2001:db8::1]", None, b""),
             (b"sip:bob@[2001:db8::1]:5070;transport=udp", b"sip", Some(b"bob"), b"[2001:db8::1]", Some(5070), b"transport=udp"),
             (b"sips:[::1];lr", b"sips", None, b"[::1]", None, b"lr"),
@@ -290,10 +315,27 @@ mod table_tests {
             (b"  sip:a@h  ", b"sip:a@h", b""),
             (b"< sip:a@h >", b"sip:a@h", b""),
             (b"<sip:a@h", b"<sip:a@h", b""),
+            // Escaped quotes don't end the display name: the `<…>` in it isn't the URI.
+            (br#""Bob \"<sip:evil@h>\"" <sip:bob@h>;tag=4"#, b"sip:bob@h", b"tag=4"),
+            (br#""ends in \\" <sip:d@h>"#, b"sip:d@h", b""),
             (b"", b"", b""),
         ];
         for &(input, uri, params) in cases {
             assert_eq!(name_addr(input), (uri, params), "{:?}", String::from_utf8_lossy(input));
+        }
+    }
+
+    #[test]
+    fn raw_display_names() {
+        let cases: &[(&[u8], &[u8])] = &[
+            (b"Bob <sip:b@h>", b"Bob"),
+            (b"\"a <b\" <sip:b@h>", b"\"a <b\""),
+            (br#""a \"<b" <sip:b@h>"#, br#""a \"<b""#),
+            (b"<sip:b@h>", b""),
+            (b"sip:b@h", b""),
+        ];
+        for &(input, want) in cases {
+            assert_eq!(raw_display_name(input), want, "{:?}", String::from_utf8_lossy(input));
         }
     }
 

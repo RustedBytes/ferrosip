@@ -11,9 +11,10 @@
 use crate::call::{Call, Ev};
 use sip_core::sync::lock;
 use sip_core::{Dest, Outbound, Proto};
+use sip_ua::runtime::{ResolveThread, SystemResolver};
 use sip_ua::{CauseKind, CommandError, OfferResponse, UaCommand, UaConfig, UaEngine, UaEvent, UaLegId};
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 pub struct Ua {
@@ -21,6 +22,7 @@ pub struct Ua {
     start: Instant,
     legs: Mutex<HashMap<UaLegId, Arc<Call>>>,
     net: Arc<dyn Outbound>,
+    dns: OnceLock<ResolveThread>,
 }
 
 impl Ua {
@@ -39,7 +41,21 @@ impl Ua {
             lenient_matching: true,
             ..UaConfig::default()
         };
-        Self { engine: Mutex::new(UaEngine::new(cfg)), start: Instant::now(), legs: Mutex::new(HashMap::new()), net }
+        Self { engine: Mutex::new(UaEngine::new(cfg)), start: Instant::now(), legs: Mutex::new(HashMap::new()), net, dns: OnceLock::new() }
+    }
+
+    /// Start the thread that resolves names; `done` hands its answers to
+    /// `resolved`.
+    pub fn start_dns(&self, done: impl Fn(u64, Result<Vec<Dest>, String>) + Send + 'static) -> Result<(), String> {
+        let _ = self.dns.set(ResolveThread::spawn("ai-dns", SystemResolver, done).map_err(|e| format!("cannot start the ai-dns thread: {e}"))?);
+        Ok(())
+    }
+
+    pub fn resolved(&self, id: u64, res: Result<Vec<Dest>, String>) {
+        let now = self.now();
+        let mut e = lock(&self.engine);
+        e.resolved(id, res, now);
+        self.flush(&mut e, None, now);
     }
 
     fn now(&self) -> u64 {
@@ -90,12 +106,15 @@ impl Ua {
                 }
             }
             // AI calls are answered to the caller's Contact, normally an IP;
-            // a name is resolved here (cached by the resolver).
+            // a name is resolved on its own thread (the engine is locked
+            // here) and comes back through `resolved`.
             while let Some(r) = e.poll_resolve() {
                 busy = true;
-                let v: Vec<Dest> = sip_core::dns::resolver().resolve_uri(&r.host, r.port, r.proto, r.secure).into_iter().collect();
-                let res = if v.is_empty() { Err(format!("{}: no address", r.host)) } else { Ok(v) };
-                e.resolved(r.id, res, now);
+                let id = r.id;
+                let queued = self.dns.get().ok_or_else(|| "no resolver".to_string()).and_then(|d| d.submit(r));
+                if let Err(why) = queued {
+                    e.resolved(id, Err(why), now);
+                }
             }
             while let Some(ev) = e.poll_event() {
                 busy = true;

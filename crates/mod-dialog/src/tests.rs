@@ -85,6 +85,9 @@ Call-ID: c\r\nCSeq: 2 BYE\r\nContent-Length: 0\r\n\r\n"
     let wrong = req("Route: <sip:10.0.0.1;lr;did=5.8>\r\n", "1", "2");
     let none = req("", "2", "1");
     assert!(found(0, &cookie) && found(1, &cookie) && found(2, &cookie));
+    // The other phone of a fork that answered too: not this dialog.
+    let fork = req("Route: <sip:10.0.0.1;lr;did=5.9>\r\n", "1", "3");
+    assert!(!found(0, &fork) && !found(1, &fork) && !found(2, &fork));
     assert!(!found(0, &wrong) && found(1, &wrong), "mode 1 falls back to the SIP ids");
     assert!(!found(0, &none) && found(1, &none) && found(2, &none));
     assert_eq!(i.ftag, "1");
@@ -610,7 +613,9 @@ fn dialog_profiles_sizes_and_timeouts() {
     assert!(dlg.check_profile("", false).is_err(), "empty names are dropped");
     let mk = |cid: &str, profiles: Vec<(&str, Option<&str>)>| {
         let d = manage(&dlg, &invite("").replace("c1", cid)).1.unwrap();
-        lock(&d).profiles = profiles.into_iter().map(|(p, v)| (p.to_string(), v.map(String::from))).collect();
+        for (p, v) in profiles {
+            dlg.join_profile(&mut lock(&d), p, v.map(String::from));
+        }
         d
     };
     let a = mk("a", vec![("calls", None), ("caller", Some("alice"))]);
@@ -620,8 +625,12 @@ fn dialog_profiles_sizes_and_timeouts() {
     assert_eq!(dlg.profile_size("caller", None), 3);
     assert_eq!(dlg.profile_size("caller", Some("alice")), 2);
     assert_eq!(dlg.profile_size("caller", Some("carol")), 0);
-    lock(&c).state = State::Deleted;
+    dlg.fail(&c, None);
     assert_eq!(dlg.profile_size("caller", Some("alice")), 1, "deleted dialogs don't count");
+    dlg.join_profile(&mut lock(&a), "caller", Some("al".into()));
+    assert_eq!((dlg.profile_size("caller", None), dlg.profile_size("caller", Some("al"))), (2, 1), "a dialog counts once");
+    assert!(dlg.quit_profile(&mut lock(&a), "caller", Some("al")) && !dlg.quit_profile(&mut lock(&a), "caller", Some("al")));
+    assert_eq!((dlg.profile_size("caller", None), dlg.profile_size("caller", Some("al"))), (2, 0));
     // Timeouts by profile: early or later only.
     lock(&a).state = State::Early;
     lock(&b).state = State::Unconfirmed;
@@ -1539,8 +1548,8 @@ fn dialog_rpc_commands() {
     let reg = registry(&dlg);
     let early = manage(&dlg, &invite("").replace("c1", "c2")).1.unwrap();
     let d = confirmed(&dlg, "", "");
-    lock(&d).profiles = vec![("caller".into(), Some("alice".into()))];
-    lock(&early).profiles = vec![("caller".into(), Some("bob".into()))];
+    dlg.join_profile(&mut lock(&d), "caller", Some("alice".into()));
+    dlg.join_profile(&mut lock(&early), "caller", Some("bob".into()));
     assert_eq!(rpc(&reg, "dlg.stats_active", json!([])), Ok(json!({"starting": 1, "connecting": 0, "answering": 1, "ongoing": 0, "all": 2})));
     let ids = |p: Value| rpc(&reg, "dlg.profile_list", p).unwrap().as_array().unwrap().iter().map(|j| j["call-id"].clone()).collect::<Vec<_>>();
     assert_eq!(ids(json!(["caller", "alice"])), [json!("c1")]);

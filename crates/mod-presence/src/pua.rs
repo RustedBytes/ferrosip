@@ -34,11 +34,23 @@ struct PubState {
     next_refresh: u64,
     ctype: String,
     in_flight: bool,
-    /// Update queued while a PUBLISH is in flight: (body, expires).
-    pending: Option<(Option<Vec<u8>>, u64)>,
+    /// Update queued while a PUBLISH is in flight.
+    pending: Option<Update>,
+    /// The published document: sent again when the server forgot it (412).
+    body: Vec<u8>,
     /// The publication's next hop (presence server), for queued updates
     /// and refreshes too.
     dst: Option<String>,
+}
+
+/// One PUBLISH to send.
+#[derive(Debug)]
+struct Update {
+    /// None = refresh only.
+    body: Option<Vec<u8>>,
+    expires: u64,
+    /// Published once and left to expire, not refreshed.
+    once: bool,
 }
 
 pub struct Pua {
@@ -79,48 +91,97 @@ pub struct PubReq<'a> {
     /// None = refresh only.
     pub body: Option<Vec<u8>>,
     pub expires: u64,
+    /// Leave it to expire (a final state): no refreshes.
+    pub once: bool,
     /// Next hop (presence server); default `outbound_proxy` or the R-URI.
     pub dst: Option<String>,
 }
 
 impl Pua {
     pub fn publish(self: &Arc<Self>, r: PubReq<'_>) {
-        let PubReq { pres_uri, event, id, ctype, body, expires, dst } = r;
+        let PubReq { pres_uri, event, id, ctype, body, expires, once, dst } = r;
         let key: Key = (pres_uri.into(), event.into(), id.into());
-        let st = self.pubs.alter(key.clone(), |cur| {
-            let s = cur.unwrap_or_else(|| Arc::new(Mutex::new(PubState { ctype: ctype.into(), ..Default::default() })));
-            (Some(s.clone()), s)
+        let up = Update { body, expires, once };
+        // Under the table's lock, as `drop_idle`: an entry found here can't
+        // be dropped before it is marked in flight.
+        let send = self.pubs.alter(key.clone(), |cur| {
+            let st = cur.unwrap_or_default();
+            let send = {
+                let mut g = lock(&st);
+                if dst.is_some() {
+                    g.dst.clone_from(&dst);
+                }
+                g.ctype = ctype.into();
+                if g.in_flight {
+                    g.pending = Some(up);
+                    None
+                } else {
+                    g.in_flight = true;
+                    Some(up)
+                }
+            };
+            (Some(st.clone()), send.map(|up| (st, up)))
         });
-        {
-            let mut g = lock(&st);
-            if dst.is_some() {
-                g.dst.clone_from(&dst);
-            }
-            if g.in_flight {
-                g.pending = Some((body, expires));
-                return;
-            }
-            g.in_flight = true;
-            g.ctype = ctype.into();
+        if let Some((st, up)) = send {
+            self.send(key, st, up);
         }
-        self.send(key, st, body, expires, dst);
     }
 
-    fn send(self: &Arc<Self>, key: Key, st: Arc<Mutex<PubState>>, body: Option<Vec<u8>>, expires: u64, dst: Option<String>) {
+    /// Forgets a publication with nothing to refresh and nothing under way.
+    fn drop_idle(&self, key: &Key) {
+        self.pubs.remove_if(key, |s| {
+            let g = lock(s);
+            !g.in_flight && g.etag.is_none()
+        });
+    }
+
+    /// The final reply to a PUBLISH; the next one to send, if any.
+    fn answered(st: &Mutex<PubState>, up: &Update, code: u16, reply: &[u8]) -> Option<Update> {
+        let mut g = lock(st);
+        match code {
+            200..=299 => {
+                let exp = header(reply, "Expires").and_then(|e| e.parse().ok()).unwrap_or(up.expires);
+                g.etag = header(reply, "SIP-ETag").map(String::from).filter(|_| exp > 0);
+                g.expires = exp;
+                g.next_refresh = next_refresh(unix_secs(), exp);
+                if up.once && g.pending.is_none() {
+                    g.etag = None;
+                }
+            }
+            412 if g.etag.is_some() && !g.body.is_empty() => {
+                // Unknown entity tag (the server restarted): start a fresh
+                // publication, with the whole document.
+                g.etag = None;
+                if g.pending.is_none() {
+                    g.pending = Some(Update { body: Some(g.body.clone()), expires: up.expires, once: up.once });
+                }
+            }
+            _ => g.etag = None,
+        }
+        let next = g.pending.take();
+        g.in_flight = next.is_some();
+        next
+    }
+
+    /// Sends a PUBLISH for an entry marked in flight.
+    fn send(self: &Arc<Self>, key: Key, st: Arc<Mutex<PubState>>, up: Update) {
         let Some(tm) = self.tm.get() else { return };
         let (etag, ctype, dst) = {
-            let g = lock(&st);
-            (g.etag.clone(), g.ctype.clone(), dst.or_else(|| g.dst.clone()))
+            let mut g = lock(&st);
+            if let Some(b) = up.body.as_ref().filter(|b| !b.is_empty()) {
+                g.body.clone_from(b);
+            }
+            (g.etag.clone(), g.ctype.clone(), g.dst.clone())
         };
-        let mut h = format!("Event: {}\r\nExpires: {expires}\r\n", key.1);
+        let mut h = format!("Event: {}\r\nExpires: {}\r\n", key.1, up.expires);
         if let Some(e) = &etag {
             let _ = write!(h, "SIP-If-Match: {e}\r\n");
         }
-        let body = body.unwrap_or_default();
+        let body = up.body.clone().unwrap_or_default();
         if !body.is_empty() {
             let _ = write!(h, "Content-Type: {ctype}\r\n");
         }
-        let proxy = dst.clone().or_else(|| lock(&self.outbound_proxy).clone());
+        let proxy = dst.or_else(|| lock(&self.outbound_proxy).clone());
         let req = UacRequest {
             method: "PUBLISH".into(),
             ruri: key.0.clone(),
@@ -128,50 +189,39 @@ impl Pua {
             from: Some(key.0.clone()),
             to: Some(key.0.clone()),
             headers: h,
-            body: body.clone(),
+            body,
             ..Default::default()
         };
         let me = self.clone();
         let (k2, st2) = (key.clone(), st.clone());
+        // A failed send reports both ways: the callback, and the error.
+        let answered = Arc::new(AtomicBool::new(false));
+        let a2 = answered.clone();
         let res = tm.t_uac(
             req,
             Some(Box::new(move |code, reply| {
-                let next = {
-                    let mut g = lock(&st2);
-                    g.in_flight = false;
-                    match code {
-                        200..=299 => {
-                            g.etag = header(reply, "SIP-ETag").map(String::from);
-                            let exp = header(reply, "Expires").and_then(|e| e.parse().ok()).unwrap_or(expires);
-                            g.expires = exp;
-                            g.next_refresh = next_refresh(unix_secs(), exp);
-                            if exp == 0 {
-                                g.etag = None;
-                            }
-                        }
-                        412 if g.etag.is_some() && !body.is_empty() => {
-                            // Unknown entity tag: start a fresh publication.
-                            g.etag = None;
-                            g.pending.get_or_insert((Some(body.clone()), expires));
-                        }
-                        _ => {
-                            sip_core::log::log(sip_core::log::L_WARN, &format!("pua: PUBLISH for {} got {code}", k2.0));
-                            g.etag = None;
-                        }
-                    }
-                    g.pending.take()
-                };
-                if lock(&st2).expires == 0 && lock(&st2).etag.is_none() && next.is_none() {
-                    me.pubs.remove(&k2);
+                a2.store(true, Ordering::Relaxed);
+                let next = Self::answered(&st2, &up, code, reply);
+                if code >= 300 && code != 412 {
+                    sip_core::log::log(sip_core::log::L_WARN, &format!("pua: PUBLISH for {} got {code}", k2.0));
                 }
-                if let Some((b, e)) = next {
-                    lock(&st2).in_flight = true;
-                    me.send(k2, st2, b, e, None);
+                match next {
+                    Some(up) => me.send(k2, st2, up),
+                    None => me.drop_idle(&k2),
                 }
             })),
         );
-        if res.is_err() {
-            lock(&st).in_flight = false;
+        if let Err(e) = res {
+            sip_core::log::log(sip_core::log::L_WARN, &format!("pua: PUBLISH for {} not sent: {e}", key.0));
+            if answered.load(Ordering::Relaxed) {
+                return;
+            }
+            {
+                // An update queued meanwhile would fail the same way.
+                let mut g = lock(&st);
+                (g.in_flight, g.etag, g.pending) = (false, None, None);
+            }
+            self.drop_idle(&key);
         }
     }
 
@@ -179,14 +229,14 @@ impl Pua {
         let t = unix_secs();
         let mut due = Vec::new();
         self.pubs.for_each_mut(|k, s| {
-            let g = lock(s);
+            let mut g = lock(s);
             if !g.in_flight && g.etag.is_some() && g.expires > 0 && g.next_refresh <= t {
+                g.in_flight = true;
                 due.push((k.clone(), s.clone(), g.expires));
             }
         });
-        for (k, s, exp) in due {
-            lock(&s).in_flight = true;
-            self.send(k, s, None, exp, None);
+        for (k, s, expires) in due {
+            self.send(k, s, Update { body: None, expires, once: false });
         }
     }
 }
@@ -230,7 +280,7 @@ impl Module for Pua {
             let ev = sip_core::rpc::str_param(p, 2)?;
             let ct = sip_core::rpc::str_param(p, 3)?;
             let body = sip_core::rpc::str_param(p, 4).ok().filter(|b| !b.is_empty() && b != ".").map(String::into_bytes);
-            me.publish(PubReq { pres_uri: &u, event: &ev, id: "rpc", ctype: &ct, body, expires: e, dst: None });
+            me.publish(PubReq { pres_uri: &u, event: &ev, id: "rpc", ctype: &ct, body, expires: e, once: false, dst: None });
             Ok(json!(0))
         });
         Ok(())
@@ -357,6 +407,7 @@ impl PuaDialoginfo {
                 ctype: "application/dialog-info+xml",
                 body: Some(body),
                 expires: life,
+                once: c.state == "terminated",
                 dst: server.clone(),
             });
         }
@@ -419,6 +470,40 @@ impl Module for PuaDialoginfo {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn answers_decide_what_happens_to_a_publication() {
+        let ok = b"SIP/2.0 200 OK\r\nSIP-ETag: e1\r\nExpires: 600\r\n\r\n";
+        let entry = |etag: Option<&str>| {
+            Mutex::new(PubState { etag: etag.map(String::from), in_flight: true, body: b"<doc/>".to_vec(), expires: 600, ..Default::default() })
+        };
+        let state = |s: &Mutex<PubState>| {
+            let g = lock(s);
+            (g.etag.clone(), g.in_flight)
+        };
+        let up = |once| Update { body: None, expires: 600, once };
+        // Kept for its refresh.
+        let s = entry(None);
+        assert!(Pua::answered(&s, &up(false), 200, ok).is_none());
+        assert_eq!(state(&s), (Some("e1".into()), false));
+        // A final state isn't refreshed.
+        let s = entry(Some("e0"));
+        assert!(Pua::answered(&s, &up(true), 200, ok).is_none());
+        assert_eq!(state(&s), (None, false));
+        // A refresh the server doesn't know: the whole document again.
+        let s = entry(Some("e0"));
+        let next = Pua::answered(&s, &up(false), 412, b"").unwrap();
+        assert_eq!((next.body.as_deref(), state(&s)), (Some(&b"<doc/>"[..]), (None, true)));
+        // Any other failure forgets it.
+        let s = entry(Some("e0"));
+        assert!(Pua::answered(&s, &up(false), 503, b"").is_none());
+        assert_eq!(state(&s), (None, false));
+        // An update queued meanwhile goes next.
+        let s = entry(Some("e0"));
+        lock(&s).pending = Some(up(true));
+        assert!(Pua::answered(&s, &up(false), 200, ok).is_some_and(|n| n.once));
+        assert_eq!(state(&s), (Some("e1".into()), true));
+    }
 
     #[test]
     fn refresh_margin_is_a_tenth_but_at_least_ten_seconds() {

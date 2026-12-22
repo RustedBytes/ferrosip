@@ -123,7 +123,8 @@ impl Qos {
         {
             let (me2, p, m2, realm) = (self.clone(), peers.clone(), aar.clone(), self.realm(peers));
             let (c2, s2) = (callid.clone(), sid.clone());
-            let sent = crate::cx_async::run(
+            let (me3, c3, s3) = (self.clone(), callid.clone(), sid.clone());
+            let sent = crate::cx_async::run_or(
                 tm,
                 hub,
                 ctx,
@@ -133,6 +134,12 @@ impl Qos {
                 Box::new(move |res, c| {
                     let rc = me2.aar_answer(res, &c2, &s2);
                     set_rc(c, "aar_return_code", rc);
+                }),
+                // The call was canceled: release what the PCRF granted.
+                Box::new(move |res| {
+                    if me3.aar_answer(res, &c3, &s3) == 1 {
+                        me3.str_(&c3);
+                    }
                 }),
             );
             if let Some(rc) = sent {
@@ -189,13 +196,20 @@ impl Qos {
         Some((callid, sid, aar))
     }
 
+    /// Ends the call's Rx session. Doesn't wait for the answer: this runs
+    /// where calls end, on SIP workers and (for an ASR) on the Diameter
+    /// reader, the very thread that would have to read it.
     fn str_(&self, callid: &str) {
         let (Some(peers), Some(sid)) = (self.peers.get(), self.sessions.remove(callid)) else { return };
         let mut m = Msg::request(CMD_ST, APP_RX);
         m.add(Avp::str(SESSION_ID, None, &sid)).add(Avp::u32(AUTH_APPLICATION_ID, None, APP_RX.get())).add(Avp::u32(TERMINATION_CAUSE, None, 1));
-        if let Err(e) = peers.request(m, &self.realm(peers), None) {
-            sip_core::log::log(sip_core::log::L_ERR, &format!("ims_qos: Rx STR for {callid}: {e}"));
-        }
+        let callid = callid.to_string();
+        let done = move |res: Result<Msg, DiameterError>| {
+            if let Err(e) = res {
+                sip_core::log::log(sip_core::log::L_ERR, &format!("ims_qos: Rx STR for {callid}: {e}"));
+            }
+        };
+        peers.request_cb(m, &self.realm(peers), None, Box::new(done));
     }
 }
 

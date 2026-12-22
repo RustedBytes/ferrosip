@@ -118,6 +118,7 @@ fn txn(method: Method, req: &str, branches: Vec<Branch>) -> Txn {
         blind: 0,
         step: 0,
         max_br: 12,
+        rpl_rt: 0,
     }
 }
 
@@ -130,7 +131,7 @@ fn sent_to(io: &[Io], to: &str) -> Vec<String> {
     let to = dest(to);
     io.iter()
         .filter_map(|i| match i {
-            Io::Send(d, m) if *d == to => Some(text(m)),
+            Io::Send(d, m) | Io::Start(d, m, _, _) if *d == to => Some(text(m)),
             _ => None,
         })
         .collect()
@@ -304,7 +305,9 @@ fn best_reply_goes_upstream_only_when_every_branch_is_final() {
     t.on_final(1, 302, reply(302, "Moved", ""), 5_000, &NoNet, &mut io);
     assert_eq!(upstream(&io), ["SIP/2.0 302 Moved"]);
     assert!(t.final_sent);
-    assert!(timers(&io).contains(&(5_000, "Wait".into(), "b0".into())));
+    // Over UDP it is sent again until the ACK, for up to 64·T1.
+    assert!(timers(&io).contains(&(t.t1, "ReplyRetransmit".into(), "b0".into())));
+    assert!(timers(&io).contains(&(t.t1 * 64, "Wait".into(), "b0".into())));
     // A late final for a completed branch changes nothing.
     let mut io = Vec::new();
     t.on_final(1, 200, reply(200, "OK", ""), 5_000, &NoNet, &mut io);
@@ -424,7 +427,56 @@ fn local_final_answers_once() {
     t.local_final(500, "Server Internal Error - Suspended Too Long", 5_000, &mut io);
     t.local_final(408, "Request Timeout", 5_000, &mut io);
     assert_eq!(upstream(&io), ["SIP/2.0 500 Server Internal Error - Suspended Too Long"]);
-    assert_eq!(timers(&io), [(5_000, "Wait".into(), "susp".into())]);
+    // Over UDP it is repeated until the ACK, for up to 64·T1.
+    assert_eq!(timers(&io), [(T1, "ReplyRetransmit".into(), "susp".into()), (64 * T1, "Wait".into(), "susp".into())]);
+}
+
+#[test]
+fn a_negative_final_to_an_invite_is_repeated_until_the_ack() {
+    let tm = tm_with(txn(Method::Invite, INVITE, vec![live("b0", "udp:10.0.0.1:5060", BState::Proceeding, 0)]));
+    let k = skey_of(&tm);
+    let mut io = Vec::new();
+    tm.txns.with(&k, |t| t.on_final(0, 486, reply(486, "Busy Here", ""), 5_000, &NoNet, &mut io));
+    assert_eq!(upstream(&io), ["SIP/2.0 486 Busy Here"]);
+    let mut every = Vec::new();
+    for _ in 0..4 {
+        let io = fire(&tm, TimerKind::ReplyRetransmit, "b0");
+        assert_eq!(upstream(&io), ["SIP/2.0 486 Busy Here"]);
+        every.extend(timers(&io).into_iter().map(|t| t.0));
+    }
+    assert_eq!(every, [1_000, 2_000, 4_000, 4_000]);
+    let via = "Via: SIP/2.0/UDP 192.0.2.1:5060;branch=z9hG4bKup1";
+    let ack = format!("ACK sip:b@example.com SIP/2.0\r\n{via}\r\nCSeq: 1 ACK\r\nContent-Length: 0\r\n\r\n");
+    with_ctx(&ack, |ctx| sip_core::Module::observe_request(&tm, ctx));
+    assert!(fire(&tm, TimerKind::ReplyRetransmit, "b0").is_empty(), "acked");
+    // A 2xx and other methods aren't repeated here.
+    let mut t = txn(Method::Options, OPTIONS, vec![]);
+    let mut io = Vec::new();
+    t.local_final(500, "x", 5_000, &mut io);
+    assert_eq!(timers(&io).len(), 1);
+}
+
+#[test]
+fn a_branch_that_cant_be_sent_moves_on_at_once() {
+    let mut t = failover_txn(12, 0);
+    t.branches[0].state = BState::Pending;
+    let mut io = Vec::new();
+    t.start_branch(0, &mut io);
+    let tm = tm_with(t);
+    let mut tried = Vec::new();
+    let mut later = 0;
+    tm.exec(
+        io,
+        &NoNet,
+        0,
+        &mut |d, _| {
+            tried.push(d.to_string());
+            if d.to_string() == UP { Ok(()) } else { Err(std::io::Error::other("unreachable")) }
+        },
+        &mut |_| later += 1,
+    );
+    assert_eq!(tried, ["udp:10.0.1.1:5060", "tcp:10.0.1.2:5070", UP], "both addresses, then the final upstream");
+    assert_eq!(tm.txns.with(&skey_of(&tm), |t| t.final_sent), Some(true));
 }
 
 // ------------------------------------------------- DNS failover, max_branches

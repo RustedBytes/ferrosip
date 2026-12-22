@@ -131,6 +131,10 @@ pub struct Txn {
     pub created: u64,
 }
 
+/// How long a re-INVITE may stay without a final after its last 1xx
+/// (timer C of RFC 3261 §16.6: 3 minutes).
+const REINVITE_PROCEEDING_MS: u64 = 180_000;
+
 impl Txn {
     /// After loading from a record: the bytes a client transaction
     /// retransmits are its request's serialization (as when it was made).
@@ -273,8 +277,14 @@ impl Txn {
                 self.disarm(TimerKind::A);
                 if code < 200 {
                     self.state = State::Proceeding;
-                    // Timer B governs Calling only.
-                    self.disarm(TimerKind::B);
+                    // Timer B governs Calling only. A re-INVITE has no ring
+                    // timeout above it, though: a peer that sent a 1xx and
+                    // went away would block the session's offers for ever.
+                    if self.request.to_tag().is_some() {
+                        self.arm(&mut out, TimerKind::B, now.saturating_add(REINVITE_PROCEEDING_MS));
+                    } else {
+                        self.disarm(TimerKind::B);
+                    }
                     out.push(TxnOut::Response(resp));
                 } else if code < 300 {
                     self.disarm(TimerKind::B);
@@ -405,7 +415,7 @@ impl Txn {
                 self.interval = self.interval.saturating_mul(2).min(self.cfg.t2);
                 self.arm(&mut out, TimerKind::G, now.saturating_add(self.interval));
             }
-            (TimerKind::B, State::Calling) | (TimerKind::F, State::Trying | State::Proceeding) | (TimerKind::H, State::Completed) => {
+            (TimerKind::B, State::Calling | State::Proceeding) | (TimerKind::F, State::Trying | State::Proceeding) | (TimerKind::H, State::Completed) => {
                 out.push(TxnOut::Timeout);
                 self.terminate(&mut out);
             }
@@ -474,6 +484,17 @@ mod tests {
         assert!(t.on_timer(TimerKind::A, 500, 3_000).is_empty());
         let o = t.on_timer(TimerKind::B, 32_000, 32_000);
         assert!(matches!(o.as_slice(), [TxnOut::Timeout, TxnOut::Terminated]));
+    }
+
+    #[test]
+    fn a_reinvite_does_not_wait_for_ever_after_a_provisional() {
+        let mut r = req(Method::Invite);
+        r.set_header("To", "<sip:b@x>;tag=t");
+        let (mut t, _) = Txn::client(TxnId(1), r, dest(Proto::Udp), TimerConfig::default(), 0);
+        t.on_response(resp(100, Method::Invite), 10);
+        let end = 10 + REINVITE_PROCEEDING_MS;
+        assert!(t.on_timer(TimerKind::B, 32_000, 32_000).is_empty());
+        assert!(matches!(t.on_timer(TimerKind::B, end, end).as_slice(), [TxnOut::Timeout, TxnOut::Terminated]));
     }
 
     #[test]

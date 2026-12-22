@@ -100,13 +100,34 @@ fn cseq_method(ctx: &mut Ctx<'_, '_>) -> Option<Method> {
     Some(Method::from_cseq(ctx.msg.get(HdrKind::CSeq)?.body))
 }
 
-fn matches(op: &str, v: &str, want: &str) -> bool {
-    match op {
-        "eq" => v == want,
-        "ne" => v != want,
-        "sw" | "fm" => v.starts_with(want),
-        "re" => regex::Regex::new(want).is_ok_and(|r| r.is_match(v)),
-        _ => false,
+/// A `dlgs_count` condition, its regex compiled once for all calls.
+enum Cond<'a> {
+    Eq(&'a str),
+    Ne(&'a str),
+    Starts(&'a str),
+    Re(regex::Regex),
+    Never,
+}
+
+impl<'a> Cond<'a> {
+    fn new(op: &str, want: &'a str) -> Self {
+        match op {
+            "eq" => Self::Eq(want),
+            "ne" => Self::Ne(want),
+            "sw" | "fm" => Self::Starts(want),
+            "re" => regex::Regex::new(want).map_or(Self::Never, Self::Re),
+            _ => Self::Never,
+        }
+    }
+
+    fn matches(&self, v: &str) -> bool {
+        match self {
+            Self::Eq(w) => v == *w,
+            Self::Ne(w) => v != *w,
+            Self::Starts(w) => v.starts_with(w),
+            Self::Re(r) => r.is_match(v),
+            Self::Never => false,
+        }
     }
 }
 
@@ -274,13 +295,14 @@ impl Module for Dlgs {
             },
             move |ctx: &mut Ctx, (f, o, v): &(DynStr, DynStr, DynStr)| {
                 let (f, o, v) = (f.eval(ctx).into_owned(), o.eval(ctx).into_owned(), v.eval(ctx).into_owned());
+                let cond = Cond::new(&o, &v);
                 let mut n = 0i32;
                 me.items.for_each_mut(|_, it| {
                     let hit = match f.as_str() {
-                        "src" => matches(&o, &it.src, &v),
-                        "dst" => matches(&o, &it.dst, &v),
-                        "data" => matches(&o, &it.data, &v),
-                        "any" => [&it.src, &it.dst, &it.data].iter().any(|x| matches(&o, x, &v)),
+                        "src" => cond.matches(&it.src),
+                        "dst" => cond.matches(&it.dst),
+                        "data" => cond.matches(&it.data),
+                        "any" => [&it.src, &it.dst, &it.data].iter().any(|x| cond.matches(x)),
                         _ => false,
                     };
                     n = n.saturating_add(i32::from(hit && !it.state.ended()));
@@ -382,9 +404,9 @@ mod tests {
 
     #[test]
     fn match_ops() {
-        assert!(matches("eq", "alice", "alice") && !matches("ne", "alice", "alice"));
-        assert!(matches("sw", "sip:alice@x", "sip:al") && matches("re", "sip:alice@x", "^sip:a.*@x$"));
-        assert!(!matches("zz", "a", "a"));
+        assert!(Cond::new("eq", "alice").matches("alice") && !Cond::new("ne", "alice").matches("alice"));
+        assert!(Cond::new("sw", "sip:al").matches("sip:alice@x") && Cond::new("re", "^sip:a.*@x$").matches("sip:alice@x"));
+        assert!(!Cond::new("zz", "a").matches("a"));
     }
 
     use bumpalo::Bump;

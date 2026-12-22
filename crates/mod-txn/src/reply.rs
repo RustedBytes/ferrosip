@@ -27,7 +27,7 @@ impl Tm {
             t.in_failure = false;
             t.local_reply_upstream(r.clone(), &mut io);
             t.last_reply = Some(r);
-            io.push(Io::Timer(wait, TimerKind::Wait, t.timer_key()));
+            t.keep_final(code, wait, &mut io);
             true
         });
         if done != Some(true) {
@@ -40,7 +40,7 @@ impl Tm {
             r.replied = true;
         }
         let (net, worker) = (ctx.net, ctx.worker);
-        self.exec(io, net, worker, &mut |d, m| drop(ctx.send(d, m)), &mut |c| self.schedule_cmd(worker, c));
+        self.exec(io, net, worker, &mut |d, m| ctx.send(d, m), &mut |c| self.schedule_cmd(worker, c));
         1
     }
 
@@ -156,7 +156,7 @@ impl Tm {
             None => {}
         }
         let worker = ctx.worker;
-        self.exec(io, ctx.net, worker, &mut |d, m| drop(ctx.send(d, m)), &mut |c| self.schedule_cmd(worker, c));
+        self.exec(io, ctx.net, worker, &mut |d, m| ctx.send(d, m), &mut |c| self.schedule_cmd(worker, c));
         true
     }
 }

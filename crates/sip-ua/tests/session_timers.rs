@@ -14,6 +14,7 @@
 mod sim;
 
 use sim::*;
+use sip_core::{Dest, Proto};
 use sip_ua::*;
 
 const A: &str = "10.0.0.1:5060";
@@ -172,4 +173,22 @@ fn uas_refreshes_for_a_caller_without_timer_support() {
     let up = net.captured("UPDATE");
     assert_eq!(up.len(), 1);
     assert_eq!(up[0].msg().header("Session-Expires"), Some("90;refresher=uac"));
+}
+
+#[test]
+fn a_refresh_to_a_named_target_is_tracked_like_any_other() {
+    let mut net = Net::new();
+    net.add_with(A, 1, se(90));
+    net.resolver = Box::new(|r| if r.host == "peer.example" { Ok(vec![Dest::new(Proto::Udp, addr(P))]) } else { Err("NXDOMAIN".into()) });
+    net.submit(0, originate("10.0.0.9", Some(sdp("mine")))).unwrap();
+    let extra = [("Contact", "<sip:bob@peer.example>"), ("Session-Expires", "90;refresher=uac"), ("Allow", "INVITE, ACK, BYE, UPDATE")];
+    let inv = net.captured("INVITE")[0].msg();
+    net.inject(0, P, &respond(&inv, 200, Some("p"), &extra, Some(&sdp("theirs"))));
+    // Every refresh answered: the session goes on past its interval.
+    for n in 1..=4 {
+        assert!(net.run_until(60_000, |net| net.captured("UPDATE").len() == n), "refresh {n}");
+        let up = net.captured("UPDATE")[n - 1].msg();
+        net.inject(0, P, &respond(&up, 200, None, &extra, None));
+    }
+    assert!(failed_kind(&net, 0).is_none() && net.captured("BYE").is_empty());
 }

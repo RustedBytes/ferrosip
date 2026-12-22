@@ -49,6 +49,30 @@ impl Resolver for SystemResolver {
     }
 }
 
+/// Resolves the names of an engine driven under a lock (`mod-b2bua`,
+/// `mod-ai`) on a thread of its own: DNS may take seconds, and every call of
+/// the engine would wait for it.
+pub struct ResolveThread(SyncSender<ResolveRequest>);
+
+impl ResolveThread {
+    /// `done` gets each answer, for `UaEngine::resolved`. The thread ends
+    /// when the `ResolveThread` is dropped.
+    pub fn spawn(name: &str, resolver: impl Resolver, done: impl Fn(u64, Result<Vec<Dest>, String>) + Send + 'static) -> io::Result<Self> {
+        let (tx, rx) = mpsc::sync_channel::<ResolveRequest>(1024);
+        std::thread::Builder::new().name(name.into()).spawn(move || {
+            for r in rx {
+                done(r.id, resolver.resolve(&r));
+            }
+        })?;
+        Ok(Self(tx))
+    }
+
+    /// Queue `r`; an error (the queue is full) is its answer.
+    pub fn submit(&self, r: ResolveRequest) -> Result<(), String> {
+        self.0.try_send(r).map_err(|_| "too many names to resolve".to_string())
+    }
+}
+
 enum Input {
     Cmd(OperationId, UaCommand),
     Packet(Vec<u8>, Dest),

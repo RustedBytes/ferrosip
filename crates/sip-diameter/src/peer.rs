@@ -106,6 +106,8 @@ struct Conn {
     origin_host: String,
     proto: Proto,
     writer: Arc<Writer>,
+    /// The socket, to shut it down without waiting for the writer's lock.
+    closer: TcpStream,
     watchdog: Mutex<Watchdog>,
     /// When routing last chose it (cdp's `last_selected`): equal-metric
     /// routes go to the least recently chosen peer.
@@ -448,6 +450,7 @@ impl Peers {
             _ => None,
         };
         let local = sock.local_addr().ok().map(|a| a.ip());
+        let closer = sock.try_clone()?;
         let (mut rd, w) = wire::split(sock, tls)?;
         let (hbh, e2e) = self.next_ids();
         let mut cer = Msg::request(CMD_CE, APP_COMMON);
@@ -470,6 +473,7 @@ impl Peers {
             origin_host: cea.str(ORIGIN_HOST).unwrap_or_default(),
             proto: p.proto,
             writer: Arc::new(w),
+            closer,
             watchdog: Mutex::new(Watchdog::new(Duration::from_secs(self.cfg.tw), Instant::now())),
             last_selected: Mutex::new(None),
         });
@@ -493,6 +497,7 @@ impl Peers {
             _ => None,
         };
         let local = sock.local_addr().ok().map(|x| x.ip());
+        let Ok(closer) = sock.try_clone() else { return };
         let Ok((mut rd, w)) = wire::split(sock, tls) else { return };
         let Ok(cer) = read_msg(&mut rd) else { return };
         if cer.cmd != CMD_CE || !cer.is_request() {
@@ -518,6 +523,7 @@ impl Peers {
             origin_host: origin,
             proto,
             writer: Arc::new(w),
+            closer,
             watchdog: Mutex::new(Watchdog::new(Duration::from_secs(self.cfg.tw), Instant::now())),
             last_selected: Mutex::new(None),
         });
@@ -549,7 +555,7 @@ impl Peers {
                     std::thread::Builder::new()
                         .name(format!("diameter-acceptor-{}", proto.as_str()))
                         .spawn(move || {
-                            for s in l.incoming().flatten() {
+                            for s in sip_core::net::accepted(l.incoming()) {
                                 if me.inbound.fetch_add(1, Ordering::AcqRel) >= MAX_INBOUND {
                                     me.inbound.fetch_sub(1, Ordering::AcqRel);
                                     sip_core::elog!("cdp: {MAX_INBOUND} inbound connections already open; refusing another");
@@ -606,11 +612,13 @@ impl Peers {
                                 let _ = Self::write(&c.writer, &dwr);
                             }
                             watchdog::Action::Suspect => sip_core::elog!("cdp: peer {} is not answering; routing around it", c.name),
-                            // Off the pick list now; the reader's own
-                            // timeout (the same silence) closes the socket.
+                            // Off the pick list, and closed without the
+                            // writer's lock: the reader ends, and the
+                            // connector dials again.
                             watchdog::Action::Close => {
                                 sip_core::elog!("cdp: peer {} is down; closing", c.name);
                                 lock(&me.conns).retain(|x| !Arc::ptr_eq(x, &c));
+                                wire::close(&c.closer);
                             }
                         }
                     }
@@ -1553,6 +1561,7 @@ mod tests {
     /// An open connection to `name` (realm "t") over `sock`, registered in
     /// `p`; returns it and its reading half.
     fn open_conn(p: &Peers, name: &str, sock: TcpStream) -> (Arc<Conn>, Reader) {
+        let closer = sock.try_clone().unwrap();
         let (rd, w) = wire::split(sock, None).unwrap();
         let c = Arc::new(Conn {
             name: name.into(),
@@ -1560,6 +1569,7 @@ mod tests {
             origin_host: name.into(),
             proto: Proto::Tcp,
             writer: Arc::new(w),
+            closer,
             watchdog: Mutex::new(Watchdog::new(Duration::from_secs(30), Instant::now())),
             last_selected: Mutex::new(None),
         });

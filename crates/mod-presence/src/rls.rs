@@ -109,6 +109,8 @@ impl Rls {
     }
 
     fn notify(&self, s: &SubRef, state: &str) {
+        let turn = lock(s).sending.clone();
+        let _turn = lock(&turn);
         let (list, event, version) = {
             let g = lock(s);
             (g.pres_uri.clone(), g.event.split(';').next().unwrap_or("presence").to_string(), g.version.saturating_add(1))

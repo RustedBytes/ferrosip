@@ -49,6 +49,20 @@ impl Default for RegistrarScscf {
     }
 }
 
+impl SavePlan {
+    /// Make the REGISTER's changes to `rec`. A contact a later REGISTER of
+    /// the same phone changed already stays as it is (RFC 3261 §10.3).
+    fn apply(&self, rec: &mut ImpuRecord) {
+        let newer = |c: &ScContact| c.callid == self.callid && c.cseq > self.cseq;
+        rec.contacts.retain(|c| newer(c) || !(self.gone.contains(&c.uri) || self.add.iter().any(|a| a.uri == c.uri)));
+        for a in &self.add {
+            if !rec.contacts.iter().any(|c| c.uri == a.uri) {
+                rec.contacts.push(a.clone());
+            }
+        }
+    }
+}
+
 impl RegistrarScscf {
     pub(super) fn sar_msg(&self, peers: &Peers, impi: &str, impu: &str, kind: u32) -> Msg {
         let mut sar = self.cx.base(peers, CMD_SAR);
@@ -100,25 +114,20 @@ impl RegistrarScscf {
                 updates.push((s(c.uri), if e == 0 { 0 } else { e.max(min).min(max) }));
             }
         }
-        let mut rec = ul.get(&impu).unwrap_or_else(|| ImpuRecord { impu: impu.clone(), impi: impi.clone(), ..Default::default() });
-        let before = rec.clone();
+        let mut rec = ul.get(&impu).unwrap_or_default();
         let t = unix_secs();
-        if star {
-            rec.contacts.clear();
-        }
-        for (uri, e) in &updates {
-            rec.contacts.retain(|c| &c.uri != uri);
-            if *e > 0 {
-                rec.contacts.push(ScContact {
-                    uri: uri.clone(),
-                    expires_at: t.saturating_add(*e),
-                    received: ctx.src,
-                    path: path.clone(),
-                    callid: callid.clone(),
-                    cseq,
-                });
+        let mut gone: Vec<String> = if star { rec.contacts.iter().map(|c| c.uri.clone()).collect() } else { vec![] };
+        let mut add: Vec<ScContact> = Vec::new();
+        for (uri, e) in updates {
+            add.retain(|c| c.uri != uri);
+            if e > 0 {
+                add.push(ScContact { uri, expires_at: t.saturating_add(e), received: ctx.src, path: path.clone(), callid: callid.clone(), cseq });
+            } else {
+                gone.push(uri);
             }
         }
+        let mut plan = SavePlan { gone, add, callid, cseq, kind: SAT_REGISTRATION, impi, impu, path, t };
+        plan.apply(&mut rec);
         let kind = if rec.contacts.is_empty() {
             SAT_USER_DEREGISTRATION
         } else if rec.registered {
@@ -131,7 +140,7 @@ impl RegistrarScscf {
             let _ = ctx.reply(200, "OK");
             return 1;
         }
-        let plan = SavePlan { rec, before, kind, impi, impu, path, t };
+        plan.kind = kind;
         if let (Some(tm), Some(hub), Some(peers)) = (self.tm.get(), self.hub.get(), self.peers.get()) {
             let (me, me2, p, plan2) = (self.clone(), self.clone(), peers.clone(), plan.clone());
             let sar = self.sar_msg(peers, &plan.impi, &plan.impu, kind);
@@ -158,7 +167,6 @@ impl RegistrarScscf {
     /// The SAA → usrloc, NOTIFYs and the reply.
     pub(super) fn save_answer(&self, res: Result<Msg, DiameterError>, ctx: &mut Ctx<'_, '_>, plan: SavePlan) -> i32 {
         let Some(ul) = self.ul.get() else { return -1 };
-        let SavePlan { mut rec, before, kind, impi, impu, path, t } = plan;
         let saa = match res {
             Ok(a) => a,
             // Kamailio's ims_registrar_scscf answers a SAR it couldn't send
@@ -181,26 +189,36 @@ impl RegistrarScscf {
             let _ = ctx.reply(500, "SAR failed");
             return CSCF_RETURN_ERROR;
         }
-        if let Some(ud) = saa.get(USER_DATA, V) {
+        let profile = saa.get(USER_DATA, V).and_then(|ud| {
             let xml = ud.as_str();
-            match subscription::parse(&xml) {
-                Ok(sub) => {
-                    rec.sub = sub;
-                    rec.user_data = xml;
-                }
-                Err(e) => sip_core::log::log(sip_core::log::L_ERR, &format!("ims_registrar_scscf: User-Data: {e}")),
+            subscription::parse(&xml)
+                .map(|sub| (sub, xml))
+                .map_err(|e| sip_core::log::log(sip_core::log::L_ERR, &format!("ims_registrar_scscf: User-Data: {e}")))
+                .ok()
+        });
+        // Applied to the record as it is now, not as it was before the SAR.
+        let (before, rec, removed) = ul.update(&plan.impu, |cur| {
+            let before = cur.unwrap_or_else(|| ImpuRecord { impu: plan.impu.clone(), ..Default::default() });
+            let mut rec = before.clone();
+            plan.apply(&mut rec);
+            if let Some((sub, xml)) = profile {
+                rec.sub = sub;
+                rec.user_data = xml;
             }
-        }
-        if rec.sub.public_ids.is_empty() {
-            rec.sub.public_ids.push(impu.clone());
-        }
-        rec.impi = impi;
+            if rec.sub.public_ids.is_empty() {
+                rec.sub.public_ids.push(plan.impu.clone());
+            }
+            rec.impi.clone_from(&plan.impi);
+            // A phone that registered meanwhile keeps the user registered.
+            let removed = plan.kind == SAT_USER_DEREGISTRATION && rec.contacts.is_empty();
+            rec.registered = !removed;
+            ((!removed).then(|| rec.clone()), (before, rec, removed))
+        });
+        let SavePlan { path, t, .. } = plan;
         let mut h = String::new();
-        if kind == SAT_USER_DEREGISTRATION {
-            ul.remove(&impu);
+        if removed {
             self.notify_reg(&ImpuRecord { sub: rec.sub.clone(), ..before }, &rec, RegChange::Unregistered);
         } else {
-            rec.registered = true;
             for c in &rec.contacts {
                 let _ = write!(h, "Contact: <{}>;expires={}\r\n", c.uri, c.expires_at.saturating_sub(t));
             }
@@ -210,7 +228,6 @@ impl RegistrarScscf {
             if let Some(p) = &path {
                 let _ = write!(h, "Path: {p}\r\nSupported: path\r\n");
             }
-            ul.put(rec.clone());
             self.notify_reg(&before, &rec, RegChange::Registered);
         }
         let _ = ctx.reply_with(200, "OK", h.as_bytes());

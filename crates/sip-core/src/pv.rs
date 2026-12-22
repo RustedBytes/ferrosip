@@ -587,8 +587,8 @@ pub fn apply_tr(t: &Tr, v: Val) -> Val {
         "param.count" => Val::count(s.split(';').filter(|p| !p.trim().is_empty()).count()),
         "nameaddr.uri" | "tobody.uri" => Val::str(sip_parser::uri::name_addr(s.as_bytes()).0),
         "nameaddr.name" => {
-            let name = s.split_once('<').map_or("", |(name, _)| name);
-            Val::Str(name.trim().trim_matches('"').to_string())
+            let name = String::from_utf8_lossy(sip_parser::uri::raw_display_name(s.as_bytes()));
+            Val::Str(name.trim_matches('"').to_string())
         }
         "tobody.tag" => {
             let (_, params) = sip_parser::uri::name_addr(s.as_bytes());

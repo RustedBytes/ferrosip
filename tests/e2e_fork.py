@@ -8,6 +8,9 @@ Run from the repo root after `cargo build --release`.
 """
 import os, socket, subprocess, sys, threading, time
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from harness import UaSocket  # noqa: E402
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PAR, SER = 5560, 5561
 A, B, C = 5601, 5602, 5603
@@ -49,7 +52,7 @@ def hdr(m, name):
 
 class Peer:
     def __init__(self, port):
-        self.s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.s = UaSocket()
         self.s.bind(("127.0.0.1", port))
         self.addr = None
 

@@ -65,7 +65,22 @@ impl Txn {
         self.final_sent = true;
         self.local_reply_upstream(r.clone(), io);
         self.last_reply = Some(r);
-        io.push(Io::Timer(wait, TimerKind::Wait, self.timer_key()));
+        self.keep_final(code, wait, io);
+    }
+
+    /// The transaction has its final reply: how long it stays. A negative
+    /// final to an INVITE over UDP is sent again until the ACK, for up to
+    /// 64·T1 (RFC 3261 §17.2.1, timers G and H): after our 100 the caller
+    /// doesn't retransmit, so a lost final would leave it waiting.
+    pub(crate) fn keep_final(&mut self, code: u16, wait: u64, io: &mut Vec<Io>) {
+        let key = self.timer_key();
+        if self.method == Method::Invite && !self.local && code >= 300 && self.upstream.proto == Proto::Udp {
+            self.rpl_rt = self.t1.max(1);
+            io.push(Io::Timer(self.rpl_rt, TimerKind::ReplyRetransmit, key.clone()));
+            io.push(Io::Timer(wait.max(self.t1.saturating_mul(64)), TimerKind::Wait, key));
+        } else {
+            io.push(Io::Timer(wait, TimerKind::Wait, key));
+        }
     }
 
     /// CANCEL branch `i` (RFC 3261 §9.1): a client transaction of its own,
@@ -168,7 +183,7 @@ impl Txn {
     pub(crate) fn start_branch(&mut self, i: usize, io: &mut Vec<Io>) {
         let Some(b) = self.branches.get_mut(i) else { return };
         b.state = BState::Calling;
-        io.push(send_io(b.dst, b.req_out.clone()));
+        io.push(Io::Start(b.dst, b.req_out.clone(), b.id.clone(), self.skey.clone()));
         if b.dst.proto == Proto::Udp {
             io.push(Io::Timer(self.t1, TimerKind::Retransmit, b.id.clone()));
         }
@@ -293,8 +308,9 @@ impl Txn {
             }
             self.reply_upstream(reply.clone(), true, io);
         }
+        let code = code_of(&reply);
         self.last_reply = Some(reply);
-        io.push(Io::Timer(wait, TimerKind::Wait, self.timer_key()));
+        self.keep_final(code, wait, io);
     }
 
     /// Index of the best final response (RFC 3261 §16.7 step 6); real

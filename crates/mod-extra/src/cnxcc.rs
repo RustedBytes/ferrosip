@@ -33,6 +33,26 @@ enum Limit {
     Channels { max: usize },
 }
 
+/// A customer may have one limit of each kind, counted apart.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Kind {
+    Money,
+    Time,
+    Channels,
+}
+
+const KINDS: [Kind; 3] = [Kind::Money, Kind::Time, Kind::Channels];
+
+impl Limit {
+    fn kind(&self) -> Kind {
+        match self {
+            Limit::Money { .. } => Kind::Money,
+            Limit::Time { .. } => Kind::Time,
+            Limit::Channels { .. } => Kind::Channels,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 struct Call {
     callid: String,
@@ -87,7 +107,7 @@ impl Client {
 
 #[derive(Default)]
 pub struct Cnxcc {
-    clients: Mutex<HashMap<String, Client>>,
+    clients: Mutex<HashMap<(String, Kind), Client>>,
     dlg: OnceLock<Arc<Dialog>>,
 }
 
@@ -100,14 +120,17 @@ impl Cnxcc {
     fn add(&self, ctx: &mut Ctx<'_, '_>, customer: String, limit: Limit) -> i32 {
         let Some(cid) = callid(ctx) else { return -1 };
         let mut cl = lock(&self.clients);
-        let c = cl.entry(customer).or_insert_with(|| Client { limit: limit.clone(), calls: vec![], spent: 0.0 });
+        let c = cl.entry((customer.clone(), limit.kind())).or_insert_with(|| Client { limit: limit.clone(), calls: vec![], spent: 0.0 });
         c.limit = limit;
-        if let Limit::Channels { max } = c.limit
-            && c.calls.len() >= max
-        {
-            return -1;
-        }
-        if c.exhausted() {
+        // The call itself doesn't count (the script may ask twice).
+        let full = matches!(c.limit, Limit::Channels { max } if c.calls.iter().filter(|x| x.callid != cid).count() >= max);
+        if full || c.exhausted() {
+            // Refused: it doesn't count against the customer's other limits.
+            for k in KINDS {
+                if let Some(c) = cl.get_mut(&(customer.clone(), k)) {
+                    c.calls.retain(|x| x.callid != cid || x.started.is_some());
+                }
+            }
             return -1;
         }
         if !c.calls.iter().any(|x| x.callid == cid) {
@@ -135,6 +158,18 @@ impl Cnxcc {
                 _ => {}
             }
         }
+        // Without calls a channel limit has nothing to remember.
+        cl.retain(|(_, k), c| *k != Kind::Channels || !c.calls.is_empty());
+    }
+
+    /// The Call-IDs of a customer's calls, under any limit.
+    fn calls_of(&self, customer: &str) -> Vec<String> {
+        let cl = lock(&self.clients);
+        let mut v: Vec<String> =
+            KINDS.iter().filter_map(|k| cl.get(&(customer.to_string(), *k))).flat_map(|c| c.calls.iter().map(|x| x.callid.clone())).collect();
+        v.sort();
+        v.dedup();
+        v
     }
 
     fn kill(&self, callids: Vec<String>) {
@@ -150,7 +185,7 @@ impl Cnxcc {
             let cl = lock(&self.clients);
             cl.iter()
                 .filter(|(_, c)| c.exhausted() && c.calls.iter().any(|x| x.started.is_some()))
-                .flat_map(|(name, c)| {
+                .flat_map(|((name, _), c)| {
                     sip_core::log::log(sip_core::log::L_NOTICE, &format!("cnxcc: customer {name} is out of credit, ending its calls"));
                     c.calls.iter().map(|x| x.callid.clone()).collect::<Vec<_>>()
                 })
@@ -267,7 +302,7 @@ impl Module for Cnxcc {
             },
             move |ctx: &mut Ctx, (c, out): &(DynStr, PvRef)| {
                 let c = c.eval(ctx).into_owned();
-                let n = lock(&me.clients).get(&c).map_or(0, |x| x.calls.len());
+                let n = me.calls_of(&c).len();
                 rc(out.set(ctx, Val::Int(i64::try_from(n).unwrap_or(i64::MAX))).is_ok())
             },
         );
@@ -278,27 +313,37 @@ impl Module for Cnxcc {
             |a: &[Arg]| nums(a),
             move |ctx: &mut Ctx, [customer]: &[DynStr; 1]| {
                 let c = customer.eval(ctx).into_owned();
-                let ids = lock(&me.clients).get(&c).map_or_default(|x| x.calls.iter().map(|y| y.callid.clone()).collect());
-                me.kill(ids);
+                me.kill(me.calls_of(&c));
                 1
             },
         );
         let me = self.clone();
         reg.rpc.add("cnxcc.active_clients", "Customers with calls", move |_| {
-            let cl = lock(&me.clients);
-            Ok(json!(cl.iter().filter(|(_, c)| !c.calls.is_empty()).map(|(n, c)| json!({"client_id": n, "calls": c.calls.len()})).collect::<Vec<_>>()))
+            let names: std::collections::BTreeSet<String> =
+                lock(&me.clients).iter().filter(|(_, c)| !c.calls.is_empty()).map(|((n, _), _)| n.clone()).collect();
+            Ok(names.iter().map(|n| json!({"client_id": n, "calls": me.calls_of(n).len()})).collect())
         });
         let me = self.clone();
         reg.rpc.add("cnxcc.check_client", "cnxcc.check_client <customer>", move |p| {
             let n = sip_core::rpc::str_param(p, 0)?;
             let cl = lock(&me.clients);
-            let c = cl.get(&n).ok_or("no such client")?;
+            // One limit: its fields. More: those of the first, the others in `also`.
+            let mut limits = KINDS.iter().filter_map(|k| cl.get(&(n.clone(), *k))).map(|c| {
             let (kind, max) = match c.limit {
                 Limit::Money { max, .. } => ("money", max),
                 Limit::Time { max } => ("time", max as f64),
                 Limit::Channels { max } => ("channels", max as f64),
             };
-            Ok(json!({"client_id": n, "type": kind, "max": max, "consumed": c.consumed(), "calls": c.calls.iter().map(|x| json!({"call_id": x.callid, "answered": x.started.is_some()})).collect::<Vec<_>>()}))
+            json!({"client_id": n, "type": kind, "max": max, "consumed": c.consumed(), "calls": c.calls.iter().map(|x| json!({"call_id": x.callid, "answered": x.started.is_some()})).collect::<Vec<_>>()})
+            });
+            let mut first = limits.next().ok_or("no such client")?;
+            let also: Vec<_> = limits.collect();
+            if !also.is_empty()
+                && let Some(o) = first.as_object_mut()
+            {
+                o.insert("also".into(), json!(also));
+            }
+            Ok(first)
         });
         let me = self.clone();
         reg.rpc.add("cnxcc.kill_call", "cnxcc.kill_call <callid>", move |p| {
@@ -414,6 +459,10 @@ mod billing_tests {
         }
     }
 
+    fn key(customer: &str, k: Kind) -> (String, Kind) {
+        (customer.into(), k)
+    }
+
     fn change(state: &'static str, callid: &str) -> DlgChange {
         DlgChange {
             state,
@@ -432,10 +481,10 @@ mod billing_tests {
         let cc = Cnxcc::default();
         let mut c = money(100.0, 1.0, 0.5, 30, 6);
         c.calls = vec![Call { callid: "c1".into(), started: None }, Call { callid: "c2".into(), started: None }];
-        lock(&cc.clients).insert("cust".into(), c);
+        lock(&cc.clients).insert(key("cust", Kind::Money), c);
         let snapshot = |cc: &Cnxcc| {
             let cl = lock(&cc.clients);
-            let c = &cl["cust"];
+            let c = &cl[&key("cust", Kind::Money)];
             (c.calls.iter().map(|x| (x.callid.clone(), x.started.is_some())).collect::<Vec<_>>(), c.spent)
         };
         cc.on_change(&change("early", "c1"));
@@ -477,8 +526,23 @@ mod billing_tests {
         assert_eq!(add(&cc, "c2", "cust", two()), 1);
         assert_eq!(add(&cc, "c3", "cust", two()), -1);
         assert_eq!(add(&cc, "c3", "other", two()), 1, "limits are per customer");
-        assert_eq!(lock(&cc.clients)["cust"].calls.len(), 2);
+        assert_eq!(lock(&cc.clients)[&key("cust", Kind::Channels)].calls.len(), 2);
         assert_eq!(add(&cc, "c4", "none", Limit::Channels { max: 0 }), -1);
+    }
+
+    #[test]
+    fn limits_of_different_kinds_are_kept_apart() {
+        let cc = Cnxcc::default();
+        let time = || Limit::Time { max: 60 };
+        let one = || Limit::Channels { max: 1 };
+        assert_eq!((add(&cc, "c1", "cust", time()), add(&cc, "c1", "cust", one())), (1, 1));
+        assert_eq!(add(&cc, "c1", "cust", one()), 1, "the call itself is not over its limit");
+        assert!(matches!(lock(&cc.clients)[&key("cust", Kind::Time)].limit, Limit::Time { max: 60 }));
+        assert_eq!((add(&cc, "c2", "cust", time()), add(&cc, "c2", "cust", one())), (1, -1));
+        assert_eq!(cc.calls_of("cust"), ["c1"], "a refused call counts nowhere");
+        cc.on_change(&change("terminated", "c1"));
+        assert!(!lock(&cc.clients).contains_key(&key("cust", Kind::Channels)));
+        assert_eq!(add(&cc, "c2", "cust", one()), 1);
     }
 
     #[test]
@@ -487,7 +551,7 @@ mod billing_tests {
         let lim = || Limit::Channels { max: 5 };
         assert_eq!(add(&cc, "c1", "cust", lim()), 1);
         assert_eq!(add(&cc, "c1", "cust", lim()), 1);
-        assert_eq!(lock(&cc.clients)["cust"].calls.len(), 1);
+        assert_eq!(lock(&cc.clients)[&key("cust", Kind::Channels)].calls.len(), 1);
     }
 
     #[test]
@@ -495,7 +559,7 @@ mod billing_tests {
         let cc = Cnxcc::default();
         assert_eq!(add(&cc, "c1", "cust", Limit::Time { max: 0 }), -1, "no time at all");
         assert_eq!(add(&cc, "c1", "rich", Limit::Time { max: 60 }), 1);
-        lock(&cc.clients).get_mut("rich").unwrap().spent = 60.0;
+        lock(&cc.clients).get_mut(&key("rich", Kind::Time)).unwrap().spent = 60.0;
         assert_eq!(add(&cc, "c2", "rich", Limit::Time { max: 60 }), -1);
         assert_eq!(add(&cc, "c2", "rich", Limit::Time { max: 61 }), 1, "the latest limit applies");
     }

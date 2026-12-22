@@ -46,7 +46,7 @@ local alias = {
   hdr = { append = "append_hf", remove = "remove_hf", is_present = "is_present_hf", insert = "insert_hf" },
 }
 KSR = {
-  info = logger(3), dbg = logger(4), notice = logger(2), warn = logger(1), err = logger(0), crit = logger(-2),
+  info = logger(2), dbg = logger(3), notice = logger(1), warn = logger(0), err = logger(-1), crit = logger(-3),
   x = { exit = function() error("__ksr_exit__", 0) end, drop = function() error("__ksr_drop__", 0) end },
   pv = {
     get = function(n) return __ksr_pv_get(n) end,
@@ -86,8 +86,21 @@ struct State {
     pvs: HashMap<String, Option<PvRef>>,
 }
 
+/// Most entries of a worker's fixup and pseudo-variable caches: their keys
+/// hold argument values, which may come from messages.
+const MAX_CACHED: usize = 1024;
+
+/// Make room for one more entry.
+fn bound<V>(m: &mut HashMap<String, V>) {
+    if m.len() >= MAX_CACHED {
+        m.clear();
+    }
+}
+
 thread_local! {
-    static STATE: RefCell<Option<State>> = const { RefCell::new(None) };
+    /// This worker's idle states: one, or more when Lua code called a
+    /// function that ran a route that called Lua again.
+    static STATES: RefCell<Vec<State>> = const { RefCell::new(Vec::new()) };
 }
 
 /// Why a Lua call ended.
@@ -121,19 +134,22 @@ fn lua_to_val(v: &Value) -> Val {
 
 impl AppLua {
     /// A Lua state running `code` (path, source).
-    fn state_with(&self, code: Option<&(String, Arc<str>)>) -> Result<State, String> {
+    fn state_with(&self, code: Option<&(String, Arc<str>)>, generation: u64) -> Result<State, String> {
         let lua = Lua::new();
         lua.load(PRELUDE).exec().map_err(|e| format!("app_lua prelude: {e}"))?;
         if let Some((path, src)) = code {
             lua.load(&**src).set_name(path.as_str()).exec().map_err(|e| format!("app_lua {path}: {e}"))?;
         }
-        Ok(State { lua, generation: self.generation.load(Ordering::Relaxed), fixups: HashMap::new(), pvs: HashMap::new() })
+        Ok(State { lua, generation, fixups: HashMap::new(), pvs: HashMap::new() })
     }
 
     /// A state for this worker, from the checked copy of the script.
     fn new_state(&self) -> Result<State, String> {
+        // The generation first: a reload in between makes this state look
+        // old, not new.
+        let generation = self.generation.load(Ordering::Acquire);
         let code = lock(&self.code).clone();
-        self.state_with(code.as_ref())
+        self.state_with(code.as_ref(), generation)
     }
 
     /// Read and check the script file; on success it becomes what workers run.
@@ -141,130 +157,136 @@ impl AppLua {
         let Some(path) = lock(&self.load).clone() else { return Ok(()) };
         let src = std::fs::read_to_string(&path).map_err(|e| format!("app_lua {path}: {e}"))?;
         let code = (path, Arc::<str>::from(src));
-        self.state_with(Some(&code))?;
+        self.state_with(Some(&code), 0)?;
         *lock(&self.code) = Some(code);
         Ok(())
     }
 
     /// Run `f` (which gets the Lua state) with the KSR bridge bound to `ctx`.
     fn with_ctx(&self, ctx: &mut Ctx<'_, '_>, f: impl FnOnce(&Lua) -> mlua::Result<MultiValue>) -> End {
+        // Taken out while it runs: `f` may end up here again.
+        let idle = STATES.with(|s| s.borrow_mut().pop()).filter(|s| s.generation == self.generation.load(Ordering::Acquire));
+        let mut state = match idle.map_or_else(|| self.new_state(), Ok) {
+            Ok(s) => s,
+            Err(e) => {
+                sip_core::log::log(sip_core::log::L_ERR, &e);
+                return End::Ret(-1);
+            }
+        };
+        let end = self.run_state(&mut state, ctx, f);
+        STATES.with(|s| s.borrow_mut().push(state));
+        end
+    }
+
+    fn run_state(&self, state: &mut State, ctx: &mut Ctx<'_, '_>, f: impl FnOnce(&Lua) -> mlua::Result<MultiValue>) -> End {
         let runner = self.hub.get().and_then(|h| h.runner()).cloned();
-        STATE.with(|st| {
-            let mut st = st.borrow_mut();
-            let stale = st.as_ref().is_none_or(|s| s.generation != self.generation.load(Ordering::Relaxed));
-            let state = match &mut *st {
-                Some(s) if !stale => s,
-                _ => match self.new_state() {
-                    Ok(s) => st.insert(s),
-                    Err(e) => {
-                        sip_core::log::log(sip_core::log::L_ERR, &e);
-                        return End::Ret(-1);
-                    }
-                },
-            };
-            let (lua, fixups_cell, pvs_cell) = (&state.lua, RefCell::new(&mut state.fixups), RefCell::new(&mut state.pvs));
-            let (fixups, pvs) = (&fixups_cell, &pvs_cell);
-            let ctx_cell = RefCell::new(ctx);
-            let ctx = &ctx_cell;
-            let Some(runner) = runner else { return End::Ret(-1) };
-            let runner = &runner;
-            let table = runner.pv_table();
-            let pvref = |name: &str| -> Option<PvRef> {
-                let mut c = pvs.borrow_mut();
-                c.entry(name.to_string()).or_insert_with(|| table.and_then(|t| parse_pv(name, t).ok())).clone()
-            };
-            let pvref = &pvref;
-            let res = lua.scope(|scope| {
-                let g = lua.globals();
-                g.set(
-                    "__ksr_log",
-                    scope.create_function(|_, (lvl, msg): (i32, String)| {
-                        sip_core::log::log(lvl, &msg);
-                        Ok(())
-                    })?,
-                )?;
-                g.set(
-                    "__ksr_pv_get",
-                    scope.create_function(move |lua, name: String| {
-                        let Some(pv) = pvref(&name) else { return Ok(Value::Nil) };
-                        let v = pv.get(&mut ctx.borrow_mut());
-                        Ok(match v {
-                            Val::Null => Value::Nil,
-                            Val::Int(i) => Value::Integer(i),
-                            Val::Str(s) => Value::String(lua.create_string(&s)?),
-                        })
-                    })?,
-                )?;
-                g.set(
-                    "__ksr_pv_set",
-                    scope.create_function(move |_, (name, v): (String, Value)| {
-                        let Some(pv) = pvref(&name) else { return Ok(-1) };
-                        Ok(if pv.set(&mut ctx.borrow_mut(), lua_to_val(&v)).is_ok() { 1 } else { -1 })
-                    })?,
-                )?;
-                g.set(
-                    "__ksr_call",
-                    scope.create_function(move |_, args: MultiValue| {
-                        let mut it = args.into_iter();
-                        let Some(Value::String(fname)) = it.next() else { return Err(mlua::Error::RuntimeError("KSR: missing function name".into())) };
-                        let fname = fname.to_string_lossy();
-                        let Some(ex) = runner.export(&fname) else { return Err(mlua::Error::RuntimeError(format!("KSR: no function {fname}"))) };
-                        let rest: Vec<Value> = it.collect();
-                        let key = fixup_key(&fname, &rest);
-                        let fixed = {
-                            let mut c = fixups.borrow_mut();
-                            if let Some(f) = c.get(&key) {
-                                f.clone()
-                            } else {
-                                let mut args = Vec::with_capacity(rest.len());
-                                for v in &rest {
-                                    args.push(match v {
-                                        Value::Integer(i) => Arg::Int(*i),
-                                        Value::Number(n) => Arg::Int(num_to_int(*n)),
-                                        Value::Boolean(b) => Arg::Int(i64::from(*b)),
-                                        Value::String(s) => {
-                                            let s = s.to_string_lossy();
-                                            match table.filter(|_| s.contains('$')).map(|t| parse_fmt(&s, t)) {
-                                                Some(Ok(f)) => Arg::Fmt(Arc::new(f)),
-                                                _ => Arg::Str(s),
-                                            }
+        let (lua, fixups_cell, pvs_cell) = (&state.lua, RefCell::new(&mut state.fixups), RefCell::new(&mut state.pvs));
+        let (fixups, pvs) = (&fixups_cell, &pvs_cell);
+        let ctx_cell = RefCell::new(ctx);
+        let ctx = &ctx_cell;
+        let Some(runner) = runner else { return End::Ret(-1) };
+        let runner = &runner;
+        let table = runner.pv_table();
+        let pvref = |name: &str| -> Option<PvRef> {
+            let mut c = pvs.borrow_mut();
+            if let Some(p) = c.get(name) {
+                return p.clone();
+            }
+            bound(&mut c);
+            c.entry(name.to_string()).or_insert_with(|| table.and_then(|t| parse_pv(name, t).ok())).clone()
+        };
+        let pvref = &pvref;
+        let res = lua.scope(|scope| {
+            let g = lua.globals();
+            g.set(
+                "__ksr_log",
+                scope.create_function(|_, (lvl, msg): (i32, String)| {
+                    sip_core::log::log(lvl, &msg);
+                    Ok(())
+                })?,
+            )?;
+            g.set(
+                "__ksr_pv_get",
+                scope.create_function(move |lua, name: String| {
+                    let Some(pv) = pvref(&name) else { return Ok(Value::Nil) };
+                    let v = pv.get(&mut ctx.borrow_mut());
+                    Ok(match v {
+                        Val::Null => Value::Nil,
+                        Val::Int(i) => Value::Integer(i),
+                        Val::Str(s) => Value::String(lua.create_string(&s)?),
+                    })
+                })?,
+            )?;
+            g.set(
+                "__ksr_pv_set",
+                scope.create_function(move |_, (name, v): (String, Value)| {
+                    let Some(pv) = pvref(&name) else { return Ok(-1) };
+                    Ok(if pv.set(&mut ctx.borrow_mut(), lua_to_val(&v)).is_ok() { 1 } else { -1 })
+                })?,
+            )?;
+            g.set(
+                "__ksr_call",
+                scope.create_function(move |_, args: MultiValue| {
+                    let mut it = args.into_iter();
+                    let Some(Value::String(fname)) = it.next() else { return Err(mlua::Error::RuntimeError("KSR: missing function name".into())) };
+                    let fname = fname.to_string_lossy();
+                    let Some(ex) = runner.export(&fname) else { return Err(mlua::Error::RuntimeError(format!("KSR: no function {fname}"))) };
+                    let rest: Vec<Value> = it.collect();
+                    let key = fixup_key(&fname, &rest);
+                    let fixed = {
+                        let mut c = fixups.borrow_mut();
+                        if let Some(f) = c.get(&key) {
+                            f.clone()
+                        } else {
+                            let mut args = Vec::with_capacity(rest.len());
+                            for v in &rest {
+                                args.push(match v {
+                                    Value::Integer(i) => Arg::Int(*i),
+                                    Value::Number(n) => Arg::Int(num_to_int(*n)),
+                                    Value::Boolean(b) => Arg::Int(i64::from(*b)),
+                                    Value::String(s) => {
+                                        let s = s.to_string_lossy();
+                                        match table.filter(|_| s.contains('$')).map(|t| parse_fmt(&s, t)) {
+                                            Some(Ok(f)) => Arg::Fmt(Arc::new(f)),
+                                            _ => Arg::Str(s),
                                         }
-                                        _ => Arg::Str(String::new()),
-                                    });
-                                }
-                                let f: Arc<Fixed> = Arc::new((ex.fixup)(&args).map_err(|e| mlua::Error::RuntimeError(format!("KSR.{fname}: {e}")))?);
-                                c.insert(key, f.clone());
-                                f
+                                    }
+                                    _ => Arg::Str(String::new()),
+                                });
                             }
-                        };
-                        let rc = (ex.func)(&mut ctx.borrow_mut(), &**fixed);
-                        ctx.borrow_mut().rc = rc;
-                        if rc == 0 {
-                            return Err(mlua::Error::RuntimeError("__ksr_exit__".into()));
+                            let f: Arc<Fixed> = Arc::new((ex.fixup)(&args).map_err(|e| mlua::Error::RuntimeError(format!("KSR.{fname}: {e}")))?);
+                            bound(&mut c);
+                            c.insert(key, f.clone());
+                            f
                         }
-                        Ok(rc)
-                    })?,
-                )?;
-                f(lua)
-            });
-            match res {
-                Ok(v) => End::Ret(match v.into_iter().next() {
-                    Some(Value::Integer(i)) => ret_code(i),
-                    Some(Value::Number(n)) => ret_code(num_to_int(n)),
-                    Some(Value::Boolean(false)) => -1,
-                    _ => 1,
-                }),
-                Err(e) => {
-                    let msg = e.to_string();
-                    if msg.contains("__ksr_exit__") || msg.contains("__ksr_drop__") {
-                        End::Exit
-                    } else {
-                        sip_core::log::log(sip_core::log::L_ERR, &format!("app_lua: {msg}"));
-                        End::Ret(-1)
+                    };
+                    let rc = (ex.func)(&mut ctx.borrow_mut(), &**fixed);
+                    ctx.borrow_mut().rc = rc;
+                    if rc == 0 {
+                        return Err(mlua::Error::RuntimeError("__ksr_exit__".into()));
                     }
+                    Ok(rc)
+                })?,
+            )?;
+            f(lua)
+        });
+        match res {
+            Ok(v) => End::Ret(match v.into_iter().next() {
+                Some(Value::Integer(i)) => ret_code(i),
+                Some(Value::Number(n)) => ret_code(num_to_int(n)),
+                Some(Value::Boolean(false)) => -1,
+                _ => 1,
+            }),
+            Err(e) => {
+                let msg = e.to_string();
+                if msg.contains("__ksr_exit__") || msg.contains("__ksr_drop__") {
+                    End::Exit
+                } else {
+                    sip_core::log::log(sip_core::log::L_ERR, &format!("app_lua: {msg}"));
+                    End::Ret(-1)
                 }
             }
-        })
+        }
     }
 
     fn rc(e: End) -> i32 {
@@ -386,7 +408,7 @@ impl Module for AppLua {
             // A broken script is refused and the workers keep the old one.
             me.load_file()?;
             // The new generation (fetch_add wraps; so does this).
-            Ok(json!(me.generation.fetch_add(1, Ordering::Relaxed).wrapping_add(1)))
+            Ok(json!(me.generation.fetch_add(1, Ordering::AcqRel).wrapping_add(1)))
         });
         Ok(())
     }

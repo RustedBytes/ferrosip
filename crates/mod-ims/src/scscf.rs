@@ -66,6 +66,8 @@ pub struct ImpuRecord {
 pub struct UsrlocScscf {
     /// Primary IMPU → record; every IMPU of the implicit set → primary.
     records: Mutex<std::collections::HashMap<String, ImpuRecord>>,
+    /// Held while a record is read, changed and written back (`update`).
+    changing: Mutex<()>,
     alias: Mutex<std::collections::HashMap<String, String>>,
     db_url: Mutex<Option<String>>,
     /// 0 memory only; else write-through to `impu` / `contact`.
@@ -248,11 +250,17 @@ pub struct RegistrarScscf {
     hub: OnceLock<Arc<sip_core::RouteHub>>,
 }
 
-/// What `save` read from the REGISTER, for when the SAA comes.
+/// What `save` read from the REGISTER, for when the SAA comes. It holds
+/// the changes only: the record may be another one by then (a second phone
+/// of the user registering meanwhile).
 #[derive(Clone)]
 struct SavePlan {
-    rec: ImpuRecord,
-    before: ImpuRecord,
+    /// Contacts this REGISTER removes.
+    gone: Vec<String>,
+    /// Contacts it adds or refreshes.
+    add: Vec<ScContact>,
+    callid: String,
+    cseq: u32,
     kind: u32,
     impi: String,
     impu: String,

@@ -26,6 +26,7 @@ use sip_core::serde_json::{Value, json};
 use sip_core::sync::lock;
 use sip_core::{Arg, Ctx, Dest, Module, Outbound, Proto, Registry};
 use sip_parser::{HdrFlags, HdrKind};
+use sip_ua::runtime::{ResolveThread, SystemResolver};
 use sip_ua::{UaConfig, UaEngine, UaLegId};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -128,6 +129,7 @@ pub struct Inner {
     core: Mutex<Option<Core>>,
     calls: Calls,
     net: OnceLock<Arc<dyn Outbound>>,
+    dns: OnceLock<ResolveThread>,
     start: Instant,
     next_id: AtomicU64,
 }
@@ -163,9 +165,13 @@ impl Inner {
             }
             while let Some(r) = core.engine.poll_resolve() {
                 busy = true;
-                let v: Vec<Dest> = sip_core::dns::resolver().resolve_uri(&r.host, r.port, r.proto, r.secure).into_iter().collect();
-                let res = if v.is_empty() { Err(format!("{}: no address", r.host)) } else { Ok(v) };
-                core.engine.resolved(r.id, res, now);
+                // On its own thread: the core is locked here. The answer
+                // comes back through `resolved`.
+                let id = r.id;
+                let queued = self.dns.get().ok_or_else(|| "no resolver".to_string()).and_then(|d| d.submit(r));
+                if let Err(e) = queued {
+                    core.engine.resolved(id, Err(e), now);
+                }
             }
             while let Some(env) = core.engine.poll_event() {
                 busy = true;
@@ -175,6 +181,13 @@ impl Inner {
                 return;
             }
         }
+    }
+
+    fn resolved(&self, id: u64, res: Result<Vec<Dest>, String>) {
+        let _ = self.with(|core, _, now| {
+            core.engine.resolved(id, res, now);
+            Ok(())
+        });
     }
 
     /// A message of one of our legs.
@@ -311,8 +324,15 @@ impl Module for B2bua {
 
     fn register(self: Arc<Self>, reg: &mut Registry) -> Result<(), String> {
         let cfg = std::mem::take(&mut *lock(&self.cfg));
-        let inner =
-            Arc::new(Inner { cfg, core: Mutex::new(None), calls: Calls::default(), net: OnceLock::new(), start: Instant::now(), next_id: AtomicU64::new(1) });
+        let inner = Arc::new(Inner {
+            cfg,
+            core: Mutex::new(None),
+            calls: Calls::default(),
+            net: OnceLock::new(),
+            dns: OnceLock::new(),
+            start: Instant::now(),
+            next_id: AtomicU64::new(1),
+        });
         let _ = self.inner.set(inner.clone());
         let i = inner.clone();
         reg.rpc.add(
@@ -358,6 +378,13 @@ impl Module for B2bua {
         };
         *lock(&inner.core) = Some(Core { engine: UaEngine::new(cfg), bridges: HashMap::new(), legs: HashMap::new() });
         let _ = inner.net.set(net);
+        let weak = Arc::downgrade(&inner);
+        let done = move |id, res| {
+            if let Some(i) = weak.upgrade() {
+                i.resolved(id, res);
+            }
+        };
+        let _ = inner.dns.set(ResolveThread::spawn("b2bua-dns", SystemResolver, done).map_err(|e| format!("cannot start the b2bua-dns thread: {e}"))?);
         std::thread::Builder::new()
             .name("b2bua".into())
             .spawn(move || {

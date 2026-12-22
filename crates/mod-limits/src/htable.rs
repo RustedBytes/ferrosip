@@ -263,10 +263,18 @@ impl Htable {
 
     fn store_db(&self, t: &Table) -> Result<usize, String> {
         let (Some(dbt), Some(url)) = (&t.dbtable, lock(&self.db_url).clone()) else { return Err(format!("htable {}: no dbtable/db_url", t.name)) };
-        let db = sip_db::connect(&url)?;
-        db.delete(dbt, &[])?;
+        // Cleared before the items are read: a change made meanwhile is
+        // either among them or marks the table again.
+        t.dirty.store(false, Ordering::Relaxed);
         let items = t.items();
-        for (k, i) in &items {
+        Self::write_rows(&url, dbt, &items).inspect_err(|_| t.dirty.store(true, Ordering::Relaxed))?;
+        Ok(items.len())
+    }
+
+    fn write_rows(url: &str, dbt: &str, items: &[(String, Item)]) -> Result<(), String> {
+        let db = sip_db::connect(url)?;
+        db.delete(dbt, &[])?;
+        for (k, i) in items {
             let (vt, v) = match &i.val {
                 Val::Int(n) => (1, n.to_string()),
                 v => (0, v.as_str().into_owned()),
@@ -277,8 +285,19 @@ impl Htable {
                 &[DbVal::Str(k.clone()), DbVal::Int(0), DbVal::Int(vt), DbVal::Str(v), DbVal::Int(i64::try_from(i.expires).unwrap_or(i64::MAX))],
             )?;
         }
-        t.dirty.store(false, Ordering::Relaxed);
-        Ok(items.len())
+        Ok(())
+    }
+
+    /// Write the changed dbmode=1 tables to the database.
+    fn store_dirty(&self) {
+        for t in self.tables.get().into_iter().flat_map(|t| t.values()) {
+            if t.dbmode == 1
+                && t.dirty.load(Ordering::Relaxed)
+                && let Err(e) = self.store_db(t)
+            {
+                sip_core::log::log(sip_core::log::L_ERR, &format!("htable: {e}"));
+            }
+        }
     }
 
     /// Sweep expired items (raising `htable:expired:<t>`), write back dbmode=1 tables.
@@ -303,13 +322,8 @@ impl Htable {
                     }
                 }
             }
-            if t.dbmode == 1
-                && t.dirty.load(Ordering::Relaxed)
-                && let Err(e) = self.store_db(t)
-            {
-                sip_core::log::log(sip_core::log::L_ERR, &format!("htable: {e}"));
-            }
         }
+        self.store_dirty();
     }
 
     fn lock_key(&self, k: String) {
@@ -745,6 +759,10 @@ impl Module for Htable {
             Ok(json!(v))
         });
         Ok(())
+    }
+
+    fn shutdown(&self) {
+        self.store_dirty();
     }
 
     fn spawn(self: Arc<Self>, net: Arc<dyn Outbound>) -> Result<(), String> {
@@ -1214,6 +1232,10 @@ mod module_tests {
         h.tick(&Sent::default());
         assert!(db.read("ht").contains("k:0:1:3:0"));
         assert!(!t.dirty.load(Ordering::Relaxed));
+        // A change after the last tick is written at the exit.
+        t.set("last", Val::Int(9), None);
+        h.shutdown();
+        assert!(db.read("ht").contains("last:0:1:9:0"));
 
         std::fs::remove_file(db.0.join("ht")).unwrap();
         t.set("k", Val::Int(4), None);

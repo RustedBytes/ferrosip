@@ -29,7 +29,7 @@ Run from the repo root after `cargo build --release`.
 import os, re, socket, subprocess, sys, tempfile, time, urllib.error, urllib.request
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from harness import wait_listening
+from harness import UaSocket, wait_listening
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BIN = f"{ROOT}/target/release/ferrosip"
@@ -183,7 +183,7 @@ def first_line(m):
 
 class Peer:
     def __init__(self, port):
-        self.s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.s = UaSocket()
         self.s.bind(("127.0.0.1", port))
         self.addr, self.seen = None, set()
 

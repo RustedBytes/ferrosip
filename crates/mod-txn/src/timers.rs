@@ -12,6 +12,17 @@ impl Tm {
         }
         let wait = self.wait_timer.load(Ordering::Relaxed);
         self.txns.with(&skey, |t| {
+            if let TimerKind::ReplyRetransmit = cmd.kind {
+                if t.rpl_rt > 0
+                    && let Some(r) = &t.last_reply
+                {
+                    sip_core::stats::inc(st().retransmissions);
+                    io.push(Io::Send(t.upstream, r.clone()));
+                    t.rpl_rt = t.rpl_rt.saturating_mul(2).min(t.t2).max(1);
+                    io.push(Io::Timer(t.rpl_rt, TimerKind::ReplyRetransmit, cmd.branch.clone()));
+                }
+                return;
+            }
             if t.timer_id.as_deref() == Some(&*cmd.branch) {
                 // A failure context nobody resumed: as if the route had
                 // done nothing, the best reply goes upstream.
@@ -89,7 +100,7 @@ impl Tm {
                         t.on_local_final(i, 408, "Request Timeout", wait, net, io);
                     }
                 }
-                TimerKind::Wait => {}
+                TimerKind::Wait | TimerKind::ReplyRetransmit => {}
             }
         });
     }
@@ -118,7 +129,7 @@ impl Tm {
                 let r = sip_core::panic::catch(|| {
                     let mut io = Vec::new();
                     self.on_timer(&cmd, &*net, &mut io);
-                    self.exec(io, &*net, 0, &mut |d, m| drop(net.send(d, m)), &mut |c| wheel.schedule(ms_to_ticks(c.delay_ms), c));
+                    self.exec(io, &*net, 0, &mut |d, m| net.send(d, m), &mut |c| wheel.schedule(ms_to_ticks(c.delay_ms), c));
                 });
                 if r.is_err() {
                     sip_core::elog!("tm: panic in a {:?} timer; that timer is dropped", cmd.kind);

@@ -238,6 +238,11 @@ impl<T, C> Reads<T, C> {
     }
 }
 
+/// How long a server may take to accept a connection.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long an open connection may stay silent while we wait on it.
+const IO_TIMEOUT: Duration = Duration::from_secs(20);
+
 /// Our own URL parameters: the pool size and the replicas' `host[:port]`s.
 struct Topology {
     url: String,

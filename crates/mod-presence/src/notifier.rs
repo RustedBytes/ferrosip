@@ -35,6 +35,9 @@ pub struct Sub {
     /// NOTIFY counter (dialog-info `version`).
     pub version: u32,
     pub extra: HashMap<String, String>,
+    /// Held from reading the state to sending it: a NOTIFY with a later
+    /// `CSeq` must not carry an older state.
+    pub sending: Arc<Mutex<()>>,
 }
 
 pub type SubRef = Arc<Mutex<Sub>>;
@@ -50,6 +53,9 @@ pub enum Outcome {
 
 pub struct Notifier {
     subs: ShardedMap<(String, String), SubRef>,
+    /// (resource, event package) → its subscriptions: looked up on every
+    /// state change.
+    watched: ShardedMap<(String, String), Vec<SubRef>>,
     next: AtomicU64,
     pub min_expires: AtomicU64,
     pub max_expires: AtomicU64,
@@ -62,6 +68,7 @@ impl Default for Notifier {
     fn default() -> Self {
         Self {
             subs: ShardedMap::new(64),
+            watched: ShardedMap::new(64),
             next: AtomicU64::new(1),
             min_expires: AtomicU64::new(0),
             max_expires: AtomicU64::new(3600),
@@ -108,13 +115,22 @@ impl Notifier {
     /// Unexpired subscriptions to `pres_uri` for `event` (exact, without `;id`).
     pub fn watchers(&self, pres_uri: &str, event: &str) -> Vec<SubRef> {
         let t = unix_secs();
-        self.all()
-            .into_iter()
-            .filter(|s| {
-                let g = lock(s);
-                g.expires_at > t && g.pres_uri == pres_uri && g.event.split(';').next() == Some(event)
-            })
-            .collect()
+        let subs = self.watched.get_cloned(&(pres_uri.to_string(), event.to_string())).unwrap_or_default();
+        subs.into_iter().filter(|s| lock(s).expires_at > t).collect()
+    }
+
+    fn watch_key(s: &SubRef) -> (String, String) {
+        let g = lock(s);
+        (g.pres_uri.clone(), g.event.split(';').next().unwrap_or("").trim().to_string())
+    }
+
+    /// A subscription left `subs`: out of the index too.
+    fn unwatch(&self, s: &SubRef) {
+        self.watched.alter(Self::watch_key(s), |v| {
+            let mut v = v.unwrap_or_default();
+            v.retain(|x| !Arc::ptr_eq(x, s));
+            ((!v.is_empty()).then_some(v), ())
+        });
     }
 
     /// An in-dialog SUBSCRIBE (To tag) for one of our subscriptions.
@@ -134,7 +150,7 @@ impl Notifier {
             let g = lock(s);
             (g.callid.clone(), g.to_tag.clone())
         };
-        self.subs.remove(&k);
+        self.remove_key(&k);
     }
 
     /// Handle a SUBSCRIBE for one of `events`; answers it. `pres_uri`
@@ -237,6 +253,7 @@ impl Notifier {
             remote_cseq,
             version: 0,
             extra: HashMap::new(),
+            sending: Arc::default(),
         }));
         let (code, reason) = if pending { (202, "Accepted") } else { (200, "OK") };
         let _ = ctx.reply_with(code, reason, format!("Expires: {expires}\r\nContact: <{our_contact}>\r\n").as_bytes());
@@ -244,7 +261,15 @@ impl Notifier {
             // A fetch: one NOTIFY, no subscription kept.
             return Ok(Outcome::Ended(sub));
         }
-        self.subs.insert((callid, to_tag), sub.clone());
+        self.watched.alter(Self::watch_key(&sub), |v| {
+            let mut v = v.unwrap_or_default();
+            v.push(sub.clone());
+            (Some(v), ())
+        });
+        // A repeated SUBSCRIBE replaces the subscription it made before.
+        if let Some(old) = self.subs.insert((callid, to_tag), sub.clone()) {
+            self.unwatch(&old);
+        }
         Ok(Outcome::New(sub))
     }
 
@@ -317,11 +342,16 @@ impl Notifier {
             }
             keep
         });
+        for s in &gone {
+            self.unwatch(s);
+        }
         gone
     }
 
     pub fn remove_key(&self, k: &(String, String)) {
-        self.subs.remove(k);
+        if let Some(s) = self.subs.remove(k) {
+            self.unwatch(&s);
+        }
     }
 }
 
@@ -361,6 +391,17 @@ mod tests {
         assert!(r.contains(&format!("tag={}", g.to_tag)), "{r}");
         assert!(n.watchers("sip:pres@ex.com", "dialog").is_empty());
         assert!(n.watchers("sip:other@ex.com", "presence").is_empty());
+    }
+
+    #[test]
+    fn a_repeated_subscribe_is_one_watcher() {
+        let n = Notifier::default();
+        sub(&n, None, "Event: presence\n");
+        sub(&n, None, "Event: presence\n");
+        assert_eq!((n.all().len(), n.watchers("sip:pres@ex.com", "presence").len()), (1, 1));
+        let w = n.watchers("sip:pres@ex.com", "presence");
+        n.remove(&w[0]);
+        assert!(n.all().is_empty() && n.watched.is_empty());
     }
 
     #[test]
@@ -427,6 +468,7 @@ mod tests {
         let (k, c, _) = sub(&n, Some(&tag), "Event: presence\nExpires: 0\n");
         assert_eq!((k, c), ("ended", 200));
         assert!(n.all().is_empty(), "unsubscribed");
+        assert!(n.watched.is_empty());
     }
 
     #[test]

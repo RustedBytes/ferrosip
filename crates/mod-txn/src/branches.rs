@@ -48,7 +48,7 @@ impl Tm {
         if ok != Some(true) {
             return false;
         }
-        self.exec(io, &*net, 0, &mut |d, m| drop(net.send(d, m)), &mut |c| self.schedule_cmd(0, c));
+        self.exec(io, &*net, 0, &mut |d, m| net.send(d, m), &mut |c| self.schedule_cmd(0, c));
         true
     }
 
@@ -253,7 +253,7 @@ impl Tm {
             r.added = true;
         }
         let (net, worker) = (ctx.net, ctx.worker);
-        self.exec(io, net, worker, &mut |d, m| drop(ctx.send(d, m)), &mut |c| self.schedule_cmd(worker, c));
+        self.exec(io, net, worker, &mut |d, m| ctx.send(d, m), &mut |c| self.schedule_cmd(worker, c));
         1
     }
 }

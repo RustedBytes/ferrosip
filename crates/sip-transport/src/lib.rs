@@ -22,6 +22,7 @@ use std::io::{self, Write};
 use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::sync::Arc;
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 /// Per-thread scratch space reused for every message.
 #[derive(Default)]
@@ -217,27 +218,33 @@ pub struct Net {
     /// transport, a message to `dst` leaves from (and advertises) the one
     /// on the address the kernel routes `dst` from (Kamailio `mhomed`).
     bound: Vec<Bound>,
-    /// Destination IP → our source IP for it (kernel route lookups, cached).
-    routes: std::sync::RwLock<std::collections::HashMap<IpAddr, Option<IpAddr>>>,
+    /// Destination IP → our source IP for it and when that was looked up
+    /// (kernel route lookups, cached for `ROUTE_TTL`).
+    routes: std::sync::RwLock<std::collections::HashMap<IpAddr, (Option<IpAddr>, Instant)>>,
 }
 
 /// Most cached route lookups kept (cleared when full: rebuilt on demand).
 const ROUTE_CACHE: usize = 4096;
+/// How long a cached route lookup is used: routes change (an interface or a
+/// VPN comes up, a failover), and "no route" must not stick either.
+const ROUTE_TTL: Duration = Duration::from_secs(30);
 
 impl Net {
     /// The source address the kernel picks for `dst` (a connected UDP socket
     /// sends nothing); `None` if there is no route.
     fn source_ip(&self, dst: IpAddr) -> Option<IpAddr> {
-        if let Some(ip) = sip_core::sync::read(&self.routes).get(&dst) {
+        if let Some((ip, at)) = sip_core::sync::read(&self.routes).get(&dst)
+            && at.elapsed() < ROUTE_TTL
+        {
             return *ip;
         }
         let any: SocketAddr = if dst.is_ipv4() { ([0, 0, 0, 0], 0).into() } else { (std::net::Ipv6Addr::UNSPECIFIED, 0).into() };
         let ip = UdpSocket::bind(any).and_then(|s| s.connect((dst, 9)).and_then(|()| s.local_addr())).ok().map(|a| a.ip());
         let mut routes = sip_core::sync::write(&self.routes);
-        if routes.len() >= ROUTE_CACHE {
+        if routes.len() >= ROUTE_CACHE && !routes.contains_key(&dst) {
             routes.clear();
         }
-        routes.insert(dst, ip);
+        routes.insert(dst, (ip, Instant::now()));
         ip
     }
 
@@ -691,6 +698,20 @@ mod dispatch_error_tests {
     const OPTIONS: &[u8] = b"OPTIONS sip:a@b SIP/2.0\r\nVia: SIP/2.0/UDP 192.0.2.1;branch=z9hG4bK1\r\nFrom: <sip:a@b>;tag=1\r\nTo: <sip:a@b>\r\nCall-ID: c\r\nCSeq: 1 OPTIONS\r\nContent-Length: 0\r\n\r\n";
 
     #[test]
+    fn cached_routes_expire() {
+        let tcp = TcpService::new(TcpOpts::default(), None).unwrap();
+        let net = Net { udp: None, tcp, advertise: [None; 5], bound: Vec::new(), routes: std::sync::RwLock::default() };
+        let (lo, stale): (IpAddr, IpAddr) = ("127.0.0.1".parse().unwrap(), "192.0.2.9".parse().unwrap());
+        let put = |at| sip_core::sync::write(&net.routes).insert(lo, (Some(stale), at));
+        put(Instant::now());
+        assert_eq!(net.source_ip(lo), Some(stale), "fresh: from the cache");
+        let Some(old) = Instant::now().checked_sub(ROUTE_TTL) else { return };
+        put(old);
+        assert_eq!(net.source_ip(lo), Some(lo), "expired: looked up again");
+        assert_eq!(net.source_ip(lo), Some(lo));
+    }
+
+    #[test]
     fn a_panicking_handler_drops_only_that_message() {
         let h = Panics(0.into());
         let mut s = Scratch::default();
@@ -775,8 +796,8 @@ mod dispatch_error_tests {
         };
         let phone: SocketAddr = "100.64.0.9:5060".parse().unwrap();
         let other: SocketAddr = "198.51.100.7:5060".parse().unwrap();
-        sip_core::sync::write(&net.routes).insert(phone.ip(), Some(wan_addr.ip()));
-        sip_core::sync::write(&net.routes).insert(other.ip(), Some("192.0.2.200".parse().unwrap()));
+        sip_core::sync::write(&net.routes).insert(phone.ip(), (Some(wan_addr.ip()), Instant::now()));
+        sip_core::sync::write(&net.routes).insert(other.ip(), (Some("192.0.2.200".parse().unwrap()), Instant::now()));
         assert_eq!(net.advertise_to(Proto::Udp, phone), Some(wan_addr), "the interface facing the phone");
         assert_eq!(net.advertise_to(Proto::Udp, "127.0.0.1:5070".parse().unwrap()), Some(lo_addr), "loopback for a local peer");
         assert_eq!(net.advertise_to(Proto::Udp, other), Some(lo_addr), "no listener on the source address: the first");
@@ -806,7 +827,7 @@ mod dispatch_error_tests {
         };
         // The kernel would pick the access side for all of them.
         for ip in ["10.2.3.4", "192.0.2.5", "198.51.100.7"] {
-            sip_core::sync::write(&net.routes).insert(ip.parse().unwrap(), Some(access.ip()));
+            sip_core::sync::write(&net.routes).insert(ip.parse().unwrap(), (Some(access.ip()), Instant::now()));
         }
         assert_eq!(net.advertise_to(Proto::Udp, "10.2.3.4:5060".parse().unwrap()), Some(core), "a core network");
         assert_eq!(net.advertise_to(Proto::Udp, "192.0.2.5:5060".parse().unwrap()), Some(core), "a core trunk's address");
@@ -833,11 +854,11 @@ mod dispatch_error_tests {
             routes: std::sync::RwLock::default(),
         };
         let carrier: SocketAddr = "198.51.100.7:5060".parse().unwrap();
-        sip_core::sync::write(&net.routes).insert(carrier.ip(), Some("192.168.1.20".parse().unwrap()));
+        sip_core::sync::write(&net.routes).insert(carrier.ip(), (Some("192.168.1.20".parse().unwrap()), Instant::now()));
         assert_eq!(net.advertise_to(Proto::Tcp, carrier), Some(lo), "Via as before: the first listener");
         assert_eq!(net.local_for(Proto::Tcp, carrier), None, "no listener chosen: the kernel picks the source");
         let phone: SocketAddr = "100.64.0.9:5060".parse().unwrap();
-        sip_core::sync::write(&net.routes).insert(phone.ip(), Some(vpn.ip()));
+        sip_core::sync::write(&net.routes).insert(phone.ip(), (Some(vpn.ip()), Instant::now()));
         assert_eq!(net.local_for(Proto::Tcp, phone), Some(vpn));
     }
 

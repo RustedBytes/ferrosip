@@ -58,21 +58,41 @@ fn b64(s: &str) -> String {
     o
 }
 
-/// Perform one HTTP request (blocking). Used by `http_client` too.
-pub fn perform(url: &str, r: &HttpReq, default_timeout: Duration) -> HttpReply {
-    let started = Instant::now();
-    let elapsed = || u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-    let failed = |err: String| HttpReply { ok: false, err, ms: elapsed(), ..Default::default() };
-    let timeout = r.timeout_ms.map_or(default_timeout, Duration::from_millis);
-    // 4xx/5xx are replies like any other: the script reads $http_rs.
+/// The longest response body a script gets.
+const MAX_BODY: u64 = 10 << 20;
+
+/// One for all queries: it holds the TLS set-up (the root certificates),
+/// which takes far longer to make than a query. No connection is kept open
+/// between queries.
+static AGENT: std::sync::LazyLock<ureq::Agent> = std::sync::LazyLock::new(|| {
     // ureq is built without a bundled provider; name ring explicitly (rustls
     // deprecates the constructor in favour of aws-lc-rs, which ferrosip
     // does not ship).
     #[allow(deprecated, reason = "ferrosip stays on the ring provider; rustls deprecates it only to promote aws-lc-rs")]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let tls = ureq::tls::TlsConfig::builder().unversioned_rustls_crypto_provider(provider).build();
-    let agent: ureq::Agent =
-        ureq::Agent::config_builder().timeout_global(Some(timeout)).max_redirects(3).http_status_as_error(false).tls_config(tls).build().into();
+    // 4xx/5xx are replies like any other: the script reads $http_rs.
+    ureq::Agent::config_builder().max_redirects(3).max_idle_connections(0).http_status_as_error(false).tls_config(tls).build().into()
+});
+
+/// The query of a suspended transaction. One that ended while the query
+/// waited for a worker is not sent: with a slow server the queue would
+/// otherwise only ever do work nobody waits for.
+fn perform_for(tm: &Tm, id: &mod_txn::TxnId, url: &str, r: &HttpReq, timeout: Duration) -> HttpReply {
+    if tm.txn_pending(id) {
+        perform(url, r, timeout)
+    } else {
+        HttpReply { err: "the transaction ended before the query was sent".into(), ..Default::default() }
+    }
+}
+
+/// Perform one HTTP request (blocking). Used by `http_client` too.
+pub fn perform(url: &str, r: &HttpReq, default_timeout: Duration) -> HttpReply {
+    let started = Instant::now();
+    let elapsed = || u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let failed = |err: String| HttpReply { ok: false, err, ms: elapsed(), ..Default::default() };
+    let timeout = Some(r.timeout_ms.map_or(default_timeout, Duration::from_millis));
+    let agent = &*AGENT;
     let method = r.method.clone().unwrap_or_else(|| if r.body.is_empty() { "GET".into() } else { "POST".into() }).to_ascii_uppercase();
     let mut req = ureq::http::Request::builder().method(method.as_str()).uri(url);
     for h in &r.hdrs {
@@ -84,9 +104,11 @@ pub fn perform(url: &str, r: &HttpReq, default_timeout: Duration) -> HttpReply {
         req = req.header("Authorization", format!("Basic {}", b64(&format!("{u}:{}", r.pass.as_deref().unwrap_or("")))));
     }
     let res = if r.body.is_empty() && matches!(method.as_str(), "GET" | "HEAD" | "DELETE") {
-        req.body(()).map_err(|e| e.to_string()).and_then(|q| agent.run(q).map_err(|e| e.to_string()))
+        req.body(()).map_err(|e| e.to_string()).and_then(|q| agent.run(agent.configure_request(q).timeout_global(timeout).build()).map_err(|e| e.to_string()))
     } else {
-        req.body(r.body.as_str()).map_err(|e| e.to_string()).and_then(|q| agent.run(q).map_err(|e| e.to_string()))
+        req.body(r.body.as_str())
+            .map_err(|e| e.to_string())
+            .and_then(|q| agent.run(agent.configure_request(q).timeout_global(timeout).build()).map_err(|e| e.to_string()))
     };
     let mut resp = match res {
         Ok(resp) => resp,
@@ -96,7 +118,11 @@ pub fn perform(url: &str, r: &HttpReq, default_timeout: Duration) -> HttpReply {
     // The wire's reason phrase isn't kept by the client: the standard one.
     let reason = status.canonical_reason().unwrap_or_default().to_string();
     let headers = resp.headers().iter().filter_map(|(n, v)| v.to_str().ok().map(|v| (n.as_str().to_string(), v.to_string()))).collect();
-    let body = resp.body_mut().read_to_string().unwrap_or_default();
+    // Cut off, too long or too slow: not a reply to act on.
+    let body = match resp.body_mut().with_config().limit(MAX_BODY).lossy_utf8(true).read_to_string() {
+        Ok(b) => b,
+        Err(e) => return failed(e.to_string()),
+    };
     HttpReply { ok: true, err: String::new(), status: status.as_u16(), reason, body, headers, ms: elapsed() }
 }
 
@@ -290,7 +316,7 @@ impl Module for HttpAsync {
                     let (tm, timeout) = (tm.clone(), Duration::from_millis(me.timeout_ms.load(Ordering::Relaxed)));
                     ctx.ext.push(Box::new(sip_core::AsyncPending(Box::new(move |cont| {
                         pool.exec(move || {
-                            let reply = perform(&url, &req, timeout);
+                            let reply = perform_for(&tm, &id, &url, &req, timeout);
                             resume_with(&tm, &id, &cont, move |c| {
                                 c.ext.retain(|e| !e.is::<HttpReply>());
                                 c.ext.push(Box::new(reply));
@@ -323,7 +349,7 @@ impl Module for HttpAsync {
                 let tm = tm.clone();
                 let timeout = Duration::from_millis(me.timeout_ms.load(Ordering::Relaxed));
                 pool.exec(move || {
-                    let reply = perform(&url, &req, timeout);
+                    let reply = perform_for(&tm, &id, &url, &req, timeout);
                     resume_with(&tm, &id, &Continuation::route(idx), move |c| {
                         c.ext.retain(|e| !e.is::<HttpReply>());
                         c.ext.push(Box::new(reply));
