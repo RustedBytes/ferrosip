@@ -14,7 +14,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PX, PX2 = 6160, 6260
 CALLER, A, B = 6100, 6101, 6102
 GW1, GW2, GW3 = 6111, 6112, 6113
-NG, NG_DEAD, REGSRV = 6122, 6123, 6130
+NG, NG_DEAD, REGSRV, REGSRV2 = 6122, 6123, 6130, 6131
 SOCK = os.path.join(ROOT, "target/e2e_carrier.sock")
 SOCK2 = os.path.join(ROOT, "target/e2e_carrier2.sock")
 DB = os.path.join(ROOT, "target/e2e_carrier_db")
@@ -179,8 +179,9 @@ TABLES = {
     "missed_calls": "id(int,auto) method(string) from_tag(string) to_tag(string) callid(string) sip_code(string) sip_reason(string) time(int) src_user(string,null) dst_user(string,null)\n",
     "cdrs": "cdr_id(int,auto) sip_call_id(string) sip_from_tag(string) sip_to_tag(string) src_username(string) src_domain(string) dst_username(string) dst_domain(string) call_start_time(int) duration(int)\n",
     "uacreg": "id(int,auto) l_uuid(string) l_username(string) l_domain(string) r_username(string) r_domain(string) realm(string) auth_username(string) "
-              "auth_password(string) auth_proxy(string,null) expires(int) flags(int)\n"
-              "1:acct1:local1:x:remote1:127.0.0.1\\:6130:reg:remote1:rpw::60:0\n",
+              "auth_password(string) auth_proxy(string,null) expires(int) flags(int) contact_addr(string,null)\n"
+              "1:acct1:local1:x:remote1:127.0.0.1\\:6130:reg:remote1:rpw::60:0:\n"
+              "2:acct2:local2:x:remote1:127.0.0.1\\:6131:reg:remote1:rpw::60:0:198.51.100.1\\:5061;transport=tls\n",
 }
 
 failures = 0
@@ -337,7 +338,7 @@ def main():
         open(os.path.join(DB, t), "w").write(body)
     cfg = os.path.join(ROOT, "target/e2e_carrier.cfg")
     open(cfg, "w").write(CFG.replace("text://DB", "text://" + DB))
-    ng, regsrv = FakeRtpengine(NG), FakeRegistrar(REGSRV)
+    ng, regsrv, regsrv2 = FakeRtpengine(NG), FakeRegistrar(REGSRV), FakeRegistrar(REGSRV2)
     proxy = start(cfg, PX, SOCK)
     caller, a, b, g1, g2, g3 = Peer(CALLER), Peer(A), Peer(B), Peer(GW1), Peer(GW2), Peer(GW3)
     err = ""
@@ -502,6 +503,8 @@ def main():
         dump = ctl(SOCK, "uac.reg_dump")
         check("uac remote registration: 401 → SHA-256 digest (the server's first choice) → registered", regsrv.ok and isinstance(dump, list) and dump[0]["state"] == "Registered"
               and len(regsrv.got) == 2 and "<sip:acct1@127.0.0.1:6160>" in hdr(regsrv.got[0], "Contact"), (dump, len(regsrv.got)))
+        check("uac remote registration: a row's own contact_addr", regsrv2.ok and dump[1]["state"] == "Registered"
+              and all("<sip:acct2@198.51.100.1:5061;transport=tls>" in hdr(m, "Contact") for m in regsrv2.got), (dump, regsrv2.got))
         r = ask(msg("INVITE", "sip:acct1@127.0.0.1:6160"))
         check("uac_reg_lookup", first(r) == "SIP/2.0 200 sip:local1@x", first(r))
 
