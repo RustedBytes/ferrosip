@@ -253,7 +253,8 @@ CREATE TABLE `uacreg` (
     `auth_password` VARCHAR(255) NOT NULL,
     `auth_proxy` VARCHAR(255),
     `expires` INTEGER NOT NULL,
-    `flags` INTEGER NOT NULL
+    `flags` INTEGER NOT NULL,
+    `contact_addr` VARCHAR(255)
 );
 
 CREATE TABLE `usr_preferences` (

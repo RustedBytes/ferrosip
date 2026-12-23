@@ -422,7 +422,8 @@ empty or matches. Otherwise they come from a `credential` with that realm.
 
 - as `sip:<r_username>@<r_domain>`;
 - at `sip:<r_domain>`, through `auth_proxy` when set;
-- with Contact `sip:<l_uuid>@<reg_contact_addr>`;
+- with Contact `sip:<l_uuid>@<contact_addr>`, or `reg_contact_addr` when the
+  row has no `contact_addr`;
 - answering digest challenges with `auth_username` (or `r_username`) and
   `auth_password`.
 
@@ -441,7 +442,7 @@ disabled.
 | `auth_password_avp` | none | Variable with the password |
 | `auth_realm_avp` | none | Variable with the realm |
 | `reg_db_url` | none | Database with the `uacreg` table. No remote registrations without it |
-| `reg_contact_addr` | `127.0.0.1:5060` | `host:port` used in the registration Contact |
+| `reg_contact_addr` | `127.0.0.1:5060` | `host:port[;params]` used in the Contact of registrations without a `contact_addr` |
 | `reg_retry_interval` | 60 | Seconds before retrying a failed registration |
 
 Accepted for compatibility and ignored: `restore_dlg`,
@@ -478,7 +479,15 @@ Accepted for compatibility and ignored: `restore_dlg`,
 
 **Database tables**: `uacreg` (`l_uuid`, `l_username`, `l_domain`,
 `r_username`, `r_domain`, `realm`, `auth_username`, `auth_password`,
-`auth_proxy`, `expires`, `flags`). See `etc/schema/`.
+`auth_proxy`, `expires`, `flags`, `contact_addr`). See `etc/schema/`.
+
+`contact_addr` is optional, and so is its column. Set it when upstreams are
+reached over different transports: `203.0.113.1:5061;transport=tls` for one
+that takes only TLS, while the others keep the UDP address in
+`reg_contact_addr`. To add the column to an existing table:
+`ALTER TABLE uacreg ADD COLUMN contact_addr VARCHAR(255)`. After
+`uac.reg_reload`, a registration whose `contact_addr` changed is sent again
+at once.
 
 **Example**
 

@@ -13,7 +13,8 @@
 //!   furi|turi|ouri|hdrs|body|callid)` through tm.
 //! * Remote registrations from the `uacreg` table (`reg_db_url`):
 //!   REGISTER with digest auth, refreshed at half the expiry, retried
-//!   every `reg_retry_interval`; `uac_reg_lookup(uuid, $dst)`,
+//!   every `reg_retry_interval`; the Contact address is the row's
+//!   `contact_addr`, else `reg_contact_addr`; `uac_reg_lookup(uuid, $dst)`,
 //!   `uac_reg_status(uuid)`; RPC `uac.reg_dump`, `uac.reg_reload`,
 //!   `uac.reg_refresh <l_uuid>`.
 
@@ -240,6 +241,10 @@ fn callid_tags(ctx: &mut Ctx<'_, '_>) -> Option<(String, String, Option<String>)
 
 // --------------------------------------------------------- registrations --
 
+/// `uacreg`: `contact_addr` is last: a table made before it existed is read without it.
+const UACREG_COLS: [&str; 12] =
+    ["l_uuid", "l_username", "l_domain", "r_username", "r_domain", "realm", "auth_username", "auth_password", "auth_proxy", "expires", "flags", "contact_addr"];
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum RegState {
     Idle,
@@ -261,6 +266,8 @@ struct Reg {
     auth_username: String,
     auth_password: String,
     auth_proxy: String,
+    /// Address (and parameters) of its Contact; empty: `reg_contact_addr`.
+    contact_addr: String,
     expires: u64,
     state: RegState,
     next_at: u64,
@@ -430,11 +437,15 @@ impl Uac {
     fn load_regs(&self) -> Result<usize, String> {
         let Some(url) = lock(&self.reg_db_url).clone() else { return Ok(0) };
         let db = sip_db::connect(&url)?;
-        let rows = db.query(
-            "uacreg",
-            &["l_uuid", "l_username", "l_domain", "r_username", "r_domain", "realm", "auth_username", "auth_password", "auth_proxy", "expires", "flags"],
-            &[],
-        )?;
+        let rows = match db.query("uacreg", &UACREG_COLS, &[]) {
+            Err(e @ sip_db::DbError::Stmt(_)) => {
+                let [old @ .., _] = &UACREG_COLS;
+                let rows = db.query("uacreg", old, &[])?;
+                sip_core::log::log(sip_core::log::L_INFO, &format!("uac: uacreg read without contact_addr: {e}"));
+                rows
+            }
+            r => r?,
+        };
         let old: Vec<Reg> = read(&self.regs).iter().map(|r| lock(r).clone()).collect();
         let unsettled = |p: &Reg| matches!(p.state, RegState::Registering | RegState::Disabled);
         let mut v = Vec::new();
@@ -442,6 +453,9 @@ impl Uac {
             let t = |i: usize| r.get(i).map_or_default(sip_db::DbVal::text);
             let flags = r.get(10).and_then(sip_db::DbVal::int).unwrap_or(0);
             let prev = old.iter().find(|o| o.l_uuid == t(0));
+            let contact_addr = t(11);
+            // A new Contact address: registered now, not at the next refresh.
+            let same_contact = prev.is_some_and(|p| p.contact_addr == contact_addr);
             v.push(Arc::new(Mutex::new(Reg {
                 l_uuid: t(0),
                 l_username: t(1),
@@ -452,11 +466,12 @@ impl Uac {
                 auth_username: t(6),
                 auth_password: t(7),
                 auth_proxy: t(8),
+                contact_addr,
                 expires: u64::try_from(r.get(9).and_then(sip_db::DbVal::int).unwrap_or(3600)).unwrap_or(0).max(30),
                 // Registering: the answer goes to the entry replaced here, so
                 // this one registers again. Disabled: no longer.
                 state: if flags & 1 != 0 { RegState::Disabled } else { prev.filter(|p| !unsettled(p)).map_or(RegState::Idle, |p| p.state.clone()) },
-                next_at: prev.filter(|p| !unsettled(p)).map_or(0, |p| p.next_at),
+                next_at: prev.filter(|p| same_contact && !unsettled(p)).map_or(0, |p| p.next_at),
                 registered_until: prev.map_or(0, |p| p.registered_until),
                 callid: prev.map_or_else(|| format!("uacreg-{:x}", rand_u64()), |p| p.callid.clone()),
                 cseq: prev.map_or(0, |p| p.cseq),
@@ -476,7 +491,7 @@ impl Uac {
             r.state = RegState::Registering;
             let aor = format!("sip:{}@{}", r.r_username, r.r_domain);
             let ruri = format!("sip:{}", r.r_domain);
-            let contact = lock(&self.reg_contact).clone();
+            let contact = if r.contact_addr.is_empty() { lock(&self.reg_contact).clone() } else { r.contact_addr.clone() };
             let mut headers =
                 format!("From: <{aor}>;tag={:x}\r\nTo: <{aor}>\r\nContact: <sip:{}@{contact}>\r\nExpires: {}\r\n", rand_u64() >> 16, r.l_uuid, r.expires);
             if let Some(a) = &auth {
@@ -554,7 +569,7 @@ impl Uac {
 
     fn reg_json(r: &Reg) -> sip_core::serde_json::Value {
         json!({"l_uuid": r.l_uuid, "l_username": r.l_username, "l_domain": r.l_domain, "r_username": r.r_username, "r_domain": r.r_domain,
-            "realm": r.realm, "auth_username": r.auth_username, "auth_proxy": r.auth_proxy, "expires": r.expires,
+            "realm": r.realm, "auth_username": r.auth_username, "auth_proxy": r.auth_proxy, "contact_addr": r.contact_addr, "expires": r.expires,
             "state": format!("{:?}", r.state), "registered_until": r.registered_until, "cseq": r.cseq})
     }
 }
@@ -597,7 +612,7 @@ impl Module for Uac {
             p("auth_password_avp", Ty::Str, "", "AVP with the uac_auth password"),
             p("auth_realm_avp", Ty::Str, "", "AVP with the uac_auth realm"),
             p("reg_db_url", Ty::Str, "", "Database with the uacreg table (remote registrations)"),
-            p("reg_contact_addr", Ty::Str, "127.0.0.1:5060", "Address in the Contact of remote registrations"),
+            p("reg_contact_addr", Ty::Str, "127.0.0.1:5060", "Address in the Contact of remote registrations whose row has no contact_addr"),
             p("reg_retry_interval", Ty::Duration(Unit::Sec), "60s", "Retry a failed remote registration after this"),
         ])
     }
@@ -1405,5 +1420,47 @@ u3:carol:l.example:rc:192.0.2.7:r:::::1\nu4:dave:l.example:rd:192.0.2.8:r::pw:::
             assert_eq!(lookup(ctx, "nope", "$var(o)"), -1);
             assert_eq!(lookup(ctx, "u1", "$ci"), -1, "a read-only variable");
         });
+    }
+
+    /// Carriers reached over different transports: each registration has the
+    /// Contact of its own listener.
+    #[test]
+    fn uac_registration_contact_address() {
+        let table = |tls: &str| {
+            format!(
+                "{} contact_addr(string,null)\nu1:a:l:ra:192.0.2.5:r::pw::60:0:\nu2:b:l:rb:192.0.2.6:r::pw:sip\\:192.0.2.6\\:5061;transport=tls:60:0:{tls}\n",
+                UACREG.trim_end()
+            )
+        };
+        let dir = TextDir::new(&[("uacreg", &table("198.51.100.1\\:5061;transport=tls"))]);
+        let uac = Arc::new(Uac::default());
+        uac.set_param("reg_db_url", &Arg::Str(dir.url())).unwrap();
+        uac.set_param("reg_contact_addr", &Arg::Str("192.0.2.1:5060".into())).unwrap();
+        let (mut reg, tm) = registry();
+        reg.load(uac.clone()).unwrap();
+        let net = Arc::new(RecNet::default());
+        start_tm(&tm, &net);
+        let last = |who: &str| net.sent().into_iter().rev().find(|(_, m)| m.contains(&format!("To: <sip:{who}@"))).unwrap();
+        let ok = |req: &str| with_ctx(&reply_to(req, 200, "Expires: 60\n"), udp("192.0.2.5:5060"), &*net, |ctx| assert!(tm.on_reply(ctx), "{req}"));
+        uac.reg_tick();
+        assert_eq!(net.sent().len(), 2);
+        let (u1, (dst, u2)) = (last("ra").1, last("rb"));
+        assert!(u1.contains("\r\nContact: <sip:u1@192.0.2.1:5060>\r\n"), "none of its own: reg_contact_addr: {u1}");
+        assert!(u2.contains("\r\nContact: <sip:u2@198.51.100.1:5061;transport=tls>\r\n"), "{u2}");
+        assert_eq!(dst.proto, sip_core::Proto::Tls);
+        assert_eq!(rpc(&reg, "uac.reg_dump", json!([])).unwrap()[1]["contact_addr"], "198.51.100.1:5061;transport=tls");
+        ok(&u1);
+        ok(&u2);
+
+        // The address changed: that one registers again at once, the other in its time.
+        std::fs::write(dir.0.join("uacreg"), table("198.51.100.2\\:5061;transport=tls")).unwrap();
+        assert_eq!(rpc(&reg, "uac.reg_reload", json!([])).unwrap(), json!(2));
+        uac.reg_tick();
+        assert_eq!(net.sent().len(), 3);
+        assert!(last("rb").1.contains("\r\nContact: <sip:u2@198.51.100.2:5061;transport=tls>\r\n"));
+
+        // A table that lacks another column is still an error.
+        std::fs::write(dir.0.join("uacreg"), "l_uuid(string)\nu1\n").unwrap();
+        assert!(rpc(&reg, "uac.reg_reload", json!([])).is_err());
     }
 }
