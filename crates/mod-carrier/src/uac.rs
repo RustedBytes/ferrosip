@@ -673,7 +673,7 @@ impl Module for Uac {
             sig("uac_replace_to", "replace_to_named", NAMED, Ret::Bool, "Replace the To display name and URI (\"\" drops the display name)"),
             sig("uac_restore_from", "restore_from", &[], Ret::Void, "Restore a From replaced earlier in the dialog"),
             sig("uac_restore_to", "restore_to", &[], Ret::Void, "Restore a To replaced earlier in the dialog"),
-            sig("uac_auth", "auth", &[], Ret::Bool, "Answer the 401/407 challenge with the configured credentials").allowed(ctx::FAILURE),
+            sig("uac_auth", "auth", &[], Ret::Bool, "Answer the 401/407 challenge with the configured credentials; the request goes again with the next `CSeq` number (the rest of the dialog is renumbered to match)").allowed(ctx::FAILURE),
             sig("uac_req_send", "send_request", &[], Ret::Bool, "Send the request described in $uac_req(…)").allowed(ctx::ANY),
             sig("uac_reg_lookup", "lookup_registration", LOOKUP, Ret::Bool, "The local address of remote registration `uuid`, into `out`").allowed(ctx::ANY),
             sig("uac_reg_status", "is_registered", UUID, Ret::Bool, "Remote registration `uuid` is registered").allowed(ctx::ANY),
