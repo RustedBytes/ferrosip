@@ -1534,7 +1534,8 @@ mod tests {
             ..Default::default()
         });
         cli.start().unwrap();
-        let end = Instant::now() + Duration::from_secs(3);
+        // One lost handshake packet costs 3 s (the kernel's SCTP initial RTO).
+        let end = Instant::now() + Duration::from_secs(15);
         while cli.peers()[0].state != "I_Open" && Instant::now() < end {
             std::thread::sleep(Duration::from_millis(20));
         }
