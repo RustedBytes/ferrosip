@@ -272,9 +272,15 @@ impl Topo {
         }
         // Contacts → us.
         if let Some(host) = self.host_for(dst) {
+            let register = m.method() == Some(sip_parser::Method::Register);
             for h in m.headers.iter().filter(|h| h.kind == HdrKind::Contact) {
                 for item in split_list(h.body) {
                     let uri = name_addr(item).0;
+                    // Our own registration (uac) already names what the mask would show: a random token would only make it a
+                    // new contact for the registrar after every restart.
+                    if register && uri.iter().position(|c| *c == b'@').is_some_and(|at| uri.get(at.saturating_add(1)..) == Some(host.as_bytes())) {
+                        continue;
+                    }
                     if uri == b"*" || parse_uri(uri).is_some_and(|u| u.param(uparam.as_bytes()).is_some()) {
                         continue;
                     }
@@ -585,6 +591,28 @@ To: <sip:a@x>;tag=1\nCall-ID: c\nCSeq: 2 BYE\nContent-Length: 0\n\n"
             let routed = bye.replace("Content-Length", &format!("Route: <sip:192.0.2.10:5060;lr;line={rtok}>\r\nContent-Length"));
             let un = String::from_utf8(t.unmask(routed.as_bytes()).unwrap()).unwrap();
             assert!(un.contains("Route: <sip:10.9.9.9;lr>\r\n"), "{un}");
+        }
+    }
+
+    #[test]
+    fn topo_our_own_registration_keeps_its_contact() {
+        let msg = |contact: &str| {
+            crlf(&format!(
+                "REGISTER sip:x SIP/2.0\nVia: SIP/2.0/UDP 192.0.2.10;branch=z9hG4bK1\nFrom: <sip:a@x>;tag=1\nTo: <sip:a@x>\nCall-ID: c\nCSeq: 1 REGISTER\nContact: <{contact}>\nContent-Length: 0\n\n"
+            ))
+        };
+        for stateful in [false, true] {
+            let t = topo(stateful);
+            let tcp = Dest::new(Proto::Tcp, "198.51.100.1:5060".parse().unwrap());
+            assert_eq!(t.filter(&udp("198.51.100.1:5060"), msg("sip:acme@192.0.2.10:5060").as_bytes()), None, "nothing to hide");
+            assert_eq!(t.filter(&tcp, msg("sip:acme@192.0.2.10:5060;transport=tcp").as_bytes()), None);
+            // Another address, another transport of ours, or a phone's registration passing through: masked as before.
+            for (d, c) in [(udp("198.51.100.1:5060"), "sip:acme@10.0.0.1:5060"), (tcp, "sip:acme@192.0.2.10:5060")] {
+                let out = String::from_utf8(t.filter(&d, msg(c).as_bytes()).unwrap()).unwrap();
+                assert!(line(&out, "Contact:").contains(";line="), "{out}");
+            }
+            let options = msg("sip:acme@192.0.2.10:5060").replace("REGISTER", "OPTIONS");
+            assert!(t.filter(&udp("198.51.100.1:5060"), options.as_bytes()).is_some(), "only a registration");
         }
     }
 

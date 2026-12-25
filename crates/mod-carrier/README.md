@@ -445,6 +445,12 @@ disabled.
 | `reg_contact_addr` | `127.0.0.1:5060` | `host:port[;params]` used in the Contact of registrations without a `contact_addr` |
 | `reg_retry_interval` | 60 | Seconds before retrying a failed registration |
 
+A registration keeps its Call-ID over a restart and its CSeq starts from
+the clock, so the registrar replaces the binding instead of adding one
+(carriers limit how many contacts an account has). With `topoh` or
+`topos`, its Contact stays as it is when it names the address the mask
+would show.
+
 Accepted for compatibility and ignored: `restore_dlg`,
 `rr_from_store_param`, `rr_to_store_param`, `restore_passwd`,
 `reg_timer_interval`, `reg_hash_size`, `reg_db_table`, `reg_keep_callid`,
