@@ -8,7 +8,11 @@
 //!   for "manual" mode configs.
 //! * `uac_auth()` in a `failure_route` answers a 401/407: credentials from
 //!   `modparam("uac", "credential", "user:realm:password")` or from
-//!   `auth_username_avp` / `auth_password_avp` / `auth_realm_avp`.
+//!   `auth_username_avp` / `auth_password_avp` / `auth_realm_avp`. The
+//!   request goes again with the next `CSeq` number (RFC 3261 §22.2: a UAS
+//!   may take the same one for a retransmission and challenge again), so
+//!   the caller's later requests of the dialog are renumbered and the
+//!   replies to them get the caller's own number back.
 //! * `uac_req_send()` sends the request described by `$uac_req(method|ruri|
 //!   furi|turi|ouri|hdrs|body|callid)` through tm.
 //! * Remote registrations from the `uacreg` table (`reg_db_url`):
@@ -213,7 +217,52 @@ struct Swap {
     /// (original name-addr, replacement name-addr)
     from: Option<(String, String)>,
     to: Option<(String, String)>,
+    /// Requests answered by `uac_auth()`: (`CSeq` number sent, how much above
+    /// the caller's own), oldest first. The last one holds for new requests.
+    cseq: Vec<(u32, u32)>,
     expires: u64,
+}
+
+/// Challenged requests of a dialog kept in `Swap::cseq`: enough for replies
+/// still on their way when the next one is challenged.
+const MAX_CSEQ_SHIFTS: usize = 8;
+
+impl Swap {
+    /// The number to send for the caller's own `n`.
+    fn cseq_out(&self, n: u32) -> u32 {
+        n.saturating_add(self.cseq.last().map_or(0, |&(_, by)| by))
+    }
+
+    /// The caller's own number of the sent `n`.
+    fn cseq_back(&self, n: u32) -> u32 {
+        n.saturating_sub(self.cseq.iter().rev().find(|&&(from, _)| n >= from).map_or(0, |&(_, by)| by))
+    }
+
+    /// The next number for a challenged request sent as `n`, now noted.
+    fn cseq_next(&mut self, n: u32) -> Option<u32> {
+        let own = self.cseq_back(n);
+        let next = n.max(self.cseq.last().map_or(0, |&(sent, _)| sent)).checked_add(1)?;
+        if self.cseq.len() >= MAX_CSEQ_SHIFTS {
+            self.cseq.remove(0);
+        }
+        self.cseq.push((next, next.saturating_sub(own)));
+        Some(next)
+    }
+}
+
+/// The `CSeq` number and where it is in the message.
+fn cseq_span(ctx: &mut Ctx<'_, '_>) -> Option<(usize, usize, u32)> {
+    let (start, _, body) = hdr_span(ctx, HdrKind::CSeq)?;
+    let num = body.split_ascii_whitespace().next()?;
+    Some((start.saturating_add(body.find(num)?), num.len(), num.parse().ok()?))
+}
+
+fn set_cseq(ctx: &mut Ctx<'_, '_>, new: impl FnOnce(u32) -> u32) {
+    let Some((at, len, n)) = cseq_span(ctx) else { return };
+    let new = new(n);
+    if new != n {
+        ctx.lumps.replace(at, len, new.to_string().into_bytes());
+    }
 }
 
 /// Replace the name-addr part of a From/To header if its URI is `old`'s.
@@ -354,6 +403,29 @@ impl Uac {
         1
     }
 
+    /// An in-dialog request or a reply: the `CSeq` of requests renumbered by
+    /// `uac_auth()`, and the replaced From/To unless `restore_mode` is manual.
+    fn observe(&self, ctx: &mut Ctx<'_, '_>) {
+        if self.swaps.is_empty() {
+            return;
+        }
+        self.renumber(ctx);
+        if self.auto_restore.load(Ordering::Relaxed) {
+            self.restore(ctx);
+        }
+    }
+
+    /// Only the caller's requests are renumbered: the callee has its own numbers.
+    fn renumber(&self, ctx: &mut Ctx<'_, '_>) {
+        let Some((cid, ftag, ttag)) = callid_tags(ctx) else { return };
+        let req = ctx.msg.is_request();
+        if req && ttag.is_none() {
+            return;
+        }
+        let Some(s) = self.swaps.get_cloned(&(cid, ftag)).filter(|s| !s.cseq.is_empty()) else { return };
+        set_cseq(ctx, |n| if req { s.cseq_out(n) } else { s.cseq_back(n) });
+    }
+
     /// Apply the stored replacements to an in-dialog request or a reply.
     fn restore(&self, ctx: &mut Ctx<'_, '_>) {
         if self.swaps.is_empty() {
@@ -429,6 +501,16 @@ impl Uac {
         };
         let uri = String::from_utf8_lossy(ctx.ruri()).into_owned();
         let Some(ans) = digest_answer(&ch, &user, &pass, &method, &uri) else { return -1 };
+        let (Some(key), Some((_, _, sent))) = (callid_tags(ctx).map(|(cid, ftag, _)| (cid, ftag)), cseq_span(ctx)) else { return -1 };
+        let exp = unix_secs().saturating_add(self.restore_ttl.load(Ordering::Relaxed));
+        let next = self.swaps.alter(key, |cur| {
+            let mut s = cur.unwrap_or_default();
+            let next = s.cseq_next(sent);
+            s.expires = exp;
+            (Some(s), next)
+        });
+        let Some(next) = next else { return -1 };
+        set_cseq(ctx, |_| next);
         let at = ctx.msg.first_line_end;
         ctx.lumps.insert(at, format!("{auth_hdr}: {ans}\r\n").into_bytes());
         1
@@ -842,15 +924,15 @@ impl Module for Uac {
     }
 
     fn observes(&self) -> bool {
-        self.auto_restore.load(Ordering::Relaxed)
+        true
     }
 
     fn observe_request(&self, ctx: &mut Ctx<'_, '_>) {
-        self.restore(ctx);
+        self.observe(ctx);
     }
 
     fn observe_reply(&self, ctx: &mut Ctx<'_, '_>) {
-        self.restore(ctx);
+        self.observe(ctx);
     }
 
     fn spawn(self: Arc<Self>, _net: Arc<dyn Outbound>) -> Result<(), String> {
@@ -1144,11 +1226,76 @@ mod tests {
         assert_eq!(no_reply, -1, "outside failure_route");
     }
 
+    /// The `CSeq` line of `msg` after `observe`.
+    fn renumbered(uac: &Uac, msg: &str) -> String {
+        with_ctx(&crlf(msg), udp("192.0.2.1:5060"), &FakeNet(None), |ctx| {
+            uac.observe(ctx);
+            header_line(&rendered(ctx), "CSeq:")
+        })
+    }
+
+    fn challenged(uac: &Uac, msg: &str) -> String {
+        with_ctx(&crlf(msg), udp("192.0.2.1:5060"), &FakeNet(None), |ctx| {
+            ctx.ext.push(Box::new(FailureReply(crlf("SIP/2.0 401 Unauthorized\nWWW-Authenticate: Digest realm=\"r1\", nonce=\"n\"\n\n").into_bytes())));
+            assert_eq!(uac.uac_auth(ctx), 1);
+            header_line(&rendered(ctx), "CSeq:")
+        })
+    }
+
+    #[test]
+    fn an_authorised_request_and_the_rest_of_the_dialog_are_renumbered() {
+        let uac = Uac::default();
+        uac.set_param("credential", &Arg::Str("alice:r1:pw".into())).unwrap();
+        let msg = |first: &str, from: &str, to: &str, cseq: &str| {
+            format!(
+                "{first}\nVia: SIP/2.0/UDP 192.0.2.1;branch=z9hG4bK1\nFrom: <sip:a@x>{from}\nTo: <sip:b@x>{to}\nCall-ID: cid-1\nCSeq: {cseq}\nContent-Length: 0\n\n"
+            )
+        };
+        let ok = "SIP/2.0 200 OK";
+        let invite = msg("INVITE sip:b@x SIP/2.0", ";tag=ft", "", "7 INVITE");
+        assert_eq!(renumbered(&uac, &invite), "CSeq: 7 INVITE", "nothing challenged yet");
+        assert_eq!(challenged(&uac, &invite), "CSeq: 8 INVITE");
+        // The initial request again and its CANCEL are tm's.
+        assert_eq!(renumbered(&uac, &invite), "CSeq: 7 INVITE");
+        assert_eq!(renumbered(&uac, &msg(ok, ";tag=ft", ";tag=tt", "8 INVITE")), "CSeq: 7 INVITE");
+        assert_eq!(renumbered(&uac, &msg("SIP/2.0 401 Unauthorized", ";tag=ft", ";tag=tt", "7 INVITE")), "CSeq: 7 INVITE", "the challenge, again");
+        assert_eq!(renumbered(&uac, &msg("ACK sip:b@x SIP/2.0", ";tag=ft", ";tag=tt", "7 ACK")), "CSeq: 8 ACK");
+        // The callee's own requests and the replies to them.
+        assert_eq!(renumbered(&uac, &msg("BYE sip:a@x SIP/2.0", ";tag=tt", ";tag=ft", "102 BYE")), "CSeq: 102 BYE");
+        assert_eq!(renumbered(&uac, &msg(ok, ";tag=tt", ";tag=ft", "102 BYE")), "CSeq: 102 BYE");
+        // A re-INVITE challenged too (as sent: the shift is in it already).
+        assert_eq!(renumbered(&uac, &msg("INVITE sip:b@x SIP/2.0", ";tag=ft", ";tag=tt", "8 INVITE")), "CSeq: 9 INVITE");
+        assert_eq!(challenged(&uac, &msg("INVITE sip:b@x SIP/2.0", ";tag=ft", ";tag=tt", "9 INVITE")), "CSeq: 10 INVITE");
+        assert_eq!(renumbered(&uac, &msg(ok, ";tag=ft", ";tag=tt", "10 INVITE")), "CSeq: 8 INVITE");
+        assert_eq!(renumbered(&uac, &msg(ok, ";tag=ft", ";tag=tt", "8 INVITE")), "CSeq: 7 INVITE", "a late 2xx to the first");
+        assert_eq!(renumbered(&uac, &msg("BYE sip:b@x SIP/2.0", ";tag=ft", ";tag=tt", "9 BYE")), "CSeq: 11 BYE");
+        assert_eq!(renumbered(&uac, &msg(ok, ";tag=ft", ";tag=tt", "11 BYE")), "CSeq: 9 BYE");
+        // Another call; and From/To in manual mode change nothing here.
+        assert_eq!(renumbered(&uac, &msg("BYE sip:b@x SIP/2.0", ";tag=other", ";tag=tt", "9 BYE")), "CSeq: 9 BYE");
+        uac.set_param("restore_mode", &Arg::Str("manual".into())).unwrap();
+        assert_eq!(renumbered(&uac, &msg("BYE sip:b@x SIP/2.0", ";tag=ft", ";tag=tt", "9 BYE")), "CSeq: 11 BYE");
+    }
+
+    #[test]
+    fn a_second_challenge_takes_the_number_after_the_first() {
+        let mut s = Swap::default();
+        assert_eq!(s.cseq_next(5), Some(6));
+        // From the request as first received, or as sent the second time.
+        assert_eq!(s.clone().cseq_next(5), Some(7));
+        assert_eq!(s.cseq_next(6), Some(7));
+        assert_eq!((s.cseq_out(6), s.cseq_back(7), s.cseq_back(8)), (8, 5, 6));
+        for n in 7..40 {
+            assert_eq!(s.cseq_next(n), Some(n + 1));
+        }
+        assert_eq!(s.cseq.len(), MAX_CSEQ_SHIFTS);
+        assert_eq!(Swap::default().cseq_next(u32::MAX), None);
+    }
+
     #[test]
     fn uac_parameters() {
         let uac = Uac::default();
         uac.set_param("restore_mode", &Arg::Str("manual".into())).unwrap();
-        assert!(!uac.observes());
+        assert!(!uac.auto_restore.load(Ordering::Relaxed));
         uac.set_param("restore_ttl", &Arg::Int(0)).unwrap();
         assert_eq!(uac.restore_ttl.load(Ordering::Relaxed), 1);
         uac.set_param("reg_retry_interval", &Arg::Int(-3)).unwrap();

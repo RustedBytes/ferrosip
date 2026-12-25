@@ -93,6 +93,9 @@ pub struct Dlg {
     callee: Leg,
     /// 2xx/1xx sources by To tag (from received replies).
     reply_src: HashMap<String, Dest>,
+    /// Highest `CSeq` number the callee answered to the caller's side: above
+    /// `caller.cseq` when `uac_auth()` renumbered the caller's requests.
+    sent_cseq: u32,
     vars: HashMap<String, String>,
     /// Why it ended (`$dlg(end_reason)`): `caller_bye`, `callee_bye`, timeout,
     /// admin, keepalive, failed.
@@ -518,6 +521,7 @@ impl Dialog {
             caller: Leg { tag: i.ftag, contact: i.contact.unwrap_or_default(), cseq: i.cseq, src: Some(ctx.src), route: i.rr },
             callee: Leg::default(),
             reply_src: HashMap::new(),
+            sent_cseq: 0,
             vars: HashMap::new(),
             end_reason: "",
             end_ts: 0,

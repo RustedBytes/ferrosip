@@ -112,7 +112,6 @@ impl Tm {
         let id = self.new_branch_id(0);
         let m = self.build_uac(&r, &dst, adv, &id);
         let m = self.local_request(m, &*net, &dst).ok_or("t_uac: dropped by event_route[tm:local-request]")?;
-        let cancel_hdrs = if method == Method::Invite { local_cancel_headers(&m) } else { Vec::new() };
 
         let skey: ServerKey = (Arc::from(&id[..]), method);
         let fr = self.fr_timer.load(Ordering::Relaxed);
@@ -125,7 +124,6 @@ impl Tm {
             orig_req: m,
             fail_req: None,
             rr: None,
-            cancel_hdrs,
             branches: vec![Branch {
                 id: id.clone(),
                 dst,

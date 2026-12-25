@@ -128,8 +128,6 @@ struct Txn {
     /// Record-Route, so new branches carry both (as in Kamailio).
     fail_req: Option<Vec<u8>>,
     rr: Option<sip_core::rr::RecordRoute>,
-    /// From/To/Call-ID/CSeq(+Route) lines for building CANCELs.
-    cancel_hdrs: Vec<u8>,
     branches: Vec<Branch>,
     group: usize,
     /// Upstream CANCEL, 2xx or 6xx: no new branches, cancel the rest.
@@ -773,7 +771,6 @@ impl Tm {
             orig_req: ctx.msg.buf.to_vec(),
             fail_req,
             rr,
-            cancel_hdrs: cancel_headers(ctx, method),
             branches: Vec::new(),
             group: 0,
             canceled: false,
@@ -1056,8 +1053,6 @@ impl Tm {
     }
 }
 
-/// Headers for CANCELs (§9.1: same From, To, Call-ID, `CSeq` number, Route).
-/// Only INVITEs can be canceled, so only they pay for the full header parse.
 /// Kamailio `t_reply.c` `t_should_relay_response()`, after the failure route:
 /// which replies of the `branches` that existed before it stop competing
 /// for the final (`reply` cleared, as Kamailio clears `uac[i].reply`).
@@ -1092,37 +1087,25 @@ fn relay_error(ctx: &mut Ctx<'_, '_>, err: (u16, &'static str)) -> i32 {
     -1
 }
 
-fn cancel_headers(ctx: &mut Ctx<'_, '_>, method: Method) -> Vec<u8> {
-    if method != Method::Invite {
-        return Vec::new();
-    }
-    let mut cancel_hdrs = Vec::with_capacity(256);
-    let _ = ctx.msg.parse_headers(HdrFlags::EOH);
-    for h in &ctx.msg.headers {
-        match h.kind {
-            HdrKind::From | HdrKind::To | HdrKind::CallId | HdrKind::Route => {
-                cancel_hdrs.extend_from_slice(ctx.msg.buf.get(h.start..h.end).unwrap_or_default());
-            }
-            HdrKind::CSeq => {
-                let n = h.body.split(u8::is_ascii_whitespace).next().unwrap_or(b"1");
-                cancel_hdrs.extend_from_slice(b"CSeq: ");
-                cancel_hdrs.extend_from_slice(n);
-                cancel_hdrs.extend_from_slice(b" CANCEL\r\n");
-            }
-            _ => {}
-        }
-    }
-    cancel_hdrs
-}
-
-/// CANCEL headers of a request we built ourselves (`t_uac` INVITE).
-fn local_cancel_headers(m: &[u8]) -> Vec<u8> {
-    let head = m.split(|&c| c == b'\n').take_while(|l| l.len() > 1);
+/// Headers for the CANCEL of a request as we sent it (§9.1: the same From, To,
+/// Call-ID, `CSeq` number and Route): with the script's edits, and with the
+/// number of a request sent again with credentials.
+fn cancel_headers(req: &[u8]) -> Vec<u8> {
     let mut v = Vec::with_capacity(256);
-    for l in head.skip(1) {
+    let mut copying = false;
+    for l in req.split(|&c| c == b'\n').skip(1).take_while(|l| l.len() > 1) {
+        if l.first().is_some_and(|c| matches!(c, b' ' | b'\t')) {
+            // A folded header goes on.
+            if copying {
+                v.extend_from_slice(l);
+                v.push(b'\n');
+            }
+            continue;
+        }
         let mut parts = l.splitn(2, |&c| c == b':');
         let name = parts.next().unwrap_or_default().trim_ascii();
-        if [&b"From"[..], b"To", b"Call-ID", b"Route"].iter().any(|h| name.eq_ignore_ascii_case(h)) {
+        copying = [&b"From"[..], b"f", b"To", b"t", b"Call-ID", b"i", b"Route"].iter().any(|h| name.eq_ignore_ascii_case(h));
+        if copying {
             v.extend_from_slice(l);
             v.push(b'\n');
         } else if name.eq_ignore_ascii_case(b"CSeq") {
@@ -1159,10 +1142,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn local_invite_cancel_headers() {
+    fn cancel_headers_of_a_sent_request() {
         let m = b"INVITE sip:a@x SIP/2.0\r\nVia: SIP/2.0/UDP h;branch=z9hG4bK1\r\nMax-Forwards: 70\r\nFrom: <sip:c@x>;tag=1\r\n\
 To: <sip:a@x>\r\nCall-ID: id1\r\nCSeq: 4 INVITE\r\nContact: <sip:c@h>\r\nContent-Length: 0\r\n\r\nv=0\r\n";
-        assert_eq!(String::from_utf8(local_cancel_headers(m)).unwrap(), "From: <sip:c@x>;tag=1\r\nTo: <sip:a@x>\r\nCall-ID: id1\r\nCSeq: 4 CANCEL\r\n");
+        assert_eq!(String::from_utf8(cancel_headers(m)).unwrap(), "From: <sip:c@x>;tag=1\r\nTo: <sip:a@x>\r\nCall-ID: id1\r\nCSeq: 4 CANCEL\r\n");
+        let m = b"INVITE sip:a@x SIP/2.0\r\nVia: SIP/2.0/UDP h;branch=z\r\n ;rport\r\nf: <sip:c@x>\r\n ;tag=1\r\nt: <sip:a@x>\r\ni: id1\r\nRoute: <sip:p;lr>\r\nAuthorization: Digest x\r\nCSeq:  5  INVITE\r\n\r\nTo: body\r\n";
+        assert_eq!(
+            String::from_utf8(cancel_headers(m)).unwrap(),
+            "f: <sip:c@x>\r\n ;tag=1\r\nt: <sip:a@x>\r\ni: id1\r\nRoute: <sip:p;lr>\r\nCSeq: 5 CANCEL\r\n",
+            "compact and folded headers, not the body"
+        );
     }
 
     #[test]

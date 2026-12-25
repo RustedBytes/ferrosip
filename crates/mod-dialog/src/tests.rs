@@ -51,6 +51,7 @@ Call-ID: c\r\nCSeq: 1 INVITE\r\nContact: <sip:a@1.2.3.4>\r\nContent-Length: 0\r\
         caller: Leg { tag: "1".into(), ..Default::default() },
         callee: Leg { tag: "2".into(), ..Default::default() },
         reply_src: HashMap::new(),
+        sent_cseq: 0,
         vars: HashMap::new(),
         end_reason: "",
         end_ts: 0,

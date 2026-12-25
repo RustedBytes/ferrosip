@@ -134,7 +134,7 @@ Each function is `namespace.name(…)`; the namespace is the module's ferrosip n
 
 | function | returns | where | calls | |
 |---|---|---|---|---|
-| `auth()` | Bool | after await | `uac_auth(…)` (uac) | Answer the 401/407 challenge with the configured credentials |
+| `auth()` | Bool | after await | `uac_auth(…)` (uac) | Answer the 401/407 challenge with the configured credentials; the request goes again with the next `CSeq` number (the rest of the dialog is renumbered to match) |
 | `is_registered(uuid: Str)` | Bool | route, after await, on reply, event | `uac_reg_status(…)` (uac) | Remote registration `uuid` is registered |
 | `lookup_registration(uuid: Str, out: Var)` | Bool | route, after await, on reply, event | `uac_reg_lookup(…)` (uac) | The local address of remote registration `uuid`, into `out` |
 | `replace_from(uri: Uri)` | Bool | route, after await | `uac_replace_from(…)` (uac) | Replace the From URI (restored in the dialog's later messages) |
