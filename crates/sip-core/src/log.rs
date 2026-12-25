@@ -117,57 +117,79 @@ struct Ring {
     lines: std::collections::VecDeque<Line>,
 }
 
+impl Ring {
+    fn new(cap: usize) -> Self {
+        Ring { cap: cap.max(1), next: 1, lines: std::collections::VecDeque::with_capacity(cap.clamp(1, 4096)) }
+    }
+
+    fn push(&mut self, ts_ms: u64, level: i32, text: &str) {
+        let seq = self.next;
+        self.next = self.next.saturating_add(1);
+        if self.lines.len() >= self.cap {
+            self.lines.pop_front();
+        }
+        self.lines.push_back(Line { seq, ts_ms, level, text: text.to_string() });
+    }
+
+    fn tail(&self, since: u64, max: usize) -> (Vec<Line>, u64) {
+        let newest = self.next.saturating_sub(1);
+        let start = self.lines.partition_point(|l| l.seq <= since);
+        // The last `max` of the lines after `since`.
+        let skip = self.lines.len().saturating_sub(start).saturating_sub(max);
+        (self.lines.iter().skip(start).skip(skip).cloned().collect(), newest)
+    }
+}
+
 static RING: std::sync::OnceLock<std::sync::Mutex<Ring>> = std::sync::OnceLock::new();
 
 /// Keep the last `cap` log lines in memory (the web UI's log view). Off
 /// until called: without it, logging costs one atomic load more.
 pub fn enable_ring(cap: usize) {
     #[allow(clippy::let_underscore_must_use, reason = "set once: a later call keeps the first value")]
-    let _ = RING.set(std::sync::Mutex::new(Ring { cap: cap.max(1), next: 1, lines: std::collections::VecDeque::with_capacity(cap.clamp(1, 4096)) }));
+    let _ = RING.set(std::sync::Mutex::new(Ring::new(cap)));
 }
 
 fn ring_push(level: i32, text: &str) {
     let Some(r) = RING.get() else { return };
     let ts_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
-    let mut g = lock(r);
-    let seq = g.next;
-    g.next = g.next.saturating_add(1);
-    if g.lines.len() >= g.cap {
-        g.lines.pop_front();
-    }
-    g.lines.push_back(Line { seq, ts_ms, level, text: text.to_string() });
+    lock(r).push(ts_ms, level, text);
 }
 
 /// Lines with a sequence number above `since` (oldest first, at most
 /// `max`), and the sequence number of the newest line. `None` if the ring
 /// is off.
 pub fn tail(since: u64, max: usize) -> Option<(Vec<Line>, u64)> {
-    let g = lock(RING.get()?);
-    let newest = g.next.saturating_sub(1);
-    let start = g.lines.partition_point(|l| l.seq <= since);
-    // The last `max` of the lines after `since`.
-    let skip = g.lines.len().saturating_sub(start).saturating_sub(max);
-    Some((g.lines.iter().skip(start).skip(skip).cloned().collect(), newest))
+    Some(lock(RING.get()?).tail(since, max))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    // A ring of its own: other tests log to the global one meanwhile.
     #[test]
     fn ring_keeps_the_newest_and_tails_by_sequence() {
-        enable_ring(3);
-        for i in 0..5 {
-            log(L_ERR, &format!("line {i}"));
+        let mut r = Ring::new(3);
+        for i in 0..6 {
+            r.push(0, L_ERR, &format!("line {i}"));
         }
-        emit("warning: something");
-        let (all, newest) = tail(0, 100).unwrap();
+        let texts = |lines: Vec<Line>| lines.into_iter().map(|l| l.text).collect::<Vec<_>>();
+        let (all, newest) = r.tail(0, 100);
         assert_eq!(newest, 6);
-        assert_eq!(all.iter().map(|l| l.text.as_str()).collect::<Vec<_>>(), ["line 3", "line 4", "warning: something"]);
-        assert_eq!(all[2].level, L_WARN);
-        let (after, _) = tail(5, 100).unwrap();
-        assert_eq!(after.len(), 1, "only lines after seq 5");
-        let (capped, _) = tail(0, 1).unwrap();
-        assert_eq!(capped[0].text, "warning: something", "max keeps the newest");
+        assert_eq!(texts(all), ["line 3", "line 4", "line 5"]);
+        assert_eq!(texts(r.tail(5, 100).0), ["line 5"], "only lines after seq 5");
+        assert_eq!(texts(r.tail(0, 1).0), ["line 5"], "max keeps the newest");
+    }
+
+    #[test]
+    fn log_and_emit_reach_the_global_ring() {
+        enable_ring(4096);
+        log(L_ERR, "ring test: logged\n");
+        emit("warning: ring test, emitted");
+        let (all, newest) = tail(0, usize::MAX).unwrap();
+        let find = |text: &str| all.iter().find(|l| l.text == text).unwrap();
+        let (logged, emitted) = (find("ring test: logged"), find("warning: ring test, emitted"));
+        assert_eq!((logged.level, emitted.level), (L_ERR, L_WARN));
+        assert!(logged.seq < emitted.seq && emitted.seq <= newest);
     }
 }
