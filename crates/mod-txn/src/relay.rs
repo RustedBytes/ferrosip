@@ -99,8 +99,6 @@ impl Tm {
             return relay_error(ctx, E_SEND);
         }
 
-        let cancel_hdrs = cancel_headers(ctx, method);
-
         let orig_req = ctx.msg.buf.to_vec();
         // Only kept when a failure route or `await` may start new branches.
         let (fail_req, rr) = if arm.is_some_and(|a| a.0.is_some()) || awaits {
@@ -135,7 +133,6 @@ impl Tm {
             orig_req,
             fail_req,
             rr,
-            cancel_hdrs,
             branches,
             group: 0,
             canceled: false,

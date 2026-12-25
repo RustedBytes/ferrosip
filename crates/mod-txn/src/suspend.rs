@@ -68,7 +68,6 @@ impl Tm {
         let ovr = ctx.ext::<FrOverride>();
         let fr = ovr.and_then(|o| o.fr).unwrap_or(self.fr_timer.load(Ordering::Relaxed));
         let fr_inv = ovr.and_then(|o| o.fr_inv).unwrap_or(self.fr_inv_timer.load(Ordering::Relaxed));
-        let cancel_hdrs = cancel_headers(ctx, method);
         let orig_req = ctx.msg.buf.to_vec();
         // From the request as received (already parsed), not a re-parse of the copy.
         let trying: Option<Arc<[u8]>> =
@@ -86,7 +85,6 @@ impl Tm {
             orig_req,
             fail_req: Some(saved.req.clone()),
             rr: saved.rr.clone(),
-            cancel_hdrs,
             branches: Vec::new(),
             group: 0,
             canceled: false,

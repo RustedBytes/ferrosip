@@ -169,6 +169,7 @@ impl Dialog {
                 caller: Leg { tag: txt(4), contact: txt(11), cseq: caller_cseq, src: src(txt(13)), route: routes(txt(9)) },
                 callee: Leg { tag: txt(6), contact: txt(12), cseq: callee_cseq, src: src(txt(14)), route: routes(txt(10)) },
                 reply_src: HashMap::new(),
+                sent_cseq: 0,
                 vars: x
                     .get("vars")
                     .and_then(Value::as_object)

@@ -763,12 +763,10 @@ impl Module for Dialog {
             return;
         }
         let Some(i) = info(ctx.msg) else { return };
-        if i.cseq_method != Method::Invite {
-            return;
-        }
         let (Some(t), Some(d)) = (i.ttag, self.dlgs.get_cloned(&(i.callid.as_str().into(), i.ftag.as_str().into()))) else { return };
         let mut g = lock(&d);
-        if g.state < State::Confirmed && g.reply_src.len() < 16 {
+        g.sent_cseq = g.sent_cseq.max(i.cseq);
+        if i.cseq_method == Method::Invite && g.state < State::Confirmed && g.reply_src.len() < 16 {
             g.reply_src.insert(t, ctx.src);
         }
     }

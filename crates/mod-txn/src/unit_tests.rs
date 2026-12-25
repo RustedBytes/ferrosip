@@ -58,7 +58,9 @@ fn live(id: &str, dst: &str, state: BState, group: usize) -> Branch {
         id: id.as_bytes().into(),
         dst: dest(dst),
         ruri: b"sip:b@10.0.0.1".to_vec(),
-        req_out: Arc::from(&b"INVITE sip:b@10.0.0.1 SIP/2.0\r\n\r\n"[..]),
+        req_out: Arc::from(
+            &b"INVITE sip:b@10.0.0.1 SIP/2.0\r\nFrom: <sip:a@example.com>;tag=f1\r\nTo: <sip:b@example.com>\r\nCall-ID: call-1\r\nCSeq: 1 INVITE\r\n\r\n"[..],
+        ),
         group,
         state,
         rt_ms: T1,
@@ -92,7 +94,6 @@ fn txn(method: Method, req: &str, branches: Vec<Branch>) -> Txn {
         orig_req: req.as_bytes().to_vec(),
         fail_req: None,
         rr: None,
-        cancel_hdrs: b"From: <sip:a@example.com>;tag=f1\r\nTo: <sip:b@example.com>\r\nCall-ID: call-1\r\nCSeq: 1 CANCEL\r\n".to_vec(),
         branches,
         group: 0,
         canceled: false,

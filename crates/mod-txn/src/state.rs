@@ -102,12 +102,12 @@ impl Txn {
     }
 
     pub(crate) fn cancel_msg(&self, b: &Branch, adv: SocketAddr) -> Vec<u8> {
-        let mut c = Vec::with_capacity(self.cancel_hdrs.len().saturating_add(256));
+        let mut c = Vec::with_capacity(512);
         c.extend_from_slice(b"CANCEL ");
         c.extend_from_slice(&b.ruri);
         c.extend_from_slice(b" SIP/2.0\r\n");
         c.extend_from_slice(&via_line(b.dst.proto, adv, &b.id));
-        c.extend_from_slice(&self.cancel_hdrs);
+        c.extend_from_slice(&cancel_headers(&b.req_out));
         c.extend_from_slice(b"Max-Forwards: 70\r\nContent-Length: 0\r\n\r\n");
         c
     }

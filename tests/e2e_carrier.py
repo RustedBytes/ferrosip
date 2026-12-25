@@ -483,7 +483,8 @@ def main():
         r = caller.final()
         check("…reply restored for the caller", hdr(r or b"", "From") == spelled, hdr(r or b"", "From"))
 
-        send(msg("INVITE", "sip:uacauth@127.0.0.1:6160"))
+        cid = f"uacauth-{time.time_ns()}"
+        send(msg("INVITE", "sip:uacauth@127.0.0.1:6160", callid=cid, cseq=5))
         m = a.answer("INVITE", 407, "Proxy Authentication Required", 'Proxy-Authenticate: Digest realm="gw", nonce="n1"\r\n')
         m2 = a.expect("INVITE")
         pa = hdr(m2 or b"", "Proxy-Authorization")
@@ -492,7 +493,34 @@ def main():
         check("uac_auth answers the 407 with the configured credential", f'response="{want}"' in pa and 'username="u1"' in pa, pa)
         if m2:
             a.s.sendto(make_reply(m2, 200, "OK", f"Contact: <sip:a@127.0.0.1:{A}>\r\n"), a.addr)
-        check("…call goes through", first(caller.final()) == "SIP/2.0 200 OK")
+        check("…with the next CSeq number", hdr(m or b"", "CSeq") == "5 INVITE" and hdr(m2 or b"", "CSeq") == "6 INVITE", (m, m2))
+        r = caller.final()
+        check("…call goes through, with the caller's own CSeq number", first(r) == "SIP/2.0 200 OK" and hdr(r or b"", "CSeq") == "5 INVITE", r)
+        to = hdr(r or b"", "To")
+        for method, own, sent in (("ACK", 5, 6), ("BYE", 6, 7)):
+            send(msg(method, f"sip:a@127.0.0.1:{A}", callid=cid, to=to, cseq=own))
+            m = a.expect(method)
+            check(f"…its {method} is renumbered", hdr(m or b"", "CSeq") == f"{sent} {method}", m)
+        if m:
+            a.s.sendto(make_reply(m, 200, "OK"), a.addr)
+        r = caller.final()
+        check("…and the reply to it back", hdr(r or b"", "CSeq") == "6 BYE", r)
+
+        # Canceled after the challenge: the CANCEL has the number of the INVITE sent last.
+        inv = msg("INVITE", "sip:uacauth@127.0.0.1:6160", callid=f"uaccancel-{time.time_ns()}", cseq=5)
+        send(inv)
+        a.answer("INVITE", 401, "Unauthorized", 'WWW-Authenticate: Digest realm="gw", nonce="n2"\r\n')
+        m2 = a.answer("INVITE", 180, "Ringing")
+        time.sleep(0.2)
+        send(inv.replace(b"INVITE sip:", b"CANCEL sip:", 1).replace(b"5 INVITE", b"5 CANCEL"))
+        c = a.answer("CANCEL")
+        check("CANCEL of an authorised INVITE: its CSeq number, Via, From and To", c is not None and hdr(c, "CSeq") == "6 CANCEL"
+              and all(hdr(c, h) == hdr(m2, h) for h in ("Via", "From", "To", "Call-ID")), (m2, c))
+        if m2:
+            a.s.sendto(make_reply(m2, 487, "Request Terminated"), a.addr)
+        ack = a.expect("ACK")
+        check("…and the ACK for its 487", hdr(ack or b"", "CSeq") == "6 ACK", ack)
+        caller.drain()
 
         r = ask(msg("OPTIONS", "sip:uacreq@127.0.0.1:6160"))
         m = b.answer("MESSAGE")

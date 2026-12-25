@@ -25,7 +25,7 @@ impl Dialog {
         }
         // CSeq in the sender's space: one above what the other side used
         // (none left once it reached 2^32 - 1).
-        let cseq = if to_callee { g.caller.cseq.checked_add(1)? } else { g.callee.cseq.max(1).checked_add(1)? };
+        let cseq = if to_callee { g.caller.cseq.max(g.sent_cseq).checked_add(1)? } else { g.callee.cseq.max(1).checked_add(1)? };
         Some(UacRequest { method: method.into(), ruri: leg.contact.clone(), dst, call_id: Some(g.callid.clone()), cseq, headers, ..Default::default() })
     }
 
@@ -36,7 +36,7 @@ impl Dialog {
             let mut v = Vec::new();
             if callee {
                 v.extend(self.uac_for(&g, true, "BYE"));
-                g.caller.cseq = g.caller.cseq.saturating_add(1);
+                g.caller.cseq = g.caller.cseq.max(g.sent_cseq).saturating_add(1);
             }
             if caller {
                 v.extend(self.uac_for(&g, false, "BYE"));
@@ -68,7 +68,7 @@ impl Dialog {
             }
             let _ = write!(r.headers, "Referred-By: {}\r\nRefer-To: {}\r\n", angle(&ctrl), angle(target));
             if to_callee {
-                g.caller.cseq = g.caller.cseq.saturating_add(1);
+                g.caller.cseq = g.caller.cseq.max(g.sent_cseq).saturating_add(1);
             } else {
                 g.callee.cseq = g.callee.cseq.max(1).saturating_add(1);
             }
@@ -166,7 +166,7 @@ impl Dialog {
             let mut v = Vec::new();
             if g.ka_dst {
                 v.extend(self.uac_for(&g, true, "OPTIONS"));
-                g.caller.cseq = g.caller.cseq.saturating_add(1);
+                g.caller.cseq = g.caller.cseq.max(g.sent_cseq).saturating_add(1);
             }
             if g.ka_src {
                 v.extend(self.uac_for(&g, false, "OPTIONS"));
