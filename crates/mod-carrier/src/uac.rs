@@ -536,6 +536,11 @@ impl Uac {
             let flags = r.get(10).and_then(sip_db::DbVal::int).unwrap_or(0);
             let prev = old.iter().find(|o| o.l_uuid == t(0));
             let contact_addr = t(11);
+            // The same registration after a restart: the registrar replaces its binding instead of adding one (carriers
+            // limit how many an account has). RFC 3261 §10.2: one Call-ID, a CSeq that only grows — hence the clock.
+            let callid = || format!("uacreg-{:016x}", sip_core::fx_hash(&(t(0), t(3), t(4), &contact_addr)));
+            let cseq = || u32::try_from(unix_secs() & 0x7fff_ffff).unwrap_or(1);
+            let (callid, cseq) = prev.map_or_else(|| (callid(), cseq()), |p| (p.callid.clone(), p.cseq));
             // A new Contact address: registered now, not at the next refresh.
             let same_contact = prev.is_some_and(|p| p.contact_addr == contact_addr);
             v.push(Arc::new(Mutex::new(Reg {
@@ -555,8 +560,8 @@ impl Uac {
                 state: if flags & 1 != 0 { RegState::Disabled } else { prev.filter(|p| !unsettled(p)).map_or(RegState::Idle, |p| p.state.clone()) },
                 next_at: prev.filter(|p| same_contact && !unsettled(p)).map_or(0, |p| p.next_at),
                 registered_until: prev.map_or(0, |p| p.registered_until),
-                callid: prev.map_or_else(|| format!("uacreg-{:x}", rand_u64()), |p| p.callid.clone()),
-                cseq: prev.map_or(0, |p| p.cseq),
+                callid,
+                cseq,
             })));
         }
         let n = v.len();
@@ -1523,7 +1528,9 @@ u3:carol:l.example:rc:192.0.2.7:r:::::1\nu4:dave:l.example:rd:192.0.2.8:r::pw:::
         answer(&find("ra").1, 401, www);
         let again = net.sent().last().cloned().unwrap().1;
         assert!(again.contains("\r\nAuthorization: Digest username=\"authu\", realm=\"r\", nonce=\"n1\", uri=\"sip:192.0.2.5\""), "{again}");
-        assert!(again.contains("\r\nCSeq: 3 REGISTER\r\n"), "one more than the first (2; 1 went to the failed attempt): {again}");
+        let cseq = |m: &str| m.split("\r\nCSeq: ").nth(1).unwrap().split(' ').next().unwrap().parse::<u64>().unwrap();
+        let call_id = |m: &str| m.split("\r\nCall-ID: ").nth(1).unwrap().split("\r\n").next().unwrap().to_string();
+        assert_eq!(cseq(&again), cseq(&find("ra").1) + 1, "{again}");
         answer(&again, 200, "Expires: 4\n");
         assert_eq!(state(&reg, "u1"), "Registered");
         let u1 = rpc(&reg, "uac.reg_dump", json!([])).unwrap()[0].clone();
@@ -1550,6 +1557,22 @@ u3:carol:l.example:rc:192.0.2.7:r:::::1\nu4:dave:l.example:rd:192.0.2.8:r::pw:::
                 r.next_at = u64::MAX;
             }
         }
+        // After a restart it is the same registration to the registrar: the Call-ID stays, the CSeq grows.
+        let first = find("ra").1;
+        let restarted = Uac::default();
+        restarted.set_param("reg_db_url", &Arg::Str(dir.url())).unwrap();
+        restarted.load_regs().unwrap();
+        let (ids, seq): (Vec<String>, Vec<u32>) = read(&restarted.regs)
+            .iter()
+            .map(|r| {
+                let r = lock(r);
+                (r.callid.clone(), r.cseq)
+            })
+            .unzip();
+        assert_eq!(ids[0], call_id(&first));
+        assert!(u64::from(seq[0]) + 2 >= cseq(&first) && seq[0] > 1_700_000_000, "from the clock: {seq:?}");
+        assert_eq!(ids.iter().collect::<std::collections::HashSet<_>>().len(), 5, "each its own: {ids:?}");
+
         // A reload keeps the state of the registrations it still has.
         assert_eq!(rpc(&reg, "uac.reg_reload", json!([])).unwrap(), json!(5));
         assert_eq!(state(&reg, "u1"), "Registered");
