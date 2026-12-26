@@ -761,7 +761,9 @@ impl UaEngine {
         e.next_txn = max_txn;
         e.next_resolve = e.next_resolve.max(state.scalars.next_resolve);
         e.event_seq = state.scalars.event_seq;
-        e.draining = state.scalars.draining;
+        // Not `scalars.draining`: it belongs to the process that was asked
+        // to stop. Restored, the next one would refuse every new call for
+        // good (nothing lifts a drain).
         e.ids.advance_to(max_id);
 
         // Committed effects whose dispatch wasn't recorded.
