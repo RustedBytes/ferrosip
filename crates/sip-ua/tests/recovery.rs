@@ -50,6 +50,26 @@ fn same_dialog_state(x: &LegSnapshot, y: &LegSnapshot) {
     );
 }
 
+/// `drain()` is the old process's: written down with its last transitions,
+/// it must not make the next one refuse every call.
+#[test]
+fn a_drain_ends_with_the_process() {
+    let mut net = durable_pair(90);
+    let (a, _) = establish(&mut net);
+    net.engine(B).drain();
+    // The call still runs while B drains, so the drain reaches the journal.
+    net.submit(A, UaCommand::Negotiate(NegotiateRequest { leg: a, method: NegotiateMethod::Update, sdp: sdp("u") })).unwrap();
+    assert!(net.run_until(1_000, |n| n.has(B, |e| matches!(e, UaEvent::RemoteOffer(_)))));
+    let saved = net.nodes[B].journal.as_ref().unwrap().state().unwrap();
+    assert!(saved.to_json().unwrap().contains("\"draining\":true"), "the drain was recorded");
+
+    net.crash_and_restore(B, 0);
+    assert!(!net.engine(B).is_draining());
+    let before = net.count(B, |e| matches!(e, UaEvent::IncomingInvite(_)));
+    net.submit(A, originate("10.0.0.2", Some(sdp("o")))).unwrap();
+    assert!(net.run_until(1_000, |n| n.count(B, |e| matches!(e, UaEvent::IncomingInvite(_))) == before + 1), "a new call is taken");
+}
+
 #[test]
 fn confirmed_udp_call_survives_restarts_of_both_sides() {
     let mut net = durable_pair(90);

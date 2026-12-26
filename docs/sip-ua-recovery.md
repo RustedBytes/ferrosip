@@ -141,6 +141,9 @@ effects to replay. Anything not restored is removed from the journal by
 the next transition. Corrupt or incompatible input never panics and
 never sends anything.
 
+`drain()` is not restored: it belongs to the process that was stopping.
+A new owner takes new calls, unless it is told to drain itself.
+
 Clock policy. The engine clock is monotonic and per process; a record
 keeps remaining time relative to its anchor. On restore, the time since
 the anchor is taken from the wall clock (`wall − anchor.wall`); a
@@ -260,6 +263,7 @@ not).
 | confirmed UDP UAC and UAS restored: tags, Call-ID, route, CSeq continue; re-INVITE, session refresh and BYE after restore; journals drain | `tests/recovery.rs` `confirmed_udp_call_survives_restarts_of_both_sides` |
 | keyed Originate at pre-commit / post-commit / post-send: one INVITE transaction, retry finds the call, conflict on another command | `keyed_originate_is_one_logical_call_at_every_crash_boundary` |
 | 200 committed but not sent is sent after restore; nothing visible from a transition that was never committed | `uas_200_committed_but_not_sent_is_sent_after_restore`, `a_crash_before_commit_never_shows_its_effects` |
+| a process stopped while draining: the next one takes new calls | `a_drain_ends_with_the_process` |
 | restart while ringing; CANCEL after restart | `early_invite_survives_a_caller_restart` |
 | downtime past the session interval ends the session at once | `downtime_past_the_session_interval_is_not_a_fresh_lifetime` |
 | allocator never reissues restored ids | `restored_ids_are_never_handed_out_again` |
