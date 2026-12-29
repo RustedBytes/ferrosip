@@ -705,6 +705,8 @@ try:
         answer_bye(bye)
         check("end_call: BYE goes to the caller's Contact, from our To-tag",
               bye.startswith(f"BYE sip:caller@127.0.0.1:{UAC} ") and f"tag={hdr(ok, 'To').split('tag=')[1]}" in hdr(bye, "From") and "tag=chang-1" in hdr(bye, "To"), bye)
+        # Timer E resends an unanswered BYE after 0.5 s, then 1 s later.
+        check("end_call: the 200 stops the BYE", recv_sip(lambda m: m.startswith("BYE ") and hdr(m, "Call-ID") == "hang-1", 1.8) is None)
     hc = [c for c in mock.conns if any("HANGUP" in m.get("session", {}).get("instructions", "") for m in c.msgs)][0]
     check("end_call: the function call is answered", len(hc.of(lambda m: m.get("item", {}).get("type") == "function_call_output")) == 1)
     rtp.close()

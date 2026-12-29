@@ -472,6 +472,22 @@ impl Module for Ai {
         Ok(())
     }
 
+    /// A reply to a request of ours (the BYE that ends a call): the engine
+    /// must see it, or it resends the BYE for 32 s. Our Call-ID and only
+    /// our Via (a reply with a second Via is one `tm` relays).
+    fn on_reply(&self, ctx: &mut Ctx<'_, '_>) -> bool {
+        let Some(i) = self.inner.get() else { return false };
+        if !i.any.load(Ordering::Relaxed) || ctx.msg.parse_headers(HdrFlags::VIA | HdrFlags::VIA2 | HdrFlags::CALLID).is_err() {
+            return false;
+        }
+        if ctx.msg.via2.is_some() || !ctx.msg.get(HdrKind::CallId).is_some_and(|c| lock(&i.calls).contains_key(&text(c.body))) {
+            return false;
+        }
+        let Some(u) = i.ua.get() else { return false };
+        u.input(ctx.msg.buf, ctx.src, None);
+        true
+    }
+
     fn shutdown(&self) {
         let Some(inner) = self.inner.get() else { return };
         for c in lock(&inner.calls).values() {

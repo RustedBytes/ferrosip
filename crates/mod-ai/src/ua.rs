@@ -3,10 +3,10 @@
 //! The engine owns the INVITE server transaction, 100 Trying, the 2xx
 //! retransmissions until the ACK, CANCEL/487, BYE (either way), re-INVITE
 //! and in-dialog OPTIONS/INFO/UPDATE. This module feeds it the messages
-//! `ai_answer()` / `ai_dialog()` see, runs its timers, sends what it emits
-//! through the proxy's transport, and turns its events into the call
-//! threads' `Ev`s. The call threads answer, reject and hang up with
-//! engine commands.
+//! `ai_answer()` / `ai_dialog()` see and the replies to its own requests,
+//! runs its timers, sends what it emits through the proxy's transport, and
+//! turns its events into the call threads' `Ev`s. The call threads answer,
+//! reject and hang up with engine commands.
 
 use crate::call::{Call, Ev};
 use sip_core::sync::lock;
