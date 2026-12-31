@@ -37,7 +37,7 @@ mod-async.workspace = true
 mod-ops.workspace = true
 signal-hook.workspace = true
 sip-db.workspace = true
-mimalloc = { version = "0.1", default-features = false, optional = true }
+mimalloc = { version = "3.7", default-features = false, optional = true }
 toml = "1"
 
 # Optional stacks. On by default: SQLite, Lua, HTTP, web UI, AI, Prometheus, gRPC.
